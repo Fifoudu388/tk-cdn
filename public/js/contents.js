@@ -1,0 +1,496 @@
+// Onglet Contenus : liste les vidéos envoyées et permet de les gérer
+// (lire, copier le lien, renommer, voir les segments, supprimer).
+(() => {
+  const $ = (id) => document.getElementById(id);
+
+  const list = $("contentList");
+  const skeleton = $("contentSkeleton");
+  const empty = $("contentEmpty");
+  const toolbar = $("contentToolbar");
+  const selectAll = $("contentSelectAll");
+  const countEl = $("contentCount");
+  const refreshBtn = $("contentRefresh");
+  const deleteBtn = $("contentDelete");
+  const messageEl = $("contentMessage");
+  const badge = $("contentsBadge");
+
+  const dialog = $("contentDialog");
+  const confirmTitle = $("contentConfirmTitle");
+  const confirmText = $("contentConfirmText");
+  const confirmList = $("contentConfirmList");
+  const confirmOk = $("contentConfirmOk");
+  const confirmCancel = $("contentConfirmCancel");
+
+  const renameDialog = $("renameDialog");
+  const renameForm = $("renameForm");
+  const renameInput = $("renameInput");
+  const renameCancel = $("renameCancel");
+  const renameSubmit = $("renameSubmit");
+
+  const state = {
+    items: [],
+    selected: new Set(),
+    expanded: new Set(),
+    loading: false,
+    loaded: false,
+    deleting: false,
+    renamingId: null,
+  };
+
+  const dateFmt = new Intl.DateTimeFormat("fr-FR", {
+    day: "numeric",
+    month: "short",
+    year: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+
+  function escapeHtml(value) {
+    return String(value).replace(/[&<>"']/g, (c) => ({
+      "&": "&amp;",
+      "<": "&lt;",
+      ">": "&gt;",
+      '"': "&quot;",
+      "'": "&#39;",
+    })[c]);
+  }
+
+  function toast(text, kind = "ok") {
+    if (window.TkToast) return window.TkToast(text, kind);
+    const el = $("toast");
+    el.textContent = text;
+    el.dataset.kind = kind;
+    el.hidden = false;
+    setTimeout(() => {
+      el.hidden = true;
+    }, 4500);
+  }
+
+  function showMessage(text) {
+    messageEl.textContent = text;
+    messageEl.hidden = !text;
+  }
+
+  function plural(n, word) {
+    return `${n} ${word}${n > 1 ? "s" : ""}`;
+  }
+
+  function formatDuration(seconds) {
+    if (!Number.isFinite(seconds) || seconds <= 0) return null;
+    const total = Math.round(seconds);
+    const h = Math.floor(total / 3600);
+    const m = Math.floor((total % 3600) / 60);
+    const s = total % 60;
+    if (h > 0) return `${h}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
+    return `${m}:${String(s).padStart(2, "0")}`;
+  }
+
+  function formatSize(bytes) {
+    if (!Number.isFinite(bytes) || bytes <= 0) return null;
+    if (bytes < 1024 * 1024) return `${Math.max(1, Math.round(bytes / 1024))} Ko`;
+    if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} Mo`;
+    return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} Go`;
+  }
+
+  function formatDate(ms) {
+    if (!ms) return "Date inconnue";
+    const d = new Date(ms);
+    return Number.isNaN(d.getTime()) ? "Date inconnue" : dateFmt.format(d);
+  }
+
+  function statusTag(item) {
+    if (item.status === "done") return '<span class="status-tag ok">Prête</span>';
+    if (item.status === "recovered") return '<span class="status-tag warn">Archive TikTok</span>';
+    if (item.status === "error") return '<span class="status-tag err">Échec</span>';
+    return '<span class="status-tag live">En cours</span>';
+  }
+
+  const ICON = {
+    play: '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M8 5.2v13.6a.6.6 0 0 0 .92.5l10.6-6.8a.6.6 0 0 0 0-1L8.92 4.7A.6.6 0 0 0 8 5.2Z" /></svg>',
+    link: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 13a5 5 0 0 0 7.1.1l2-2a5 5 0 0 0-7.1-7.1l-1.1 1.1M14 11a5 5 0 0 0-7.1-.1l-2 2A5 5 0 0 0 12 20l1.1-1.1" /></svg>',
+    pencil:
+      '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 20h4l10.5-10.5a2.1 2.1 0 0 0-3-3L5 17v3ZM13.5 6.5l4 4" /></svg>',
+    chevron:
+      '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6" /></svg>',
+    check:
+      '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 12 5 5L20 7" /></svg>',
+  };
+
+  function cardHtml(item) {
+    const checked = state.selected.has(item.id);
+    const expanded = state.expanded.has(item.id);
+    const duration = formatDuration(item.duration);
+    const size = formatSize(item.size);
+    const segments = Array.isArray(item.segments) ? item.segments : [];
+    const segCount = item.segmentsTotal || segments.length || item.segmentsUploaded || 0;
+    const canPlay = Boolean(item.playerUrl);
+
+    const actions = [];
+    if (canPlay) {
+      actions.push(
+        `<a class="btn secondary btn-sm" href="${escapeHtml(item.playerUrl)}" target="_blank" rel="noopener">${ICON.play}<span>Lire</span></a>`
+      );
+      actions.push(
+        `<button type="button" class="btn ghost btn-sm" data-action="copy">${ICON.link}<span>Copier le lien</span></button>`
+      );
+    }
+    if (item.origin === "local") {
+      actions.push(
+        `<button type="button" class="btn ghost btn-sm" data-action="rename">${ICON.pencil}<span>Renommer</span></button>`
+      );
+    }
+    if (segments.length > 0) {
+      actions.push(
+        `<button type="button" class="btn ghost btn-sm" data-action="segments" aria-expanded="${expanded}">${ICON.chevron}<span>${expanded ? "Masquer" : "Voir"} les segments (${segments.length})</span></button>`
+      );
+    }
+
+    const segmentsHtml = expanded
+      ? `<div class="content-segments">${segments
+          .map((segment) => `<span class="segment-chip">${escapeHtml(segment.name)}</span>`)
+          .join("")}</div>`
+      : "";
+
+    const recoveredNote =
+      item.origin === "library"
+        ? '<p class="content-note">Fichiers locaux absents : segments retrouvés depuis la bibliothèque TikTok.</p>'
+        : "";
+
+    return `
+      <article class="content-card${checked ? " is-selected" : ""}" data-id="${escapeHtml(item.id)}">
+        <label class="content-check" title="Sélectionner">
+          <input class="content-check-input" type="checkbox" ${checked ? "checked" : ""} aria-label="Sélectionner ${escapeHtml(item.name)}" />
+          <span class="content-check-ui" aria-hidden="true">${ICON.check}</span>
+        </label>
+        <div class="content-main">
+          <div class="content-head">
+            <h3 class="content-name" title="${escapeHtml(item.name)}">${escapeHtml(item.name)}</h3>
+            <div class="content-meta">
+              ${statusTag(item)}
+              <span>${formatDate(item.createdAt)}</span>
+              ${duration ? `<span>·</span><span>${duration}</span>` : ""}
+              ${size ? `<span>·</span><span>${escapeHtml(size)}</span>` : ""}
+              <span>·</span><span>${plural(segCount, "segment")}</span>
+            </div>
+          </div>
+          ${recoveredNote}
+          ${item.error ? `<p class="content-error">${escapeHtml(item.error)}</p>` : ""}
+          <div class="content-actions">${actions.join("")}</div>
+          ${segmentsHtml}
+        </div>
+      </article>`;
+  }
+
+  function updateSelectionUi() {
+    const total = state.items.length;
+    const count = state.selected.size;
+
+    countEl.textContent =
+      count > 0
+        ? `${count} sélectionné${count > 1 ? "s" : ""} sur ${total}`
+        : `${total} contenu${total > 1 ? "s" : ""}`;
+    deleteBtn.disabled = count === 0 || state.deleting;
+    deleteBtn.querySelector("span").textContent = state.deleting ? "Suppression…" : "Supprimer";
+
+    selectAll.checked = total > 0 && count === total;
+    selectAll.indeterminate = count > 0 && count < total;
+  }
+
+  function render() {
+    skeleton.hidden = true;
+    const items = state.items;
+
+    badge.hidden = items.length === 0;
+    badge.textContent = items.length;
+
+    empty.hidden = items.length !== 0;
+    toolbar.hidden = items.length === 0;
+    list.innerHTML = items.map(cardHtml).join("");
+    updateSelectionUi();
+  }
+
+  function renderSkeleton() {
+    skeleton.innerHTML = Array.from(
+      { length: 3 },
+      () => `
+        <div class="content-card skeleton" aria-hidden="true">
+          <div class="sk-line"></div>
+          <div class="sk-line short"></div>
+          <div class="sk-line tiny"></div>
+        </div>`
+    ).join("");
+  }
+
+  async function load() {
+    if (state.loading) return;
+    state.loading = true;
+    showMessage("");
+    empty.hidden = true;
+    toolbar.hidden = true;
+    list.innerHTML = "";
+    skeleton.hidden = false;
+    renderSkeleton();
+    refreshBtn.disabled = true;
+
+    try {
+      const response = await fetch("/api/contents");
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(payload.error || `Erreur HTTP ${response.status}`);
+
+      state.items = Array.isArray(payload.contents) ? payload.contents : [];
+      state.loaded = true;
+
+      const existing = new Set(state.items.map((item) => item.id));
+      state.selected = new Set([...state.selected].filter((id) => existing.has(id)));
+      state.expanded = new Set([...state.expanded].filter((id) => existing.has(id)));
+
+      render();
+    } catch (err) {
+      skeleton.hidden = true;
+      showMessage(`Impossible de charger les contenus : ${err.message}`);
+    } finally {
+      state.loading = false;
+      refreshBtn.disabled = false;
+    }
+  }
+
+  // ---------- Sélection ----------
+
+  list.addEventListener("change", (event) => {
+    const checkbox = event.target;
+    if (!checkbox.classList.contains("content-check-input")) return;
+    const card = checkbox.closest(".content-card");
+    const id = card?.dataset.id;
+    if (!id) return;
+
+    if (checkbox.checked) state.selected.add(id);
+    else state.selected.delete(id);
+    card.classList.toggle("is-selected", checkbox.checked);
+    updateSelectionUi();
+  });
+
+  selectAll.addEventListener("change", () => {
+    const all = selectAll.checked;
+    state.selected = all ? new Set(state.items.map((item) => item.id)) : new Set();
+    for (const card of list.querySelectorAll(".content-card")) {
+      const checkbox = card.querySelector(".content-check-input");
+      if (checkbox) checkbox.checked = all;
+      card.classList.toggle("is-selected", all);
+    }
+    updateSelectionUi();
+  });
+
+  refreshBtn.addEventListener("click", () => {
+    state.selected.clear();
+    load();
+  });
+
+  // ---------- Actions sur une carte ----------
+
+  async function copyLink(item) {
+    if (!item.playerUrl) return;
+    const url = new URL(item.playerUrl, window.location.origin).href;
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(url);
+      } else {
+        const area = document.createElement("textarea");
+        area.value = url;
+        area.setAttribute("readonly", "");
+        area.style.position = "fixed";
+        area.style.opacity = "0";
+        document.body.appendChild(area);
+        area.select();
+        document.execCommand("copy");
+        area.remove();
+      }
+      toast("Lien copié dans le presse-papiers.", "ok");
+    } catch {
+      toast("Impossible de copier le lien.", "error");
+    }
+  }
+
+  function openRename(item) {
+    state.renamingId = item.id;
+    renameInput.value = item.name;
+    renameSubmit.disabled = false;
+    renameSubmit.textContent = "Enregistrer";
+    renameDialog.showModal();
+    renameInput.focus();
+    renameInput.select();
+  }
+
+  list.addEventListener("click", (event) => {
+    const button = event.target.closest("[data-action]");
+    if (!button) return;
+    const card = button.closest(".content-card");
+    const item = state.items.find((entry) => entry.id === card?.dataset.id);
+    if (!item) return;
+
+    const action = button.dataset.action;
+    if (action === "copy") {
+      copyLink(item);
+    } else if (action === "rename") {
+      openRename(item);
+    } else if (action === "segments") {
+      if (state.expanded.has(item.id)) state.expanded.delete(item.id);
+      else state.expanded.add(item.id);
+      render();
+    }
+  });
+
+  // ---------- Renommage ----------
+
+  function closeRename() {
+    state.renamingId = null;
+    renameDialog.close();
+  }
+
+  renameCancel.addEventListener("click", closeRename);
+  renameDialog.addEventListener("click", (event) => {
+    if (event.target === renameDialog) closeRename();
+  });
+
+  renameForm.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const id = state.renamingId;
+    if (!id) return;
+    const name = renameInput.value.trim();
+    if (!name) {
+      toast("Le nom ne peut pas être vide.", "error");
+      return;
+    }
+
+    renameSubmit.disabled = true;
+    renameSubmit.textContent = "Enregistrement…";
+    try {
+      const response = await fetch(`/api/contents/${encodeURIComponent(id)}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name }),
+      });
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(payload.error || `Erreur HTTP ${response.status}`);
+
+      const item = state.items.find((entry) => entry.id === id);
+      if (item) item.name = payload.content?.name || name;
+      renameDialog.close();
+      state.renamingId = null;
+      render();
+      toast("Contenu renommé.", "ok");
+    } catch (err) {
+      toast(`Renommage impossible : ${err.message}`, "error");
+      renameSubmit.disabled = false;
+      renameSubmit.textContent = "Enregistrer";
+    }
+  });
+
+  // ---------- Suppression ----------
+
+  deleteBtn.addEventListener("click", () => {
+    const chosen = state.items.filter((item) => state.selected.has(item.id));
+    if (chosen.length === 0) return;
+
+    confirmTitle.textContent =
+      chosen.length === 1
+        ? "Supprimer ce contenu ?"
+        : `Supprimer ces ${chosen.length} contenus ?`;
+    confirmText.textContent =
+      "Les vidéos suivantes et tout ce qu'elles possèdent seront supprimés :";
+
+    const shown = chosen.slice(0, 5);
+    confirmList.innerHTML =
+      shown.map((item) => `<li>${escapeHtml(item.name)}</li>`).join("") +
+      (chosen.length > 5
+        ? `<li class="more">et ${plural(chosen.length - 5, "autre")}…</li>`
+        : "");
+
+    confirmOk.disabled = false;
+    confirmOk.textContent = "Supprimer définitivement";
+    dialog.showModal();
+  });
+
+  confirmCancel.addEventListener("click", () => dialog.close());
+  dialog.addEventListener("click", (event) => {
+    if (event.target === dialog) dialog.close();
+  });
+
+  confirmOk.addEventListener("click", async () => {
+    if (state.deleting) return;
+    const ids = [...state.selected];
+    if (ids.length === 0) return;
+
+    state.deleting = true;
+    confirmOk.disabled = true;
+    confirmOk.textContent = "Suppression…";
+    updateSelectionUi();
+
+    const removed = [];
+    const failures = [];
+
+    try {
+      for (const id of ids) {
+        try {
+          const response = await fetch(`/api/contents/${encodeURIComponent(id)}`, {
+            method: "DELETE",
+          });
+          const payload = await response.json().catch(() => ({}));
+          if (!response.ok) {
+            failures.push(payload.error || `Erreur HTTP ${response.status}`);
+          } else {
+            removed.push(id);
+          }
+        } catch (err) {
+          failures.push(err.message);
+        }
+      }
+
+      const removedSet = new Set(removed);
+      state.items = state.items.filter((item) => !removedSet.has(item.id));
+      for (const id of removedSet) {
+        state.selected.delete(id);
+        state.expanded.delete(id);
+      }
+      dialog.close();
+      render();
+
+      if (removed.length > 0) window.TkLibrary?.refreshIfLoaded?.();
+
+      if (failures.length === 0) {
+        toast(`${plural(removed.length, "contenu")} supprimé${removed.length > 1 ? "s" : ""}.`, "ok");
+      } else if (removed.length === 0) {
+        showMessage(`Suppression impossible : ${failures[0]}`);
+        toast("Aucun contenu supprimé.", "error");
+      } else {
+        showMessage(`${failures.length} suppression(s) ont échoué : ${failures[0]}`);
+        toast(`${removed.length} supprimé(s), ${failures.length} en échec.`, "error");
+      }
+    } finally {
+      state.deleting = false;
+      confirmOk.disabled = false;
+      confirmOk.textContent = "Supprimer définitivement";
+      updateSelectionUi();
+    }
+  });
+
+  // ---------- Point d'entrée ----------
+
+  window.TkContents = {
+    init() {
+      if (!state.loaded && !state.loading) load();
+    },
+    activate() {
+      if (!state.loaded && !state.loading) load();
+    },
+    refreshIfLoaded() {
+      if (state.loaded) {
+        state.selected.clear();
+        load();
+      }
+    },
+    onContentAdded() {
+      state.selected.clear();
+      load();
+    },
+  };
+})();

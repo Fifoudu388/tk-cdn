@@ -18,6 +18,7 @@ const dropHint = document.getElementById("dropHint");
 const tabs = [...document.querySelectorAll(".tab")];
 const panels = {
   convert: document.getElementById("panel-convert"),
+  contents: document.getElementById("panel-contents"),
   library: document.getElementById("panel-library"),
 };
 
@@ -37,15 +38,23 @@ function activateTab(name, updateHash = true) {
     panel.hidden = key !== name;
   }
   if (updateHash) {
-    history.replaceState(null, "", name === "library" ? "#library" : "#convert");
+    history.replaceState(null, "", `#${name}`);
   }
   if (name === "library") window.TkLibrary?.activate();
+  if (name === "contents") window.TkContents?.activate();
+}
+
+function tabFromHash() {
+  const key = location.hash.slice(1);
+  return panels[key] ? key : "convert";
 }
 
 for (const tab of tabs) {
   tab.addEventListener("click", () => activateTab(tab.dataset.tab));
 }
-activateTab(location.hash === "#library" ? "library" : "convert", false);
+window.addEventListener("hashchange", () => activateTab(tabFromHash(), false));
+activateTab(tabFromHash(), false);
+window.TkContents?.init();
 
 // ---------- Configuration ----------
 
@@ -188,6 +197,7 @@ async function followJob(jobId) {
       playerFrame.src = job.playerUrl;
       resultCard.hidden = false;
       resultCard.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      window.TkContents?.onContentAdded();
       return;
     }
     await new Promise((resolve) => setTimeout(resolve, 700));

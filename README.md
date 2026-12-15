@@ -28,12 +28,13 @@ Le cookie se copie depuis une session connectée sur business.tiktok.com (outils
 2. **Camouflage** (`lib/png.js`) : chaque segment `.ts` est écrit dans les pixels d'un PNG RVBA 8 bits (largeur 1024). En-tête : magie `TKCDNP01` + longueur sur 4 octets, puis le segment, puis du bourrage aléatoire. TikTok réencode l'image mais conserve les pixels exacts et supprime les blocs texte : cacher dans les pixels résiste à ce traitement.
 3. **Envoi** (`lib/tiktok.js`) : chaque PNG est envoyé à l'API TikTok Business, puis ajouté à la bibliothèque de matériaux. Le serveur garde le `webUri` de chaque segment.
 4. **Lecture** (`server.js`, `public/player.html`, `public/sw.js`) : quand le lecteur demande `master.m3u8`, le serveur récupère les URLs CDN signées et à jour depuis la bibliothèque TikTok (elles expirent au bout d'environ 24 h) et les insère dans la playlist. Un service worker intercepte ces URLs, extrait le `.ts` des pixels du PNG et le renvoie au lecteur hls.js. La clé AES est servie par le serveur local, protégée par un jeton.
-5. **Bibliothèque** (onglet « Bibliothèque », `public/js/library.js`, `lib/tiktok.js`) : liste les images de la bibliothèque TikTok (nom, date, aperçu) et permet de les supprimer avec confirmation. La suppression passe par `POST /api/v3/bm/material/delete/` avec la liste `ids` contenant les **`file_id`** des images (pas les `material_id`).
+5. **Contenus** (onglet « Contenus », `public/js/contents.js`, `server.js`) : liste les vidéos envoyées (nom, date, durée, taille, segments, lien de lecture), permet de les renommer, copier leur lien, voir leurs segments et les supprimer avec confirmation. La liste vient des fichiers de suivi `outputs/*/job.json` (anciens contenus compris) et des archives TikTok dont les segments sont nommés `<uuid>-seg_xxxxx`. Supprimer un contenu efface ses images TikTok (`DELETE /api/contents/:id`), son dossier `outputs/<id>` et son entrée de suivi ; les images isolées ne sont pas touchées.
+6. **Bibliothèque** (onglet « Bibliothèque », `public/js/library.js`, `lib/tiktok.js`) : liste les images de la bibliothèque TikTok (nom, date, aperçu) et permet de les supprimer avec confirmation. La suppression passe par `POST /api/v3/bm/material/delete/` avec la liste `ids` contenant les **`file_id`** des images (pas les `material_id`).
 
 ## Fichiers produits
 
 - `outputs/<jobId>/master.m3u8` : playlist avec les noms de segments (réécrite à la volée)
-- `outputs/<jobId>/job.json` : métadonnées du traitement, dont la correspondance segment → `webUri` (survit au redémarrage)
+- `outputs/<jobId>/job.json` : métadonnées du traitement, dont le nom d'origine, la durée, la taille et la correspondance segment → `webUri` / `file_id` (survit au redémarrage)
 - `outputs/<jobId>/enc.key` : clé AES de la vidéo
 
 ## Limites

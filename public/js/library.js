@@ -56,6 +56,8 @@
     }, 4500);
   }
 
+  window.TkToast = showToast;
+
   function showMessage(text) {
     messageEl.textContent = text;
     messageEl.hidden = !text;
@@ -284,6 +286,12 @@
     refresh() {
       state.selected.clear();
       load();
+    },
+    refreshIfLoaded() {
+      if (state.loaded) {
+        state.selected.clear();
+        load();
+      }
     },
   };
 })();

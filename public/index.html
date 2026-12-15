@@ -40,6 +40,19 @@
           <button
             type="button"
             class="tab"
+            id="tab-contents"
+            role="tab"
+            aria-selected="false"
+            aria-controls="panel-contents"
+            data-tab="contents"
+          >
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2.5" /><path d="M3 9h18M8 4v5M16 4v5M9 14h6" /></svg>
+            <span>Contenus</span>
+            <span class="tab-badge" id="contentsBadge" hidden>0</span>
+          </button>
+          <button
+            type="button"
+            class="tab"
             id="tab-library"
             role="tab"
             aria-selected="false"
@@ -148,6 +161,46 @@
         </section>
       </section>
 
+      <!-- Onglet Contenus -->
+      <section class="panel" id="panel-contents" role="tabpanel" aria-labelledby="tab-contents" hidden>
+        <div class="hero compact">
+          <p class="eyebrow">Contenus envoyés</p>
+          <h1>Vidéos envoyées, <em>gérables</em>.</h1>
+          <p class="lead">
+            Retrouve les vidéos converties et envoyées sur TikTok. Supprime un ou plusieurs contenus :
+            leurs segments TikTok, leurs fichiers de travail et leur suivi sont effacés ensemble.
+          </p>
+        </div>
+
+        <div id="contentToolbar" class="lib-toolbar" hidden>
+          <label class="check-all">
+            <input type="checkbox" id="contentSelectAll" />
+            <span>Tout sélectionner</span>
+          </label>
+          <div class="lib-actions">
+            <span class="muted" id="contentCount"></span>
+            <button type="button" id="contentRefresh" class="btn ghost icon-btn" title="Actualiser la liste" aria-label="Actualiser la liste">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2.3 5.7M20 5v6h-6" /></svg>
+            </button>
+            <button type="button" id="contentDelete" class="btn danger" disabled>
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h16M9 7V5a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2m-8 0 1 12a2 2 0 0 0 2 2h4a2 2 0 0 0 2-2l1-12M10 11v6M14 11v6" /></svg>
+              <span>Supprimer</span>
+            </button>
+          </div>
+        </div>
+
+        <div id="contentMessage" class="callout error" hidden></div>
+        <div id="contentList" class="content-list"></div>
+        <div id="contentSkeleton" class="content-list" hidden></div>
+        <div id="contentEmpty" class="empty" hidden>
+          <div class="empty-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2.5" /><path d="M3 9h18M8 4v5M16 4v5M9 14h6" /></svg>
+          </div>
+          <p class="empty-title">Aucun contenu envoyé</p>
+          <p class="muted">Envoie une vidéo depuis l'onglet Convertir : elle apparaîtra ici avec son lien de lecture.</p>
+        </div>
+      </section>
+
       <!-- Onglet Bibliothèque -->
       <section class="panel" id="panel-library" role="tabpanel" aria-labelledby="tab-library" hidden>
         <div class="hero compact">
@@ -210,9 +263,46 @@
       </div>
     </dialog>
 
+    <dialog id="contentDialog" class="dialog" aria-labelledby="contentConfirmTitle">
+      <div class="dialog-body">
+        <div class="dialog-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h16M9 7V5a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2m-8 0 1 12a2 2 0 0 0 2 2h4a2 2 0 0 0 2-2l1-12M10 11v6M14 11v6" /></svg>
+        </div>
+        <h2 id="contentConfirmTitle">Supprimer ces contenus ?</h2>
+        <p id="contentConfirmText" class="muted"></p>
+        <ul id="contentConfirmList" class="confirm-list"></ul>
+        <p class="dialog-warn">
+          Cette action est définitive : les segments TikTok associés et les fichiers locaux seront
+          supprimés. Les autres contenus et les images isolées ne sont pas touchés.
+        </p>
+        <div class="dialog-actions">
+          <button type="button" class="btn ghost" id="contentConfirmCancel">Annuler</button>
+          <button type="button" class="btn danger" id="contentConfirmOk">Supprimer définitivement</button>
+        </div>
+      </div>
+    </dialog>
+
+    <dialog id="renameDialog" class="dialog" aria-labelledby="renameTitle">
+      <form id="renameForm" class="dialog-body">
+        <div class="dialog-icon rename-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20h4l10.5-10.5a2.1 2.1 0 0 0-3-3L5 17v3ZM13.5 6.5l4 4" /></svg>
+        </div>
+        <h2 id="renameTitle">Renommer le contenu</h2>
+        <label class="rename-field">
+          <span>Nom</span>
+          <input id="renameInput" type="text" maxlength="120" required autocomplete="off" />
+        </label>
+        <div class="dialog-actions">
+          <button type="button" class="btn ghost" id="renameCancel">Annuler</button>
+          <button type="submit" class="btn primary" id="renameSubmit">Enregistrer</button>
+        </div>
+      </form>
+    </dialog>
+
     <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
 
     <script src="/js/library.js"></script>
+    <script src="/js/contents.js"></script>
     <script src="/js/app.js"></script>
   </body>
 </html>
