@@ -4,13 +4,50 @@ const configWarning = document.getElementById("configWarning");
 const progressCard = document.getElementById("progressCard");
 const stepsEl = document.getElementById("steps");
 const progressDetail = document.getElementById("progressDetail");
+const progressFill = document.getElementById("progressFill");
 const errorBox = document.getElementById("errorBox");
 const resultCard = document.getElementById("resultCard");
 const playerLink = document.getElementById("playerLink");
 const playerFrame = document.getElementById("playerFrame");
 
+const videoInput = document.getElementById("videoInput");
+const dropzone = document.getElementById("dropzone");
+const dropTitle = document.getElementById("dropTitle");
+const dropHint = document.getElementById("dropHint");
+
+const tabs = [...document.querySelectorAll(".tab")];
+const panels = {
+  convert: document.getElementById("panel-convert"),
+  library: document.getElementById("panel-library"),
+};
+
 const STEP_ORDER = ["converting", "uploading", "done"];
 let configured = false;
+
+// ---------- Onglets ----------
+
+function activateTab(name, updateHash = true) {
+  if (!panels[name]) name = "convert";
+  for (const tab of tabs) {
+    const active = tab.dataset.tab === name;
+    tab.classList.toggle("is-active", active);
+    tab.setAttribute("aria-selected", String(active));
+  }
+  for (const [key, panel] of Object.entries(panels)) {
+    panel.hidden = key !== name;
+  }
+  if (updateHash) {
+    history.replaceState(null, "", name === "library" ? "#library" : "#convert");
+  }
+  if (name === "library") window.TkLibrary?.activate();
+}
+
+for (const tab of tabs) {
+  tab.addEventListener("click", () => activateTab(tab.dataset.tab));
+}
+activateTab(location.hash === "#library" ? "library" : "convert", false);
+
+// ---------- Configuration ----------
 
 fetch("/api/config")
   .then((r) => r.json())
@@ -19,10 +56,59 @@ fetch("/api/config")
     if (!configured) {
       configWarning.hidden = false;
       submitBtn.disabled = true;
-      submitBtn.textContent = "TikTok non configuré";
+      submitBtn.querySelector("span").textContent = "TikTok non configuré";
     }
   })
   .catch(() => {});
+
+// ---------- Zone de dépôt ----------
+
+function formatFileSize(bytes) {
+  if (bytes < 1024 * 1024) return `${Math.max(1, Math.round(bytes / 1024))} Ko`;
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} Mo`;
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} Go`;
+}
+
+function updateFileInfo() {
+  const file = videoInput.files?.[0];
+  if (!file) {
+    dropzone.classList.remove("has-file");
+    dropTitle.textContent = "Dépose ta vidéo ici";
+    dropHint.textContent = "ou clique pour parcourir · MP4, MOV, WebM · jusqu'à 4 Go";
+    return;
+  }
+  dropzone.classList.add("has-file");
+  dropTitle.textContent = file.name;
+  dropHint.textContent = `${formatFileSize(file.size)} · clique pour changer de vidéo`;
+}
+
+videoInput.addEventListener("change", updateFileInfo);
+
+for (const type of ["dragenter", "dragover"]) {
+  dropzone.addEventListener(type, (event) => {
+    event.preventDefault();
+    dropzone.classList.add("is-drag");
+  });
+}
+for (const type of ["dragleave", "drop"]) {
+  dropzone.addEventListener(type, (event) => {
+    event.preventDefault();
+    dropzone.classList.remove("is-drag");
+  });
+}
+dropzone.addEventListener("drop", (event) => {
+  const files = event.dataTransfer?.files;
+  if (files?.length) {
+    videoInput.files = files;
+    updateFileInfo();
+  }
+});
+
+// ---------- Envoi et suivi ----------
+
+function setProgress(percent) {
+  progressFill.style.width = `${percent}%`;
+}
 
 form.addEventListener("submit", async (event) => {
   event.preventDefault();
@@ -35,7 +121,9 @@ form.addEventListener("submit", async (event) => {
     li.classList.remove("active", "done", "failed");
   }
   progressDetail.textContent = "Envoi de la vidéo…";
+  setProgress(4);
   submitBtn.disabled = true;
+  progressCard.scrollIntoView({ behavior: "smooth", block: "nearest" });
 
   try {
     const response = await fetch("/upload", {
@@ -75,10 +163,14 @@ function renderJob(job) {
 
   if (job.status === "converting") {
     progressDetail.textContent = "Conversion en HLS chiffré (FFmpeg)…";
+    setProgress(12);
   } else if (job.status === "uploading") {
+    const total = job.segmentsTotal || 1;
     progressDetail.textContent = `Envoi des PNG : ${job.segmentsUploaded} / ${job.segmentsTotal || "?"}`;
+    setProgress(15 + (job.segmentsUploaded / total) * 85);
   } else if (job.status === "done") {
     progressDetail.textContent = "Vidéo prête.";
+    setProgress(100);
   }
 }
 
@@ -95,6 +187,7 @@ async function followJob(jobId) {
       playerLink.href = job.playerUrl;
       playerFrame.src = job.playerUrl;
       resultCard.hidden = false;
+      resultCard.scrollIntoView({ behavior: "smooth", block: "nearest" });
       return;
     }
     await new Promise((resolve) => setTimeout(resolve, 700));

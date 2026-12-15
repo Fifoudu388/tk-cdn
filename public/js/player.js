@@ -1,8 +1,10 @@
 const video = document.getElementById("video");
 const overlay = document.getElementById("overlay");
+const overlayText = document.getElementById("overlayText");
 
-function showOverlay(message) {
-  overlay.textContent = message;
+function showOverlay(message, isError = false) {
+  overlayText.textContent = message;
+  overlay.classList.toggle("is-error", isError);
   overlay.hidden = false;
 }
 
@@ -12,7 +14,7 @@ function hideOverlay() {
 
 function fail(message) {
   console.error(message);
-  showOverlay(message);
+  showOverlay(message, true);
 }
 
 async function ensureServiceWorker() {

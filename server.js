@@ -7,7 +7,7 @@ import multer from "multer";
 import { config } from "./lib/config.js";
 import { getJob, publicJob } from "./lib/jobs.js";
 import { startJob } from "./lib/pipeline.js";
-import { resolveImageUrls } from "./lib/tiktok.js";
+import { deleteImages, listLibrary, resolveImageUrls } from "./lib/tiktok.js";
 
 for (const dir of [config.outputsDir, config.tmpDir]) {
   fs.mkdirSync(dir, { recursive: true });
@@ -61,6 +61,35 @@ app.get("/api/jobs/:id", (req, res) => {
   const job = getJob(req.params.id);
   if (!job) return res.status(404).json({ error: "Traitement introuvable." });
   res.json(publicJob(job));
+});
+
+// Bibliothèque TikTok : liste et suppression des images envoyées.
+app.get("/api/library", requireTiktok, async (req, res) => {
+  try {
+    res.json({ images: await listLibrary() });
+  } catch (err) {
+    console.error("[library]", err);
+    res.status(502).json({ error: err.message });
+  }
+});
+
+app.delete("/api/library", requireTiktok, express.json(), async (req, res) => {
+  const ids = req.body?.ids;
+  if (
+    !Array.isArray(ids) ||
+    ids.length === 0 ||
+    ids.length > 100 ||
+    ids.some((id) => !/^\d+$/.test(String(id)))
+  ) {
+    return res.status(400).json({ error: "Liste d'identifiants invalide." });
+  }
+  try {
+    const results = await deleteImages(ids.map(String));
+    res.json({ results });
+  } catch (err) {
+    console.error("[library]", err);
+    res.status(502).json({ error: err.message });
+  }
 });
 
 // La playlist est réécrite à la demande avec des URLs CDN signées et à jour.

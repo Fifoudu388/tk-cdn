@@ -4,55 +4,215 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>TK-CDN — Vidéo cachée dans des PNG sur le CDN TikTok</title>
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect width='24' height='24' rx='6' fill='%238b7cff'/%3E%3Cpath d='M9 6.5v11l8.5-5.5z' fill='white'/%3E%3C/svg%3E" />
+    <meta name="description" content="Convertit une vidéo en HLS chiffré, la cache dans des PNG et la sert via le CDN de TikTok." />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Sora:wght@500;600;700&display=swap"
+      rel="stylesheet"
+    />
     <link rel="stylesheet" href="/style.css" />
   </head>
   <body>
-    <main>
-      <header>
-        <h1>TK-CDN</h1>
-        <p class="subtitle">
-          Une vidéo convertie en HLS chiffré AES-128, cachée dans des PNG, hébergée sur le CDN de TikTok.
-        </p>
-      </header>
+    <header class="topbar">
+      <div class="topbar-inner">
+        <a class="brand" href="#convert" aria-label="TK-CDN, accueil">
+          <span class="brand-mark" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="currentColor"><path d="M8 5.2v13.6a.6.6 0 0 0 .92.5l10.6-6.8a.6.6 0 0 0 0-1L8.92 4.7A.6.6 0 0 0 8 5.2Z" /></svg>
+          </span>
+          <span class="brand-name">tk<span>·</span>cdn</span>
+        </a>
 
-      <div id="configWarning" class="notice warning" hidden>
-        TikTok n'est pas configuré. Ajoutez <code>TIKTOK_ORG_ID</code> et <code>TIKTOK_COOKIE</code>
-        dans le fichier <code>.env</code>, puis relancez le serveur.
+        <nav class="tabs" role="tablist" aria-label="Sections">
+          <button
+            type="button"
+            class="tab is-active"
+            id="tab-convert"
+            role="tab"
+            aria-selected="true"
+            aria-controls="panel-convert"
+            data-tab="convert"
+          >
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 16V4m0 0 4 4m-4-4L8 8M4 16v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2" /></svg>
+            <span>Convertir</span>
+          </button>
+          <button
+            type="button"
+            class="tab"
+            id="tab-library"
+            role="tab"
+            aria-selected="false"
+            aria-controls="panel-library"
+            data-tab="library"
+          >
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="4" width="7" height="7" rx="1.5" /><rect x="13" y="4" width="7" height="7" rx="1.5" /><rect x="4" y="13" width="7" height="7" rx="1.5" /><rect x="13" y="13" width="7" height="7" rx="1.5" /></svg>
+            <span>Bibliothèque</span>
+            <span class="tab-badge" id="libraryBadge" hidden>0</span>
+          </button>
+        </nav>
       </div>
+    </header>
 
-      <form id="uploadForm" class="card">
-        <label>
-          Vidéo
-          <input type="file" name="video" accept="video/*" required />
-        </label>
-        <label>
-          Durée des segments (secondes)
-          <input type="number" name="seg" value="6" min="2" max="10" required />
-        </label>
-        <button type="submit" id="submitBtn">Envoyer et convertir</button>
-      </form>
+    <main class="wrap">
+      <!-- Onglet Convertir -->
+      <section class="panel" id="panel-convert" role="tabpanel" aria-labelledby="tab-convert">
+        <div class="hero">
+          <p class="eyebrow">HLS <span>·</span> AES-128 <span>·</span> PNG</p>
+          <h1>Tes vidéos, hébergées par le CDN de <em>TikTok</em>.</h1>
+          <p class="lead">
+            Dépose une vidéo. Elle est convertie en streaming chiffré, cachée dans des images PNG,
+            puis servie par le CDN de TikTok.
+          </p>
+        </div>
 
-      <section id="progressCard" class="card" hidden>
-        <h2>Traitement en cours</h2>
-        <ol id="steps">
-          <li data-step="converting"><span class="dot"></span>Conversion en HLS chiffré (FFmpeg)</li>
-          <li data-step="uploading"><span class="dot"></span>Camouflage en PNG et envoi vers TikTok</li>
-          <li data-step="done"><span class="dot"></span>Terminé</li>
-        </ol>
-        <p id="progressDetail" class="muted"></p>
-        <p id="errorBox" class="notice error" hidden></p>
+        <div id="configWarning" class="callout warning" hidden>
+          TikTok n'est pas configuré. Ajoutez <code>TIKTOK_ORG_ID</code> et <code>TIKTOK_COOKIE</code>
+          dans le fichier <code>.env</code>, puis relancez le serveur.
+        </div>
+
+        <form id="uploadForm" class="card">
+          <label class="dropzone" id="dropzone">
+            <input id="videoInput" type="file" name="video" accept="video/*" required />
+            <span class="dropzone-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 16V4m0 0 4 4m-4-4L8 8M4 16v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2" /></svg>
+            </span>
+            <span class="dropzone-title" id="dropTitle">Dépose ta vidéo ici</span>
+            <span class="dropzone-hint" id="dropHint">ou clique pour parcourir · MP4, MOV, WebM · jusqu'à 4 Go</span>
+          </label>
+
+          <div class="form-row">
+            <label class="field">
+              <span class="field-label">Durée des segments</span>
+              <span class="field-input">
+                <input type="number" name="seg" id="segInput" value="6" min="2" max="10" step="1" required />
+                <span class="field-unit">secondes</span>
+              </span>
+            </label>
+            <button type="submit" id="submitBtn" class="btn primary">
+              <span>Envoyer et convertir</span>
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14m0 0-5-5m5 5-5 5" /></svg>
+            </button>
+          </div>
+          <p class="hint">Chaque segment devient une image PNG envoyée dans ta bibliothèque TikTok Business.</p>
+        </form>
+
+        <section id="progressCard" class="card" hidden aria-live="polite">
+          <div class="card-head">
+            <h2>Traitement en cours</h2>
+          </div>
+          <ol id="steps" class="steps">
+            <li data-step="converting">
+              <span class="step-index">1</span>
+              <div class="step-text">
+                <p class="step-title">Conversion HLS chiffrée</p>
+                <p class="step-desc">FFmpeg encode en H.264 + AAC et chiffre chaque segment en AES-128.</p>
+              </div>
+            </li>
+            <li data-step="uploading">
+              <span class="step-index">2</span>
+              <div class="step-text">
+                <p class="step-title">Camouflage et envoi</p>
+                <p class="step-desc">Chaque segment est caché dans les pixels d'un PNG puis envoyé à TikTok.</p>
+              </div>
+            </li>
+            <li data-step="done">
+              <span class="step-index">3</span>
+              <div class="step-text">
+                <p class="step-title">Prêt à lire</p>
+                <p class="step-desc">La playlist pointe vers les images hébergées sur le CDN.</p>
+              </div>
+            </li>
+          </ol>
+          <div class="progress-wrap">
+            <div class="progress-track"><div class="progress-fill" id="progressFill"></div></div>
+            <p id="progressDetail" class="muted">Envoi de la vidéo…</p>
+          </div>
+          <p id="errorBox" class="callout error" hidden></p>
+        </section>
+
+        <section id="resultCard" class="card" hidden>
+          <div class="card-head">
+            <div>
+              <h2>Lecture prête</h2>
+              <p class="muted">Ta vidéo est servie depuis le CDN de TikTok.</p>
+            </div>
+            <a id="playerLink" class="btn secondary" href="#" target="_blank" rel="noopener">
+              <span>Ouvrir dans un onglet</span>
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 5h5v5M19 5l-8 8M11 5H6a1 1 0 0 0-1 1v12a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-5" /></svg>
+            </a>
+          </div>
+          <div class="player-shell">
+            <iframe id="playerFrame" title="Lecteur vidéo" allowfullscreen></iframe>
+          </div>
+        </section>
       </section>
 
-      <section id="resultCard" hidden>
-        <h2>Lecture</h2>
-        <p>
-          <a id="playerLink" href="#" target="_blank" rel="noopener">
-            Ouvrir le lecteur dans un nouvel onglet
-          </a>
-        </p>
-        <iframe id="playerFrame" title="Lecteur vidéo" allowfullscreen></iframe>
+      <!-- Onglet Bibliothèque -->
+      <section class="panel" id="panel-library" role="tabpanel" aria-labelledby="tab-library" hidden>
+        <div class="hero compact">
+          <p class="eyebrow">Bibliothèque TikTok</p>
+          <h1>Images envoyées sur <em>TikTok</em>.</h1>
+          <p class="lead">
+            Retrouve les segments envoyés dans ta bibliothèque Business Center. Sélectionne ceux à
+            retirer, puis confirme la suppression.
+          </p>
+        </div>
+
+        <div id="libToolbar" class="lib-toolbar" hidden>
+          <label class="check-all">
+            <input type="checkbox" id="libSelectAll" />
+            <span>Tout sélectionner</span>
+          </label>
+          <div class="lib-actions">
+            <span class="muted" id="libCount"></span>
+            <button type="button" id="libRefresh" class="btn ghost icon-btn" title="Actualiser la liste" aria-label="Actualiser la liste">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2.3 5.7M20 5v6h-6" /></svg>
+            </button>
+            <button type="button" id="libDelete" class="btn danger" disabled>
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h16M9 7V5a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2m-8 0 1 12a2 2 0 0 0 2 2h4a2 2 0 0 0 2-2l1-12M10 11v6M14 11v6" /></svg>
+              <span>Supprimer</span>
+            </button>
+          </div>
+        </div>
+
+        <div id="libMessage" class="callout error" hidden></div>
+        <div id="libGrid" class="lib-grid"></div>
+        <div id="libSkeleton" class="lib-grid" hidden></div>
+        <div id="libEmpty" class="empty" hidden>
+          <div class="empty-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2.5" /><circle cx="8.5" cy="9.5" r="1.5" /><path d="m21 15-5-5-9 9" /></svg>
+          </div>
+          <p class="empty-title">Aucune image dans la bibliothèque</p>
+          <p class="muted">Envoie une vidéo depuis l'onglet Convertir : ses segments apparaîtront ici.</p>
+        </div>
       </section>
     </main>
+
+    <footer class="foot">Démo éducative · les images sont stockées sur ton compte TikTok Business.</footer>
+
+    <dialog id="confirmDialog" class="dialog" aria-labelledby="confirmTitle">
+      <div class="dialog-body">
+        <div class="dialog-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h16M9 7V5a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2m-8 0 1 12a2 2 0 0 0 2 2h4a2 2 0 0 0 2-2l1-12M10 11v6M14 11v6" /></svg>
+        </div>
+        <h2 id="confirmTitle">Supprimer ces images ?</h2>
+        <p id="confirmText" class="muted"></p>
+        <ul id="confirmList" class="confirm-list"></ul>
+        <p class="dialog-warn">
+          Cette action est définitive. Les vidéos déjà converties qui utilisent ces segments ne
+          pourront plus être lues.
+        </p>
+        <div class="dialog-actions">
+          <button type="button" class="btn ghost" id="confirmCancel">Annuler</button>
+          <button type="button" class="btn danger" id="confirmOk">Supprimer définitivement</button>
+        </div>
+      </div>
+    </dialog>
+
+    <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+
+    <script src="/js/library.js"></script>
     <script src="/js/app.js"></script>
   </body>
 </html>
