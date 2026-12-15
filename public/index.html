@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="fr">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>TK-CDN — Vidéo cachée dans des PNG sur le CDN TikTok</title>
+    <link rel="stylesheet" href="/style.css" />
+  </head>
+  <body>
+    <main>
+      <header>
+        <h1>TK-CDN</h1>
+        <p class="subtitle">
+          Une vidéo convertie en HLS chiffré AES-128, cachée dans des PNG, hébergée sur le CDN de TikTok.
+        </p>
+      </header>
+
+      <div id="configWarning" class="notice warning" hidden>
+        TikTok n'est pas configuré. Ajoutez <code>TIKTOK_ORG_ID</code> et <code>TIKTOK_COOKIE</code>
+        dans le fichier <code>.env</code>, puis relancez le serveur.
+      </div>
+
+      <form id="uploadForm" class="card">
+        <label>
+          Vidéo
+          <input type="file" name="video" accept="video/*" required />
+        </label>
+        <label>
+          Durée des segments (secondes)
+          <input type="number" name="seg" value="6" min="2" max="10" required />
+        </label>
+        <button type="submit" id="submitBtn">Envoyer et convertir</button>
+      </form>
+
+      <section id="progressCard" class="card" hidden>
+        <h2>Traitement en cours</h2>
+        <ol id="steps">
+          <li data-step="converting"><span class="dot"></span>Conversion en HLS chiffré (FFmpeg)</li>
+          <li data-step="uploading"><span class="dot"></span>Camouflage en PNG et envoi vers TikTok</li>
+          <li data-step="done"><span class="dot"></span>Terminé</li>
+        </ol>
+        <p id="progressDetail" class="muted"></p>
+        <p id="errorBox" class="notice error" hidden></p>
+      </section>
+
+      <section id="resultCard" hidden>
+        <h2>Lecture</h2>
+        <p>
+          <a id="playerLink" href="#" target="_blank" rel="noopener">
+            Ouvrir le lecteur dans un nouvel onglet
+          </a>
+        </p>
+        <iframe id="playerFrame" title="Lecteur vidéo" allowfullscreen></iframe>
+      </section>
+    </main>
+    <script src="/js/app.js"></script>
+  </body>
+</html>
