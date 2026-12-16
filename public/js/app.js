@@ -244,7 +244,10 @@ function resetSteps() {
 function uploadVideo(file, seg, jobId, onProgress) {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
-    xhr.open("POST", `/upload?id=${encodeURIComponent(jobId)}`);
+    xhr.open(
+      "POST",
+      `/upload?id=${encodeURIComponent(jobId)}&seg=${encodeURIComponent(seg)}`
+    );
     xhr.upload.addEventListener("progress", (event) => {
       if (event.lengthComputable) onProgress(event.loaded, event.total);
     });
@@ -271,8 +274,8 @@ function uploadVideo(file, seg, jobId, onProgress) {
     });
 
     const data = new FormData();
-    data.append("video", file);
     data.append("seg", String(seg));
+    data.append("video", file);
     xhr.send(data);
   });
 }

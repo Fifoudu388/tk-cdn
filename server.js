@@ -37,7 +37,7 @@ import {
   UUID_RE,
 } from "./lib/jobs.js";
 import { extractSegment } from "./lib/png.js";
-import { resumeJob, startJob } from "./lib/pipeline.js";
+import { resumeJob, startJobFromStream } from "./lib/pipeline.js";
 import { deleteImages, listLibrary, resolveImageUrls } from "./lib/tiktok.js";
 import { initUsers, publicUser, verifyCredentials } from "./lib/users.js";
 
@@ -94,8 +94,35 @@ void cleanStaleUploads();
 
 const app = express();
 
+// Envoi vidéo : le fichier part directement dans le pipeline (lu en flux par
+// FFmpeg), sans être écrit en entier sur disque. Le repli disque n'est fait
+// que pour un MP4 dont l'index (moov) est à la fin du fichier.
 const upload = multer({
-  dest: config.tmpDir,
+  storage: {
+    _handleFile(req, file, cb) {
+      const requested = Math.round(Number(req.query.seg ?? req.body?.seg) || 6);
+      const seg = Math.max(2, Math.min(10, requested));
+      const requestedId = typeof req.query.id === "string" ? req.query.id : null;
+      const contentLength = Number(req.headers["content-length"]);
+      const meta = {
+        name: cleanFileName(file.originalname),
+        size: Number.isFinite(contentLength) && contentLength > 0 ? contentLength : null,
+        owner: req.user?.username || null,
+      };
+      startJobFromStream(file.stream, seg, meta, requestedId)
+        .then(({ job, uploadDone }) => {
+          req.streamJob = job;
+          uploadDone.then(
+            (bytes) => cb(null, { size: bytes, jobId: job.id, originalname: file.originalname }),
+            (err) => cb(err)
+          );
+        })
+        .catch((err) => cb(err));
+    },
+    _removeFile(req, file, cb) {
+      cb(null);
+    },
+  },
   limits: { fileSize: 4 * 1024 * 1024 * 1024, files: 1 }, // 4 Go
 });
 
@@ -287,6 +314,31 @@ function isRecentlyDeleted(image) {
 
 // ---------- Contenus envoyés ----------
 
+function isJobResumable(job) {
+  if (job.status !== "error") return false;
+  const jobDir = path.join(config.outputsDir, job.id);
+  if (fs.existsSync(path.join(jobDir, "source"))) return true;
+  const expectedTotal = Number(job.segmentsTotal) || 0;
+  if (expectedTotal <= 0) return false;
+  const uploaded = Array.isArray(job.segments)
+    ? job.segments.filter((entry) => entry?.segment && entry?.webUri).length
+    : 0;
+  if (uploaded >= expectedTotal) return false;
+  let localCount = 0;
+  try {
+    localCount = fs
+      .readdirSync(jobDir)
+      .filter((name) => /^seg_\d{5}\.ts$/.test(name)).length;
+  } catch {
+    return false;
+  }
+  return (
+    (localCount === expectedTotal || localCount === expectedTotal - uploaded) &&
+    fs.existsSync(path.join(jobDir, "master.m3u8")) &&
+    fs.existsSync(path.join(jobDir, "enc.key"))
+  );
+}
+
 function contentFromJob(job, libraryByJob = new Map()) {
   const segments = Array.isArray(job.segments) ? job.segments : [];
   const seen = new Set();
@@ -326,7 +378,7 @@ function contentFromJob(job, libraryByJob = new Map()) {
       job.status === "done" &&
       fs.existsSync(path.join(config.outputsDir, job.id, "master.m3u8")) &&
       fs.existsSync(path.join(config.outputsDir, job.id, "enc.key")),
-    resumable: job.status === "error" && fs.existsSync(path.join(config.outputsDir, job.id, "source")),
+    resumable: isJobResumable(job),
     dropbox: publicDropboxState(job),
   };
 }
@@ -844,31 +896,10 @@ app.delete("/api/contents/:id", requireTiktok, async (req, res) => {
 });
 
 app.post("/upload", requireTiktok, upload.single("video"), async (req, res) => {
-  if (!req.file) {
+  if (!req.file?.jobId) {
     return res.status(400).json({ error: "Aucune vidéo reçue (champ « video »)." });
   }
-  try {
-    const requested = Math.round(Number(req.body.seg) || 6);
-    const seg = Math.max(2, Math.min(10, requested));
-    const requestedId = typeof req.query.id === "string" ? req.query.id : null;
-    const job = await startJob(
-      req.file.path,
-      seg,
-      {
-        name: cleanFileName(req.file.originalname),
-        size: req.file.size,
-        owner: req.user.username,
-      },
-      requestedId
-    );
-    res.status(202).json({ jobId: job.id });
-  } catch (err) {
-    console.error(err);
-    await fsp.rm(req.file?.path, { force: true }).catch(() => {});
-    const statusCode = Number.isFinite(err?.statusCode) ? err.statusCode : 500;
-    const message = err?.userMessage || `Impossible de démarrer le traitement : ${err.message}`;
-    res.status(statusCode).json({ error: message });
-  }
+  res.status(202).json({ jobId: req.file.jobId });
 });
 
 app.get("/api/jobs/:id", (req, res) => {
@@ -1203,7 +1234,7 @@ app.use((err, req, res, next) => {
     }
     return res.status(507).json({
       error:
-        "Espace disque insuffisant sur le serveur : la vidéo n'a pas pu être enregistrée. Libère de l'espace puis réessaie.",
+        "Espace disque insuffisant sur le serveur : la vidéo n'a pas pu être traitée. Libère de l'espace puis réessaie.",
     });
   }
   if (err instanceof multer.MulterError) {
@@ -1218,6 +1249,11 @@ app.use((err, req, res, next) => {
   }
   if (err?.type === "entity.parse.failed") {
     return res.status(400).json({ error: "Requête invalide." });
+  }
+  if (Number.isFinite(err?.statusCode) && err.statusCode >= 400 && err.statusCode < 600) {
+    return res.status(err.statusCode).json({
+      error: err.userMessage || err.message || "Le traitement a échoué.",
+    });
   }
   console.error(err);
   res.status(500).json({ error: "Erreur interne du serveur." });
