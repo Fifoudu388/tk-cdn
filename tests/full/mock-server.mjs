@@ -1,0 +1,283 @@
+// Mock local des API TikTok Business et Dropbox pour les tests d'intégration.
+// Aucun compte réel n'est utilisé : les requêtes du serveur sont redirigées ici.
+import http from "node:http";
+
+const PORT = Number(process.env.MOCK_PORT || 4599);
+const images = new Map(); // webUri -> { webUri, fileId, name, uploadName, bytes, createdAt }
+const files = new Map(); // remotePath -> { bytes, modified }
+let nextImage = 1;
+let nextFileId = 1001;
+const config = {
+  tiktokUploadFail: false,
+  tiktokListFail: false,
+  tiktokDeleteFail: false,
+  dropboxFail: false,
+  dropboxListFail: false,
+  cdnFail: false,
+};
+
+function readBody(req) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    req.on("data", (chunk) => chunks.push(chunk));
+    req.on("end", () => resolve(Buffer.concat(chunks)));
+    req.on("error", reject);
+  });
+}
+
+function json(res, status, data) {
+  const body = Buffer.from(JSON.stringify(data));
+  res.writeHead(status, {
+    "Content-Type": "application/json",
+    "Content-Length": body.length,
+  });
+  res.end(body);
+}
+
+function text(res, status, message) {
+  const body = Buffer.from(String(message));
+  res.writeHead(status, { "Content-Type": "text/plain", "Content-Length": body.length });
+  res.end(body);
+}
+
+function materialInfos() {
+  return [...images.values()].map((image) => ({
+    base_info: {
+      file_id: image.fileId,
+      material_name: image.name || image.uploadName,
+      create_time: new Date(image.createdAt).toISOString().slice(0, 19).replace("T", " "),
+      image_url: `https://mockcdn.tiktok.test/${image.webUri}~tplv-mock.png?x-expires=${Math.floor(Date.now() / 1000) + 86400}`,
+      resolution: { width: 640, height: 360 },
+    },
+  }));
+}
+
+const server = http.createServer(async (req, res) => {
+  try {
+    const url = new URL(req.url, `http://127.0.0.1:${PORT}`);
+    const pathname = url.pathname;
+
+    // ----- Contrôle du mock -----
+    if (pathname === "/__mock/config" && req.method === "POST") {
+      const data = JSON.parse((await readBody(req)).toString("utf8") || "{}");
+      Object.assign(config, data);
+      return json(res, 200, { ok: true, config });
+    }
+    if (pathname === "/__mock/state" && req.method === "GET") {
+      return json(res, 200, {
+        config,
+        images: [...images.values()].map((image) => ({
+          webUri: image.webUri,
+          fileId: image.fileId,
+          name: image.name || image.uploadName,
+          bytes: image.bytes.length,
+        })),
+        files: [...files.entries()].map(([path, entry]) => ({
+          path,
+          size: entry.bytes.length,
+          modified: entry.modified,
+        })),
+      });
+    }
+    if (pathname === "/__mock/delete-image" && req.method === "POST") {
+      const data = JSON.parse((await readBody(req)).toString("utf8") || "{}");
+      const target = [...images.values()].find(
+        (image) =>
+          image.webUri === data.webUri ||
+          (data.name && (image.name === data.name || image.uploadName === data.name))
+      );
+      if (target) images.delete(target.webUri);
+      return json(res, 200, { ok: Boolean(target) });
+    }
+    if (pathname === "/__mock/delete-file" && req.method === "POST") {
+      const data = JSON.parse((await readBody(req)).toString("utf8") || "{}");
+      const existed = files.delete(data.path);
+      return json(res, 200, { ok: existed });
+    }
+    if (pathname === "/__mock/download" && req.method === "POST") {
+      const data = JSON.parse((await readBody(req)).toString("utf8") || "{}");
+      const entry = files.get(String(data.path || ""));
+      if (!entry) return text(res, 404, "not found");
+      res.writeHead(200, { "Content-Type": "application/octet-stream", "Content-Length": entry.bytes.length });
+      return res.end(entry.bytes);
+    }
+    if (pathname === "/__mock/reset" && req.method === "POST") {
+      images.clear();
+      files.clear();
+      nextImage = 1;
+      nextFileId = 1001;
+      Object.assign(config, {
+        tiktokUploadFail: false,
+        tiktokListFail: false,
+        tiktokDeleteFail: false,
+        dropboxFail: false,
+        dropboxListFail: false,
+        cdnFail: false,
+      });
+      return json(res, 200, { ok: true });
+    }
+
+    // ----- TikTok Business (simulation) -----
+    if (pathname === "/tiktok/api/v3/bm/material/image/upload/" && req.method === "POST") {
+      if (config.tiktokUploadFail) {
+        return json(res, 200, { code: 40001, msg: "Refus simulé de l'upload TikTok" });
+      }
+      const raw = await readBody(req);
+      let uploadName = `image_${nextImage}`;
+      let fileBytes = raw;
+      try {
+        const contentType = req.headers["content-type"] || "";
+        const form = await new Response(raw, { headers: { "content-type": contentType } }).formData();
+        const file = form.get("Filedata");
+        if (file && typeof file === "object") {
+          if (typeof file.name === "string") uploadName = file.name.replace(/\.png$/i, "");
+          if (typeof file.arrayBuffer === "function") {
+            fileBytes = Buffer.from(await file.arrayBuffer());
+          }
+        }
+      } catch {
+        // nom par défaut
+      }
+      const webUri = `img_${nextImage++}`;
+      images.set(webUri, {
+        webUri,
+        fileId: String(nextFileId++),
+        name: uploadName,
+        uploadName,
+        bytes: fileBytes,
+        createdAt: Date.now(),
+      });
+      return json(res, 200, {
+        code: 0,
+        data: { image_info: { web_uri: webUri, width: 640, height: 360 } },
+      });
+    }
+
+    if (pathname === "/tiktok/api/v3/bm/material/image/create/" && req.method === "POST") {
+      const data = JSON.parse((await readBody(req)).toString("utf8") || "{}");
+      const image = images.get(data.web_uri);
+      if (!image) return json(res, 200, { code: 40004, msg: "Image inconnue" });
+      if (typeof data.name === "string" && data.name.trim()) image.name = data.name.trim();
+      return json(res, 200, { code: 0, data: {} });
+    }
+
+    if (pathname === "/tiktok/api/v3/bm/material/list/" && req.method === "POST") {
+      if (config.tiktokListFail) {
+        return json(res, 200, { code: 40002, msg: "Bibliothèque indisponible (simulation)" });
+      }
+      const data = JSON.parse((await readBody(req)).toString("utf8") || "{}");
+      const page = Math.max(1, Number(data.page) || 1);
+      const size = 50;
+      const all = materialInfos().reverse();
+      return json(res, 200, {
+        code: 0,
+        data: { material_infos: all.slice((page - 1) * size, page * size) },
+      });
+    }
+
+    if (pathname === "/tiktok/api/v3/bm/material/delete/" && req.method === "POST") {
+      if (config.tiktokDeleteFail) {
+        return json(res, 200, { code: 40003, msg: "Suppression refusée (simulation)" });
+      }
+      const data = JSON.parse((await readBody(req)).toString("utf8") || "{}");
+      const ids = new Set((Array.isArray(data.ids) ? data.ids : []).map(String));
+      for (const [webUri, image] of [...images.entries()]) {
+        if (ids.has(String(image.fileId))) images.delete(webUri);
+      }
+      return json(res, 200, { code: 0, data: {} });
+    }
+
+    // CDN d'images TikTok (simulation)
+    if (pathname.startsWith("/cdn/")) {
+      const rawName = decodeURIComponent(pathname.slice("/cdn/".length));
+      const webUri = rawName.split("~")[0];
+      const image = images.get(webUri);
+      if (!image || config.cdnFail) return text(res, 404, "Image CDN introuvable");
+      res.writeHead(200, {
+        "Content-Type": "image/png",
+        "Content-Length": image.bytes.length,
+      });
+      return res.end(image.bytes);
+    }
+
+    // ----- Dropbox (simulation) -----
+    if (pathname === "/dropbox-api/oauth2/token" && req.method === "POST") {
+      await readBody(req);
+      return json(res, 200, {
+        access_token: "mock-dropbox-token",
+        token_type: "bearer",
+        expires_in: 14400,
+      });
+    }
+
+    if (pathname === "/dropbox-api/2/files/list_folder" && req.method === "POST") {
+      if (config.dropboxListFail) return text(res, 500, "Erreur Dropbox simulée");
+      const data = JSON.parse((await readBody(req)).toString("utf8") || "{}");
+      const folder = String(data.path || "").replace(/\/+$/, "");
+      const prefix = `${folder}/`;
+      const entries = [];
+      for (const [filePath, entry] of files.entries()) {
+        if (!filePath.startsWith(prefix)) continue;
+        const name = filePath.slice(prefix.length);
+        if (!name || name.includes("/")) continue;
+        entries.push({
+          ".tag": "file",
+          name,
+          path_display: filePath,
+          size: entry.bytes.length,
+          client_modified: entry.modified,
+          server_modified: entry.modified,
+        });
+      }
+      return json(res, 200, { entries, cursor: "mock-cursor", has_more: false });
+    }
+
+    if (pathname === "/dropbox-api/2/files/list_folder/continue" && req.method === "POST") {
+      await readBody(req);
+      return json(res, 200, { entries: [], cursor: "mock-cursor", has_more: false });
+    }
+
+    if (pathname === "/dropbox-content/2/files/upload" && req.method === "POST") {
+      const raw = await readBody(req);
+      if (config.dropboxFail) {
+        return json(res, 500, { error_summary: "internal_error/simulated" });
+      }
+      const arg = JSON.parse(req.headers["dropbox-api-arg"] || "{}");
+      const remotePath = String(arg.path || "");
+      if (!remotePath.startsWith("/tk-cdn/")) {
+        return json(res, 409, { error_summary: "path/malformed_path/simulated" });
+      }
+      files.set(remotePath, { bytes: raw, modified: new Date().toISOString() });
+      return json(res, 200, {
+        name: remotePath.split("/").pop(),
+        path_display: remotePath,
+        path_lower: remotePath.toLowerCase(),
+        size: raw.length,
+      });
+    }
+
+    if (pathname === "/dropbox-content/2/files/download" && req.method === "POST") {
+      await readBody(req);
+      if (config.dropboxFail) return text(res, 500, "Erreur Dropbox simulée");
+      const arg = JSON.parse(req.headers["dropbox-api-arg"] || "{}");
+      const entry = files.get(String(arg.path || ""));
+      if (!entry) {
+        return json(res, 409, { error_summary: "path/not_found/simulated" });
+      }
+      res.writeHead(200, {
+        "Content-Type": "application/octet-stream",
+        "Content-Length": entry.bytes.length,
+        "Dropbox-API-Result": JSON.stringify({ size: entry.bytes.length }),
+      });
+      return res.end(entry.bytes);
+    }
+
+    return text(res, 404, `Route mock inconnue : ${req.method} ${pathname}`);
+  } catch (err) {
+    return json(res, 500, { error: err.message });
+  }
+});
+
+server.listen(PORT, "127.0.0.1", () => {
+  console.log(`MOCK_READY http://127.0.0.1:${PORT}`);
+});

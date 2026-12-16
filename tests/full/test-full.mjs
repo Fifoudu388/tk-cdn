@@ -1,0 +1,720 @@
+// Test d'intégration complet : upload réel (FFmpeg + pipeline), couverture
+// stockée sur TikTok (mock), dossiers/corbeille, sauvegarde Dropbox (mock) et
+// restauration sur un serveur vierge (autre DATA_DIR), y compris couverture
+// disparue de TikTok. TikTok et Dropbox sont simulés par mock-server.mjs.
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import { spawn, spawnSync } from "node:child_process";
+import { readZip } from "../../lib/archive.js";
+
+const ROOT = process.cwd();
+const FULL_DIR = "/tmp/tkcdn-full";
+const MOCK_PORT = 4599;
+const MOCK_BASE = `http://127.0.0.1:${MOCK_PORT}`;
+const DIR1 = path.join(FULL_DIR, "run1");
+const DIR2 = path.join(FULL_DIR, "run2");
+const DIR3 = path.join(FULL_DIR, "run3");
+const FFMPEG = path.join(ROOT, "node_modules", "ffmpeg-static", "ffmpeg");
+const ADMIN_USER = "Rafael";
+const ADMIN_PASS = "rafael-test-pass-123";
+const BOB_USER = "bob";
+const BOB_PASS = "bob-test-pass-123";
+
+let pass = 0;
+const failures = [];
+function check(cond, message) {
+  if (cond) {
+    pass++;
+    console.log(`  ok - ${message}`);
+  } else {
+    failures.push(message);
+    console.log(`  FAIL - ${message}`);
+  }
+}
+function eq(actual, expected, message) {
+  check(actual === expected, `${message}${actual === expected ? "" : ` (reçu ${JSON.stringify(actual)}, attendu ${JSON.stringify(expected)})`}`);
+}
+function canonical(value) {
+  if (Array.isArray(value)) return value.map(canonical);
+  if (value && typeof value === "object") {
+    const out = {};
+    for (const key of Object.keys(value).sort()) out[key] = canonical(value[key]);
+    return out;
+  }
+  return value;
+}
+const canon = (value) => JSON.stringify(canonical(value));
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+function makeServerEnv(dir, port) {
+  return {
+    ...process.env,
+    DATA_DIR: dir,
+    PORT: String(port),
+    HOST: "127.0.0.1",
+    ADMIN_USER,
+    ADMIN_PASSWORD: ADMIN_PASS,
+    SESSION_SECRET: "integration-test-secret-0123456789abcdef",
+    TIKTOK_ORG_ID: "org_test_integration",
+    TIKTOK_COOKIE: "csrftoken=testcsrf; sessionid=test-session",
+    TIKTOK_CSRF_TOKEN: "testcsrf",
+    DROPBOX_APP_KEY: "dbx_test_key",
+    DROPBOX_APP_SECRET: "dbx_test_secret",
+    DROPBOX_REFRESH_TOKEN: "dbx_test_refresh",
+    DROPBOX_BACKUP_INTERVAL_MINUTES: "60",
+    MOCK_BASE,
+  };
+}
+
+async function waitFor(fn, timeoutMs, label) {
+  const start = Date.now();
+  for (;;) {
+    try {
+      const value = await fn();
+      if (value) return value;
+    } catch {
+      // pas encore prêt
+    }
+    if (Date.now() - start > timeoutMs) throw new Error(`Timeout: ${label}`);
+    await sleep(100);
+  }
+}
+
+function startMock() {
+  const child = spawn(process.execPath, ["tests/full/mock-server.mjs"], {
+    cwd: ROOT,
+    env: { ...process.env, MOCK_PORT: String(MOCK_PORT) },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  const logs = [];
+  child.stdout.on("data", (d) => logs.push(d.toString()));
+  child.stderr.on("data", (d) => logs.push(d.toString()));
+  return { child, logs };
+}
+
+async function startServer(dir, port) {
+  const child = spawn(process.execPath, ["--import", path.join(ROOT, "tests/full/hook.mjs"), "server.js"], {
+    cwd: ROOT,
+    env: makeServerEnv(dir, port),
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  const logs = [];
+  child.stdout.on("data", (d) => logs.push(d.toString()));
+  child.stderr.on("data", (d) => logs.push(d.toString()));
+  const base = `http://127.0.0.1:${port}`;
+  await waitFor(
+    async () => {
+      if (child.exitCode !== null) throw new Error(`Serveur arrêté (${logs.join("").slice(-500)})`);
+      const res = await fetch(`${base}/login`);
+      return res.status === 200;
+    },
+    20_000,
+    `démarrage serveur ${port}`
+  );
+  return { child, base, logs, dir };
+}
+
+async function stopServer(server) {
+  if (!server?.child || server.child.exitCode !== null) return;
+  server.child.kill("SIGTERM");
+  await new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      server.child.kill("SIGKILL");
+      resolve();
+    }, 3000);
+    server.child.once("exit", () => {
+      clearTimeout(timer);
+      resolve();
+    });
+  });
+}
+
+function makeClient(base) {
+  let cookie = "";
+  const client = {
+    get cookie() {
+      return cookie;
+    },
+    async login(username, password) {
+      const res = await fetch(`${base}/api/auth/login`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ username, password }),
+      });
+      const body = await res.json().catch(() => ({}));
+      const setCookie = res.headers.getSetCookie?.()[0] || res.headers.get("set-cookie") || "";
+      const match = /tkcdn_session=([^;]+)/.exec(setCookie);
+      if (res.ok && match) cookie = `tkcdn_session=${match[1]}`;
+      return { status: res.status, data: body };
+    },
+    async request(method, apiPath, { json, form, raw, headers = {} } = {}) {
+      const h = { ...headers };
+      if (cookie) h.cookie = cookie;
+      let body;
+      if (json !== undefined) {
+        h["Content-Type"] = "application/json";
+        body = JSON.stringify(json);
+      } else if (form !== undefined) {
+        body = form;
+      } else if (raw !== undefined) {
+        body = raw;
+      }
+      const res = await fetch(`${base}${apiPath}`, { method, headers: h, body, redirect: "manual" });
+      const contentType = res.headers.get("content-type") || "";
+      let data;
+      if (contentType.includes("application/json")) {
+        data = await res.json().catch(() => null);
+      } else if (contentType.startsWith("image/") || contentType.includes("application/zip")) {
+        data = Buffer.from(await res.arrayBuffer());
+      } else {
+        data = await res.text();
+      }
+      return { status: res.status, headers: res.headers, data };
+    },
+  };
+  return client;
+}
+
+async function mockCall(pathname, { method = "GET", json } = {}) {
+  const res = await fetch(`${MOCK_BASE}${pathname}`, {
+    method,
+    headers: json !== undefined ? { "Content-Type": "application/json" } : {},
+    body: json !== undefined ? JSON.stringify(json) : undefined,
+  });
+  if (pathname === "/__mock/download") {
+    if (!res.ok) return null;
+    return Buffer.from(await res.arrayBuffer());
+  }
+  return res.json().catch(() => null);
+}
+const mockState = () => mockCall("/__mock/state");
+const mockConfig = (patch) => mockCall("/__mock/config", { method: "POST", json: patch });
+const mockDownload = (remotePath) => mockCall("/__mock/download", { method: "POST", json: { path: remotePath } });
+
+function createUserInDir(dir, username, password) {
+  const usersModule = path.join(ROOT, "lib", "users.js");
+  const code = `import(${JSON.stringify(usersModule)}).then((m) => m.createUser({ username: ${JSON.stringify(username)}, password: ${JSON.stringify(password)} })).then(() => process.exit(0)).catch((e) => { console.error(e.message); process.exit(1); })`;
+  const result = spawnSync(process.execPath, ["-e", code], {
+    cwd: ROOT,
+    env: { ...process.env, DATA_DIR: dir, ADMIN_USER, ADMIN_PASSWORD: ADMIN_PASS },
+    encoding: "utf8",
+  });
+  check(result.status === 0, `Création du compte « ${username} » dans ${path.basename(dir)}`);
+}
+
+async function waitJob(client, id, timeoutMs = 60_000) {
+  return waitFor(
+    async () => {
+      const res = await client.request("GET", `/api/jobs/${id}`);
+      if (res.status !== 200 || !res.data) return null;
+      return ["done", "error"].includes(res.data.status) ? res.data : null;
+    },
+    timeoutMs,
+    `fin du traitement ${id}`
+  );
+}
+
+async function uploadMedia(client, base, samplePath, name, seg = 2) {
+  const id = crypto.randomUUID();
+  const form = new FormData();
+  form.append("seg", String(seg));
+  form.append("video", new Blob([fs.readFileSync(samplePath)], { type: "video/mp4" }), name);
+  const res = await fetch(`${base}/upload?id=${encodeURIComponent(id)}&seg=${seg}`, {
+    method: "POST",
+    headers: client.cookie ? { cookie: client.cookie } : {},
+    body: form,
+  });
+  const data = await res.json().catch(() => ({}));
+  check(res.status === 202 && data.jobId === id, `Upload accepté (HTTP 202) pour « ${name} »`);
+  const job = await waitJob(client, id);
+  eq(job.status, "done", `Conversion terminée pour « ${name} »`);
+  check(job.segmentsTotal >= 1, `Segments produits pour « ${name} » : ${job.segmentsTotal}`);
+  return { id, job };
+}
+
+async function uploadCover(client, contentId, buffer, filename = "cover.png", type = "image/png") {
+  const form = new FormData();
+  form.append("cover", new Blob([buffer], { type }), filename);
+  return client.request("POST", `/api/media/${contentId}/cover`, { form });
+}
+
+function mediaSnapshot(payload) {
+  return {
+    folders: (payload.folders || [])
+      .map((folder) => ({
+        id: folder.id,
+        name: folder.name,
+        parentId: folder.parentId || null,
+        createdAt: folder.createdAt || null,
+      }))
+      .sort((a, b) => a.id.localeCompare(b.id)),
+    items: (payload.items || [])
+      .map((item) => ({
+        id: item.id,
+        name: item.name,
+        description: item.description || "",
+        folderId: item.folderId || null,
+        folderPath: (item.folderPath || []).map((folder) => ({ id: folder.id, name: folder.name })),
+        trashedAt: item.trashedAt || null,
+        status: item.status,
+        playerUrl: item.playerUrl || null,
+        segmentsTotal: item.segmentsTotal || 0,
+        coverUrl: item.coverUrl ? item.coverUrl.replace(/\?v=\d+/, "?v=*") : null,
+        coverMissing: Boolean(item.coverMissing),
+        dropboxStatus: item.dropbox?.status || null,
+        dropboxOutdated: item.dropbox?.outdated ?? null,
+      }))
+      .sort((a, b) => a.id.localeCompare(b.id)),
+  };
+}
+
+function contentsSnapshot(payload) {
+  return (payload.contents || [])
+    .map((content) => ({
+      id: content.id,
+      name: content.name,
+      status: content.status,
+      quality: content.quality || null,
+      duration: content.duration ?? null,
+      size: content.size ?? null,
+      segmentsTotal: content.segmentsTotal || 0,
+      segments: (content.segments || []).map((segment) => segment.name),
+      playerUrl: content.playerUrl || null,
+      archivable: Boolean(content.archivable),
+      dropbox: content.dropbox
+        ? {
+            status: content.dropbox.status,
+            outdated: Boolean(content.dropbox.outdated),
+            path: content.dropbox.path || null,
+            filename: content.dropbox.filename || null,
+            size: content.dropbox.size ?? null,
+            uploadedAt: content.dropbox.uploadedAt ?? null,
+            automatic: Boolean(content.dropbox.automatic),
+          }
+        : null,
+    }))
+    .sort((a, b) => a.id.localeCompare(b.id));
+}
+
+const mock = startMock();
+let server1 = null;
+let server2 = null;
+let server3 = null;
+let serverLogs = [];
+try {
+  await waitFor(async () => (await mockState())?.images, 10_000, "démarrage du mock");
+  console.log("Mock TikTok + Dropbox prêt (simulation locale, aucun compte réel).");
+
+  fs.rmSync(FULL_DIR, { recursive: true, force: true });
+  fs.mkdirSync(FULL_DIR, { recursive: true });
+  fs.mkdirSync(DIR1, { recursive: true });
+  fs.mkdirSync(DIR2, { recursive: true });
+  fs.mkdirSync(DIR3, { recursive: true });
+  const samplePath = path.join(FULL_DIR, "sample.mp4");
+  const cover1Path = path.join(FULL_DIR, "cover1.png");
+  const cover2Path = path.join(FULL_DIR, "cover2.png");
+
+  console.log("0. Préparation de la vidéo et des images de couverture");
+  let ff = spawnSync(
+    FFMPEG,
+    [
+      "-y", "-v", "error",
+      "-f", "lavfi", "-i", "testsrc=size=320x180:rate=15",
+      "-f", "lavfi", "-i", "sine=frequency=440",
+      "-t", "2", "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+      "-c:a", "aac", "-b:a", "64k", "-movflags", "+faststart",
+      samplePath,
+    ],
+    { encoding: "utf8" }
+  );
+  check(ff.status === 0 && fs.existsSync(samplePath) && fs.statSync(samplePath).size > 1000, "Vidéo MP4 de test générée par FFmpeg");
+  ff = spawnSync(
+    FFMPEG,
+    ["-y", "-v", "error", "-f", "lavfi", "-i", "color=c=red:s=800x450:d=0.1", "-frames:v", "1", cover1Path],
+    { encoding: "utf8" }
+  );
+  check(ff.status === 0 && fs.existsSync(cover1Path), "Image de couverture 1 générée");
+  ff = spawnSync(
+    FFMPEG,
+    ["-y", "-v", "error", "-f", "lavfi", "-i", "color=c=blue:s=1024x576:d=0.1", "-frames:v", "1", cover2Path],
+    { encoding: "utf8" }
+  );
+  check(ff.status === 0 && fs.existsSync(cover2Path), "Image de couverture 2 générée");
+  const cover1 = fs.readFileSync(cover1Path);
+  const cover2 = fs.readFileSync(cover2Path);
+
+  console.log("1. Démarrage du serveur 1 et création du compte bob");
+  server1 = await startServer(DIR1, 3311);
+  createUserInDir(DIR1, BOB_USER, BOB_PASS);
+  const admin1 = makeClient(server1.base);
+  const bob1 = makeClient(server1.base);
+  let login = await admin1.login(ADMIN_USER, ADMIN_PASS);
+  eq(login.status, 200, "Connexion admin sur le serveur 1");
+  login = await bob1.login(BOB_USER, BOB_PASS);
+  eq(login.status, 200, "Connexion de bob sur le serveur 1");
+
+  const anon = makeClient(server1.base);
+  eq((await anon.request("GET", "/api/media")).status, 401, "GET /api/media sans session refusé (401)");
+  eq((await anon.request("GET", "/api/media/00000000-0000-4000-8000-000000000000/cover")).status, 401, "GET couverture sans session refusé (401)");
+  eq((await anon.request("POST", "/api/contents/dropbox/restore")).status, 401, "POST restauration sans session refusé (401)");
+  eq((await anon.request("POST", "/api/dropbox/backup")).status, 401, "POST sauvegarde état sans session refusé (401)");
+
+  console.log("2. Upload réel de deux médias via le pipeline");
+  const mediaA = await uploadMedia(admin1, server1.base, samplePath, "Film principal.mp4", 2);
+  const mediaB = await uploadMedia(admin1, server1.base, samplePath, "Brouillon série.mp4", 2);
+  const idA = mediaA.id;
+  const idB = mediaB.id;
+  const mediaState = await admin1.request("GET", "/api/media");
+  eq(mediaState.status, 200, "GET /api/media admin répond 200");
+  const initialItems = mediaState.data.items || [];
+  check(initialItems.some((item) => item.id === idA) && initialItems.some((item) => item.id === idB), "Les deux médias uploadés sont listés dans Médias");
+  const filmFolder = mediaState.data.folders.find((folder) => folder.name === "Film");
+  const serieFolder = mediaState.data.folders.find((folder) => folder.name === "Série");
+  check(Boolean(filmFolder && serieFolder), "Dossiers par défaut Film et Série présents");
+  eq(initialItems.find((item) => item.id === idA).coverUrl, null, "Aucune couverture initialement");
+
+  console.log("3. Dossiers, sous-dossiers, renommage, déplacement, corbeille");
+  let res = await admin1.request("POST", "/api/media/folders", { json: { name: "Placés", parentId: filmFolder.id } });
+  eq(res.status, 201, "Création du sous-dossier Film > Placés");
+  const placesFolder = res.data.folder;
+  res = await admin1.request("POST", "/api/media/folders", { json: { name: "Vacances", parentId: placesFolder.id } });
+  eq(res.status, 201, "Création du sous-dossier Film > Placés > Vacances");
+  const vacancesFolder = res.data.folder;
+  res = await admin1.request("POST", "/api/media/folders", { json: { name: "À revoir", parentId: serieFolder.id } });
+  eq(res.status, 201, "Création du sous-dossier Série > À revoir");
+  const aRevoirFolder = res.data.folder;
+  res = await admin1.request("POST", "/api/media/folders", { json: { name: "Essai suppression" } });
+  eq(res.status, 201, "Création d'un dossier temporaire");
+  const tempFolder = res.data.folder;
+  res = await admin1.request("PATCH", `/api/media/folders/${tempFolder.id}`, { json: { name: "Essai renommé" } });
+  check(res.status === 200 && res.data.folder.name === "Essai renommé", "Renommage d'un dossier");
+  res = await admin1.request("PATCH", `/api/media/${idB}`, { json: { folderId: tempFolder.id, description: "Brouillon à revoir plus tard." } });
+  eq(res.status, 200, "Déplacement de B dans le dossier temporaire et description");
+  res = await admin1.request("DELETE", `/api/media/folders/${tempFolder.id}?contents=trash`);
+  check(res.status === 200 && res.data.trashedItems === 1, "Suppression du dossier temporaire : contenu déplacé à la corbeille");
+  let bobMedia = await bob1.request("GET", "/api/media");
+  eq(bobMedia.status, 200, "GET /api/media pour bob");
+  eq((bobMedia.data.items || []).filter((item) => item.id === idA || item.id === idB).length, 0, "Cloisonnement : bob ne voit aucun média de l'admin");
+  eq((await bob1.request("GET", `/api/media/${idA}/cover`)).status, 404, "Cloisonnement : bob ne peut pas lire la couverture d'un média admin");
+  eq((await bob1.request("PATCH", `/api/media/${idA}`, { json: { description: "pirate" } })).status, 404, "Cloisonnement : bob ne peut pas modifier un média admin");
+  eq((await bob1.request("DELETE", `/api/media/folders/${filmFolder.id}`)).status, 404, "Cloisonnement : bob ne peut pas supprimer un dossier admin");
+  res = await admin1.request("POST", `/api/media/${idB}/restore`);
+  eq(res.status, 200, "Restauration de B depuis la corbeille");
+  res = await admin1.request("PATCH", `/api/media/${idA}`, {
+    json: {
+      title: "Les Aventuriers du Test",
+      description: "Description complète du média A.\nDeuxième ligne.",
+      folderId: placesFolder.id,
+    },
+  });
+  eq(res.status, 200, "Titre, description et déplacement de A dans Film > Placés");
+  res = await admin1.request("PATCH", `/api/media/${idB}`, {
+    json: { description: "Brouillon à revoir plus tard.", folderId: aRevoirFolder.id },
+  });
+  eq(res.status, 200, "Déplacement de B dans Série > À revoir");
+  res = await admin1.request("POST", "/api/media/folders", { json: { name: "Privé Bob" } });
+  eq(res.status, 201, "Création d'un dossier par admin (pour tester le cloisonnement)");
+  const adminExtraFolder = res.data.folder;
+  res = await bob1.request("POST", "/api/media/folders", { json: { name: "Privé Bob" } });
+  eq(res.status, 201, "Création d'un dossier par bob");
+  const bobFolder = res.data.folder;
+  res = await bob1.request("PATCH", `/api/media/folders/${bobFolder.id}`, { json: { name: "Privé Bob renommé" } });
+  check(res.status === 200 && res.data.folder.name === "Privé Bob renommé", "Renommage du dossier de bob");
+  res = await admin1.request("PATCH", `/api/media/folders/${filmFolder.id}`, { json: { name: "Film" } });
+  eq(res.status, 200, "Renommage Film (nom inchangé) conservé");
+  // Le dossier supplémentaire admin est supprimé pour garder un état final propre.
+  res = await admin1.request("DELETE", `/api/media/folders/${adminExtraFolder.id}`);
+  check(res.status === 200 && res.data.removedFolders === 1, "Suppression d'un dossier vide");
+
+  console.log("4. Couverture : upload, changement, extraction TikTok et erreurs");
+  res = await uploadCover(admin1, idA, cover1, "cover1.png");
+  check(res.status === 200 && res.data.ok, "Upload de la couverture A accepté");
+  let coverRes = await admin1.request("GET", `/api/media/${idA}/cover`);
+  check(coverRes.status === 200 && coverRes.headers.get("content-type")?.startsWith("image/png") && coverRes.data.length > 100, "GET couverture A : PNG servi depuis TikTok");
+  let state = await mockState();
+  const coverImagesA1 = state.images.filter((image) => image.name.startsWith(`${idA}-cover-`));
+  eq(coverImagesA1.length, 1, "Couverture A envoyée dans la bibliothèque Images TikTok");
+  check(!fs.existsSync(path.join(DIR1, "outputs", idA, "cover.jpg")), "Aucun fichier cover.jpg local pour A (TikTok est la source)");
+  res = await admin1.request("PATCH", `/api/media/${idA}`, { json: { title: "Les Aventuriers du Test" } });
+  const mediaBeforeFail = (await admin1.request("GET", "/api/media")).data.items.find((item) => item.id === idA);
+
+  res = await uploadCover(admin1, idA, cover2, "cover2.png");
+  check(res.status === 200 && res.data.ok, "Changement de couverture A accepté");
+  state = await mockState();
+  const coverImagesA2 = state.images.filter((image) => image.name.startsWith(`${idA}-cover-`));
+  eq(coverImagesA2.length, 1, "Ancienne couverture supprimée de TikTok après changement");
+  check(coverImagesA2[0].name !== coverImagesA1[0].name, "Nouvelle image de couverture distincte sur TikTok");
+  coverRes = await admin1.request("GET", `/api/media/${idA}/cover`);
+  const coverABytesAfterChange = coverRes.data;
+  check(coverRes.status === 200 && coverABytesAfterChange.length > 100, "Nouvelle couverture A servie depuis TikTok");
+
+  res = await admin1.request("POST", `/api/media/${idA}/cover/from-tiktok`, { json: { segmentIndex: 0 } });
+  if (!(res.status === 200 && res.data.ok)) {
+    console.log("  from-tiktok:", res.status, JSON.stringify(res.data));
+  }
+  check(res.status === 200 && res.data.ok, "Couverture extraite d'une image TikTok (premier segment) et enregistrée sur TikTok");
+  state = await mockState();
+  eq(state.images.filter((image) => image.name.startsWith(`${idA}-cover-`)).length, 1, "Une seule image de couverture A après extraction TikTok");
+  coverRes = await admin1.request("GET", `/api/media/${idA}/cover`);
+  const coverABytesFinal = coverRes.data;
+  check(coverRes.status === 200 && coverABytesFinal.length > 100, "Couverture extraite servie depuis TikTok");
+  const mediaAfterCover = (await admin1.request("GET", "/api/media")).data.items.find((item) => item.id === idA);
+  check(mediaAfterCover.coverUrl && mediaAfterCover.coverUrl !== mediaBeforeFail.coverUrl, "Version de couverture mise à jour dans la fiche");
+
+  await mockConfig({ tiktokUploadFail: true });
+  res = await uploadCover(admin1, idA, cover1, "cover1.png");
+  check(res.status >= 500 && /couverture/i.test(res.data?.error || "") && /TikTok/i.test(res.data?.error || ""), "Échec upload TikTok : erreur claire renvoyée");
+  const coverAfterFail = await admin1.request("GET", `/api/media/${idA}/cover`);
+  check(coverAfterFail.status === 200 && Buffer.compare(coverAfterFail.data, coverABytesFinal) === 0, "Échec upload TikTok : l'ancienne couverture reste intacte");
+  const mediaAfterFail = (await admin1.request("GET", "/api/media")).data.items.find((item) => item.id === idA);
+  check(mediaAfterFail.coverUrl === mediaAfterCover.coverUrl && mediaAfterFail.name === "Les Aventuriers du Test", "Échec upload TikTok : fiche média non cassée");
+  await mockConfig({ tiktokUploadFail: false });
+
+  res = await uploadCover(admin1, idA, Buffer.from("pas une image"), "bad.png", "image/png");
+  check(res.status === 400 && /Format d'image|Image vide|illisible/i.test(res.data?.error || ""), "Fichier non image refusé avec message clair");
+
+  await mockConfig({ cdnFail: true });
+  const brokenCover = await admin1.request("GET", `/api/media/${idA}/cover`);
+  check(brokenCover.status >= 500 && /TikTok|couverture/i.test(String(brokenCover.data)), "TikTok CDN en échec : GET couverture renvoie une erreur claire");
+  const mediaDuringCdnFail = await admin1.request("GET", "/api/media");
+  check(mediaDuringCdnFail.status === 200 && mediaDuringCdnFail.data.items.some((item) => item.id === idA), "TikTok CDN en échec : la fiche et la liste restent disponibles");
+  await mockConfig({ cdnFail: false });
+
+  res = await uploadCover(admin1, idB, cover1, "cover-b.png");
+  check(res.status === 200 && res.data.ok, "Couverture de B envoyée sur TikTok");
+  res = await admin1.request("POST", `/api/media/${idB}/trash`);
+  eq(res.status, 200, "B placée dans la corbeille");
+  const coverB = await admin1.request("GET", `/api/media/${idB}/cover`);
+  check(coverB.status === 200 && coverB.data.length > 100, "Couverture de B toujours accessible dans la corbeille");
+  const coverBBytes = coverB.data;
+
+  console.log("5. Sauvegarde Dropbox (archive par contenu + état complet)");
+  res = await admin1.request("POST", `/api/contents/${idA}/dropbox`);
+  check(res.status === 200 && res.data.dropbox?.status === "sent", "Envoi de l'archive A sur Dropbox");
+  res = await admin1.request("POST", `/api/contents/${idB}/dropbox`);
+  check(res.status === 200 && res.data.dropbox?.status === "sent", "Envoi de l'archive B sur Dropbox");
+  res = await admin1.request("POST", "/api/dropbox/backup");
+  check(res.status === 200 && res.data.state?.status === "sent", "Sauvegarde manuelle de l'état complet sur Dropbox");
+  state = await mockState();
+  const remotePaths = state.files.map((file) => file.path);
+  check(remotePaths.includes(`/tk-cdn/${idA}.zip`), "Archive ZIP A présente sur Dropbox");
+  check(remotePaths.includes(`/tk-cdn/${idB}.zip`), "Archive ZIP B présente sur Dropbox");
+  check(remotePaths.includes("/tk-cdn/tkcdn-state.zip"), "Sauvegarde d'état tkcdn-state.zip présente sur Dropbox");
+
+  const stateZip = await mockDownload("/tk-cdn/tkcdn-state.zip");
+  const zipEntries = readZip(stateZip, { maxEntries: 200, maxBytes: 50 * 1024 * 1024 });
+  const zipMap = new Map(zipEntries.map((entry) => [entry.name, entry.data]));
+  check(zipMap.has("manifest.json") && zipMap.has("users.json") && zipMap.has("media.json"), "ZIP d'état contient manifest.json, users.json et media.json");
+  check(zipMap.has(`jobs/${idA}.json`) && zipMap.has(`jobs/${idB}.json`), "ZIP d'état contient les données de job des deux contenus");
+  const isImageBytes = (bytes) =>
+    bytes &&
+    ((bytes[0] === 0x89 && bytes[1] === 0x50) || (bytes[0] === 0xff && bytes[1] === 0xd8));
+  check(
+    zipMap.has(`covers/${idA}.bin`) &&
+      zipMap.has(`covers/${idB}.bin`) &&
+      isImageBytes(zipMap.get(`covers/${idA}.bin`)) &&
+      isImageBytes(zipMap.get(`covers/${idB}.bin`)),
+    "ZIP d'état contient les couvertures A et B (vraies images)"
+  );
+  const stateUsers = JSON.parse(zipMap.get("users.json").toString("utf8"));
+  check(stateUsers.users.some((u) => u.username === ADMIN_USER && u.role === "admin" && /^scrypt\$/.test(u.passwordHash)), "users.json sauvegardé avec admin, rôle et hash scrypt");
+  check(stateUsers.users.some((u) => u.username === BOB_USER && u.role === "user" && /^scrypt\$/.test(u.passwordHash)), "users.json sauvegardé avec bob, rôle et hash scrypt");
+  const stateMedia = JSON.parse(zipMap.get("media.json").toString("utf8"));
+  const coverARaw = stateMedia.users[ADMIN_USER].items[idA].cover;
+  const coverBRaw = stateMedia.users[ADMIN_USER].items[idB].cover;
+  check(typeof coverARaw?.webUri === "string" && coverARaw.webUri.length > 0, "Média A sauvegardé avec référence TikTok (web_uri)");
+  check(typeof coverBRaw?.webUri === "string" && coverBRaw.webUri.length > 0, "Média B sauvegardée avec référence TikTok (web_uri)");
+  const stateJobs = JSON.parse(zipMap.get(`jobs/${idA}.json`).toString("utf8"));
+  check(stateJobs.dropbox?.status === "sent", "Données de job A sauvegardées avec état « déjà envoyé »");
+  check(Boolean(stateUsers.users.find((u) => u.username === BOB_USER)?.passwordHash), "Hash de bob présent dans la sauvegarde");
+
+  await mockConfig({ dropboxFail: true });
+  res = await admin1.request("POST", "/api/dropbox/backup");
+  check(res.status >= 500 && /Dropbox/i.test(res.data?.error || ""), "Échec Dropbox : sauvegarde d'état renvoie une erreur claire");
+  await mockConfig({ dropboxFail: false });
+  res = await admin1.request("POST", "/api/dropbox/backup");
+  eq(res.status, 200, "Sauvegarde d'état relancée après panne Dropbox simulée");
+
+  // Empreinte de l'état serveur 1 avant la panne simulée.
+  const usersRun1 = JSON.parse(fs.readFileSync(path.join(DIR1, "users.json"), "utf8"));
+  const mediaRaw1 = JSON.parse(fs.readFileSync(path.join(DIR1, "data", "media.json"), "utf8"));
+  const mediaSnap1 = mediaSnapshot((await admin1.request("GET", "/api/media")).data);
+  const contentsSnap1 = contentsSnapshot((await admin1.request("GET", "/api/contents")).data);
+  const bobSnap1 = mediaSnapshot((await bob1.request("GET", "/api/media")).data);
+  const coverAValidated = coverABytesFinal;
+  const restoreBeforeStop = await admin1.request("GET", "/api/contents");
+  check(restoreBeforeStop.data.contents.filter((c) => c.id === idA || c.id === idB).every((c) => c.dropbox?.status === "sent" && c.dropbox?.outdated === false), "Contenus A et B marqués « envoyé » et à jour avant restauration");
+
+  console.log("6. Serveur vierge 2 : restauration complète depuis Dropbox");
+  await stopServer(server1);
+  server1 = null;
+  server2 = await startServer(DIR2, 3312);
+  createUserInDir(DIR2, BOB_USER, BOB_PASS);
+  const admin2 = makeClient(server2.base);
+  const bob2 = makeClient(server2.base);
+  login = await admin2.login(ADMIN_USER, ADMIN_PASS);
+  eq(login.status, 200, "Connexion admin sur le serveur vierge 2");
+  login = await bob2.login(BOB_USER, BOB_PASS);
+  eq(login.status, 200, "Connexion de bob sur le serveur vierge 2 avant restauration");
+  const bobFresh = await bob2.request("GET", "/api/media");
+  eq((bobFresh.data.items || []).length, 0, "Serveur vierge : aucun média avant restauration");
+  // Laisse passer le rattrapage automatique du planificateur (10 s) : sur un
+  // serveur vierge il ne doit pas écraser la sauvegarde d'état distante.
+  const stateBeforeIdle = await mockDownload("/tk-cdn/tkcdn-state.zip");
+  await sleep(11_500);
+  const stateAfterIdle = await mockDownload("/tk-cdn/tkcdn-state.zip");
+  check(
+    Buffer.compare(stateBeforeIdle, stateAfterIdle) === 0,
+    "Serveur vierge : le planificateur au démarrage ne remplace pas la sauvegarde d'état distante"
+  );
+
+  // Un utilisateur ne peut pas s'approprier l'archive d'un autre compte.
+  const archiveA = await mockDownload(`/tk-cdn/${idA}.zip`);
+  const importForm = new FormData();
+  importForm.append("archive", new Blob([archiveA], { type: "application/zip" }), "archive-a.zip");
+  res = await bob2.request("POST", "/api/contents/import", { form: importForm });
+  eq(res.status, 403, "Import de l'archive de l'admin par bob refusé (403)");
+  check(/autre compte/i.test(res.data?.error || ""), "Import inter-comptes : message clair");
+  check(
+    !fs.existsSync(path.join(DIR2, "outputs", idA)) && !fs.existsSync(path.join(DIR2, "outputs", idB)),
+    "Aucun contenu importé sur le disque par l'import refusé"
+  );
+  res = await bob2.request("POST", "/api/contents/dropbox/restore");
+  eq(res.status, 403, "Restauration Dropbox refusée pour un non-admin (403)");
+  res = await bob2.request("POST", "/api/dropbox/backup");
+  eq(res.status, 403, "Sauvegarde d'état refusée pour un non-admin (403)");
+
+  res = await admin2.request("POST", "/api/contents/dropbox/restore");
+  check(res.status === 200 && res.data.ok, "Restauration admin depuis Dropbox réussie");
+  const restored = res.data;
+  eq((restored.recovered || []).length, 2, "Deux contenus récupérés depuis Dropbox");
+  eq((restored.failed || []).length, 0, "Aucun échec de récupération");
+  check(restored.stateRestored && restored.stateRestored.users === 2, "État restauré : 2 comptes");
+  check(restored.stateRestored?.folders === 8, `État restauré : 8 dossiers (5 admin + 3 bob, reçu ${restored.stateRestored?.folders})`);
+  check(restored.stateRestored?.items === 2, "État restauré : 2 médias");
+  check(restored.stateRestored?.trashed === 1, "État restauré : 1 média à la corbeille");
+  check(restored.stateRestored?.covers === 2, "État restauré : 2 couvertures retrouvées sur TikTok");
+  eq(restored.stateRestored?.coversMissing?.length || 0, 0, "Aucune couverture signalée manquante");
+  check(!(restored.warnings || []).some((w) => /couverture/i.test(w) && /introuvable/i.test(w)), "Aucun avertissement de couverture manquante lors d'une restauration normale");
+
+  const usersRun2 = JSON.parse(fs.readFileSync(path.join(DIR2, "users.json"), "utf8"));
+  check(canon(usersRun1) === canon(usersRun2), "Comptes restaurés à l'identique (identifiants, hashs, rôles, dates)");
+  const mediaRaw2 = JSON.parse(fs.readFileSync(path.join(DIR2, "data", "media.json"), "utf8"));
+  check(canon(mediaRaw1) === canon(mediaRaw2), "media.json restauré à l'identique (dossiers, affectations, titres, descriptions, corbeille, couvertures)");
+
+  const admin2After = makeClient(server2.base);
+  eq((await admin2After.login(BOB_USER, BOB_PASS)).status, 200, "bob se connecte avec son ancien mot de passe après restauration");
+  const admin2Media = (await admin2.request("GET", "/api/media")).data;
+  const mediaSnap2 = mediaSnapshot(admin2Media);
+  check(canon(mediaSnap1) === canon(mediaSnap2), "API Médias identique avant/après restauration (dossiers, chemins, métadonnées, corbeille, couvertures)");
+  if (canon(mediaSnap1) !== canon(mediaSnap2)) {
+    console.log("  snap1:", JSON.stringify(mediaSnap1));
+    console.log("  snap2:", JSON.stringify(mediaSnap2));
+  }
+  const contents2 = (await admin2.request("GET", "/api/contents")).data;
+  const contentsSnap2 = contentsSnapshot(contents2);
+  check(canon(contentsSnap1) === canon(contentsSnap2), "Contenus et états « déjà envoyé » identiques avant/après restauration");
+  if (canon(contentsSnap1) !== canon(contentsSnap2)) {
+    console.log("  contents1:", JSON.stringify(contentsSnap1));
+    console.log("  contents2:", JSON.stringify(contentsSnap2));
+  }
+  const itemA2 = admin2Media.items.find((item) => item.id === idA);
+  const itemB2 = admin2Media.items.find((item) => item.id === idB);
+  check(itemA2?.name === "Les Aventuriers du Test" && itemA2?.description?.startsWith("Description complète") && itemA2?.folderPath?.map((f) => f.name).join("›") === "Film›Placés", "Média A restauré au bon endroit avec titre et description");
+  check(
+    Boolean(itemB2?.trashedAt) && itemB2?.folderPath?.some((folder) => folder.name === "À revoir"),
+    "Média B restaurée dans la corbeille avec son dossier d'origine"
+  );
+
+  const bob2Media = (await bob2.request("GET", "/api/media")).data;
+  const bobSnap2 = mediaSnapshot(bob2Media);
+  check(canon(bobSnap1) === canon(bobSnap2), "Espace de bob restauré à l'identique (dossiers)");
+  check(
+    (bob2Media.items || []).length === 0 && (bob2Media.folders || []).length === 3,
+    "Cloisonnement après restauration : bob ne voit que son espace (3 dossiers, aucun média)"
+  );
+  eq((await bob2.request("GET", `/api/media/${idA}/cover`)).status, 404, "Cloisonnement après restauration : couverture admin inaccessible à bob");
+
+  const restoredCoverA = await admin2.request("GET", `/api/media/${idA}/cover`);
+  const restoredCoverB = await admin2.request("GET", `/api/media/${idB}/cover`);
+  check(restoredCoverA.status === 200 && Buffer.compare(restoredCoverA.data, coverAValidated) === 0, "Couverture A restaurée servie depuis TikTok (octets identiques)");
+  check(restoredCoverB.status === 200 && Buffer.compare(restoredCoverB.data, coverBBytes) === 0, "Couverture B restaurée servie depuis TikTok (octets identiques)");
+  check(!fs.existsSync(path.join(DIR2, "outputs", idA, "cover.jpg")), "Serveur 2 : toujours aucune couverture sur le disque local");
+
+  const playlist = await admin2.request("GET", `/hls/${idA}/master.m3u8`);
+  check(playlist.status === 200 && String(playlist.data).includes("mockcdn.tiktok.test"), "Lecteur : playlist HLS A reconstruite avec les images TikTok après restauration");
+  const direct = await admin2.request("GET", `/api/contents/${idA}/direct-link`);
+  check(direct.status === 200 && typeof direct.data?.url === "string", "Lien m3u8 direct admin disponible après restauration");
+  const directPlaylist = await admin2.request("GET", direct.data.url);
+  check(directPlaylist.status === 200 && String(directPlaylist.data).includes(`/hls-direct/${idA}/`), "Playlist du lien direct admin fonctionnelle après restauration");
+
+  console.log("7. Couverture dont l'image TikTok a disparu : signalée sans casser le reste");
+  const coverAWebUri = coverARaw.webUri;
+  await mockCall("/__mock/delete-image", { method: "POST", json: { webUri: coverAWebUri } });
+  server3 = await startServer(DIR3, 3313);
+  const admin3 = makeClient(server3.base);
+  eq((await admin3.login(ADMIN_USER, ADMIN_PASS)).status, 200, "Connexion admin sur le serveur vierge 3");
+  await mockConfig({ tiktokUploadFail: true });
+  res = await admin3.request("POST", "/api/contents/dropbox/restore");
+  check(res.status === 200 && res.data.ok, "Restauration réussie malgré la couverture A disparue et l'échec de réenvoi");
+  eq((res.data.recovered || []).length, 2, "Les deux contenus sont restaurés malgré la couverture disparue");
+  eq((res.data.failed || []).length, 0, "Aucun contenu en échec à cause de la couverture");
+  const missing = res.data.stateRestored?.coversMissing || [];
+  check(missing.length === 1 && missing[0].contentId === idA, "La couverture A est signalée manquante");
+  check((res.data.warnings || []).some((w) => /Couverture de/i.test(w) && /introuvable/i.test(w) && /reste du média est restauré/i.test(w)), "Avertissement clair : couverture introuvable, reste restauré");
+  const media3 = (await admin3.request("GET", "/api/media")).data;
+  const itemA3 = media3.items.find((item) => item.id === idA);
+  const itemB3 = media3.items.find((item) => item.id === idB);
+  check(itemA3?.coverMissing === true && itemA3?.folderPath?.map((f) => f.name).join("›") === "Film›Placés", "Fiche A restaurée au bon endroit avec couverture marquée indisponible");
+  check(itemB3?.coverMissing === false && Boolean(itemB3?.trashedAt), "Fiche B (corbeille) et sa couverture restent intactes");
+  const broken3 = await admin3.request("GET", `/api/media/${idA}/cover`);
+  check(broken3.status >= 400 && /Couverture introuvable|indisponible/i.test(String(broken3.data)), "GET couverture A disparue : erreur claire");
+  const playlist3 = await admin3.request("GET", `/hls/${idA}/master.m3u8`);
+  check(playlist3.status === 200, "Lecture de A toujours fonctionnelle sans sa couverture");
+  await mockConfig({ tiktokUploadFail: false });
+  res = await admin3.request("POST", "/api/contents/dropbox/restore");
+  if (!(res.status === 200 && res.data.ok)) {
+    console.log("  restore2:", res.status, JSON.stringify(res.data));
+  } else if ((res.data.stateRestored?.coversMissing || []).length > 0) {
+    console.log("  restore2 debug:", JSON.stringify({ stateRestored: res.data.stateRestored, warnings: res.data.warnings }));
+  }
+  check(res.status === 200 && res.data.ok, "Nouvelle restauration avec réenvoi autorisé");
+  check((res.data.stateRestored?.coversMissing || []).length === 0, "Plus aucune couverture manquante après réenvoi depuis la sauvegarde Dropbox");
+  check((res.data.warnings || []).some((w) => /réenvoyée depuis la sauvegarde Dropbox/i.test(w)), "Avertissement : couverture réenvoyée depuis la sauvegarde Dropbox");
+  const coverAfterReupload = await admin3.request("GET", `/api/media/${idA}/cover`);
+  check(coverAfterReupload.status === 200 && coverAfterReupload.data.length > 100, "Couverture A de nouveau disponible après réenvoi");
+  const mediaAfterReupload = (await admin3.request("GET", "/api/media")).data;
+  check(mediaAfterReupload.items.find((item) => item.id === idA)?.coverMissing === false, "Fiche A : couverture de nouveau marquée disponible");
+
+  console.log("8. Vérification finale des journaux et du stockage local");
+  const allLogs = [...mongooseLogs(mock.logs), ...serverLogs].join("\n");
+  check(!allLogs.includes(ADMIN_PASS) && !allLogs.includes(BOB_PASS), "Aucun mot de passe en clair dans les journaux");
+  check(!allLogs.includes("dbx_test_refresh") && !allLogs.includes("test-session"), "Aucun secret Dropbox/TikTok en clair dans les journaux");
+} catch (err) {
+  failures.push(`Erreur inattendue : ${err.message}`);
+  console.error("ERREUR TEST :", err);
+} finally {
+  serverLogs = [...(server1?.logs || []), ...(server2?.logs || []), ...(server3?.logs || [])];
+  await stopServer(server1);
+  await stopServer(server2);
+  await stopServer(server3);
+  try {
+    mock.child.kill("SIGTERM");
+  } catch {
+    // déjà arrêté
+  }
+}
+
+function mongooseLogs(logs) {
+  return logs || [];
+}
+
+console.log("");
+if (failures.length > 0) {
+  console.log(`FULL_TESTS_FAILED (${pass} ok, ${failures.length} échec(s))`);
+  for (const failure of failures) console.log(`  - ${failure}`);
+  process.exit(1);
+}
+console.log(`FULL_TESTS_OK (${pass} vérifications)`);
+process.exit(0);
