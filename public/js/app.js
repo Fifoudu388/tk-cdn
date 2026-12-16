@@ -335,7 +335,7 @@ function renderJob(job) {
   let doneBefore = 0;
   if (stage === "queued" || stage === "converting") {
     activeStep = "converting";
-  } else if (stage === "uploading") {
+  } else if (stage === "uploading" || stage === "retrying") {
     activeStep = "uploading";
     doneBefore = 1;
   } else if (stage === "finalizing") {
@@ -370,11 +370,12 @@ function renderJob(job) {
     if (percent != null) setProgress(percent);
     return;
   }
-  if (stage === "uploading") {
+  if (stage === "uploading" || stage === "retrying") {
     const total = job.segmentsTotal || 0;
     const done = job.segmentsUploaded || 0;
     const uploadPct = total > 0 ? Math.round((done / total) * 100) : 0;
-    const parts = [`Envoi TikTok : ${done} / ${total || "?"} segments (${uploadPct} %)`];
+    const label = stage === "retrying" && job.stageLabel ? job.stageLabel : "Envoi TikTok";
+    const parts = [`${label} : ${done} / ${total || "?"} segments (${uploadPct} %)`];
     if (Number.isFinite(job.etaSeconds)) parts.push(`reste ~${formatDuration(job.etaSeconds) || "0 s"}`);
     progressDetail.textContent = parts.join(" · ");
     if (percent != null) setProgress(percent);

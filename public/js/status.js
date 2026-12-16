@@ -199,7 +199,7 @@
           ["Restant", formatEta(item.etaSeconds)],
         ];
       }
-      if (item.stage === "uploading") {
+      if (item.stage === "uploading" || item.stage === "retrying") {
         const total = item.segmentsTotal || 0;
         const done = item.segmentsUploaded || 0;
         return [
@@ -294,6 +294,8 @@
       item.name,
       item.status,
       item.stage,
+      item.stageLabel,
+      item.stageHint,
       item.percent,
       item.segmentsUploaded,
       item.segmentsGenerated,

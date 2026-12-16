@@ -14,7 +14,7 @@ import {
   updateJob,
   UUID_RE,
 } from "./lib/jobs.js";
-import { startJob } from "./lib/pipeline.js";
+import { resumeJob, startJob } from "./lib/pipeline.js";
 import { deleteImages, listLibrary, resolveImageUrls } from "./lib/tiktok.js";
 
 for (const dir of [config.outputsDir, config.tmpDir]) {
@@ -79,6 +79,35 @@ function cleanFileName(name) {
 
 const SEGMENT_IMAGE_RE =
   /^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})-seg_\d+$/i;
+
+// TikTok garde parfois quelques secondes une image supprimée dans sa liste.
+// On mémorise les images retirées pour ne pas les réafficher comme archive.
+const DELETED_CACHE_TTL = 5 * 60_000;
+const deletedFileIds = new Map();
+const deletedPrefixes = new Map();
+
+function rememberDeleted({ fileIds = [], prefix = null } = {}) {
+  const expiresAt = Date.now() + DELETED_CACHE_TTL;
+  for (const fileId of fileIds) {
+    if (fileId != null) deletedFileIds.set(String(fileId), expiresAt);
+  }
+  if (prefix) deletedPrefixes.set(prefix, expiresAt);
+}
+
+function isRecentlyDeleted(image) {
+  const now = Date.now();
+  for (const [fileId, expiresAt] of deletedFileIds) {
+    if (expiresAt <= now) deletedFileIds.delete(fileId);
+  }
+  for (const [prefix, expiresAt] of deletedPrefixes) {
+    if (expiresAt <= now) deletedPrefixes.delete(prefix);
+  }
+  if (deletedFileIds.has(String(image.fileId))) return true;
+  for (const prefix of deletedPrefixes.keys()) {
+    if (String(image.name || "").startsWith(prefix)) return true;
+  }
+  return false;
+}
 
 // ---------- Contenus envoyés ----------
 
@@ -151,7 +180,7 @@ async function collectContents() {
 
   if (config.tiktokConfigured) {
     try {
-      const images = await listLibrary();
+      const images = (await listLibrary()).filter((image) => !isRecentlyDeleted(image));
       for (const image of images) {
         const match = SEGMENT_IMAGE_RE.exec(image.name || "");
         if (!match) continue;
@@ -208,6 +237,22 @@ app.patch("/api/contents/:id", express.json(), async (req, res) => {
   } catch (err) {
     console.error("[contents]", err);
     res.status(500).json({ error: err.message });
+  }
+});
+
+app.post("/api/contents/:id/resume", requireTiktok, async (req, res) => {
+  const { id } = req.params;
+  if (!UUID_RE.test(id)) {
+    return res.status(400).json({ error: "Identifiant de contenu invalide." });
+  }
+  try {
+    const info = await resumeJob(id);
+    const job = getJob(id);
+    res.setHeader("Cache-Control", "no-store");
+    res.status(202).json({ ok: true, id, ...info, job: job ? publicJob(job) : null });
+  } catch (err) {
+    console.error(`[resume ${id}]`, err.message);
+    res.status(err.statusCode || 500).json({ error: err.userMessage || err.message });
   }
 });
 
@@ -272,6 +317,7 @@ app.delete("/api/contents/:id", requireTiktok, async (req, res) => {
       await fsp.rm(path.join(config.outputsDir, id), { recursive: true, force: true });
     }
     const deletedIds = results.filter((result) => result.ok).map((result) => result.fileId);
+    rememberDeleted({ fileIds: deletedIds, prefix: `${id}-seg_` });
     if (deletedIds.length > 0) {
       removeFromStatusLibraryCache({ fileIds: deletedIds, prefix: `${id}-seg_` });
     }
@@ -341,7 +387,7 @@ function refreshStatusLibrary() {
   if (!config.tiktokConfigured || statusArchiveCache.pending) return statusArchiveCache.pending;
   statusArchiveCache.pending = (async () => {
     try {
-      const images = await listLibrary();
+      const images = (await listLibrary()).filter((image) => !isRecentlyDeleted(image));
       statusArchiveCache.images = images;
       statusArchiveCache.error = null;
       statusArchiveCache.fetchedAt = Date.now();
@@ -372,6 +418,7 @@ app.get("/api/status", async (req, res) => {
 
     const archivesByJob = new Map();
     for (const image of statusArchiveCache.images) {
+      if (isRecentlyDeleted(image)) continue;
       const match = SEGMENT_IMAGE_RE.exec(image.name || "");
       if (!match) continue;
       const id = match[1].toLowerCase();
@@ -439,7 +486,8 @@ app.get("/api/status", async (req, res) => {
 // Bibliothèque TikTok : liste et suppression des images envoyées.
 app.get("/api/library", requireTiktok, async (req, res) => {
   try {
-    res.json({ images: await listLibrary() });
+    const images = (await listLibrary()).filter((image) => !isRecentlyDeleted(image));
+    res.json({ images });
   } catch (err) {
     console.error("[library]", err);
     res.status(502).json({ error: err.message });
@@ -459,7 +507,10 @@ app.delete("/api/library", requireTiktok, express.json(), async (req, res) => {
   try {
     const results = await deleteImages(ids.map(String));
     const deletedIds = results.filter((result) => result.ok).map((result) => result.fileId);
-    if (deletedIds.length > 0) removeFromStatusLibraryCache({ fileIds: deletedIds });
+    if (deletedIds.length > 0) {
+      rememberDeleted({ fileIds: deletedIds });
+      removeFromStatusLibraryCache({ fileIds: deletedIds });
+    }
     res.json({ results });
   } catch (err) {
     console.error("[library]", err);

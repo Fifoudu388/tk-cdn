@@ -115,6 +115,8 @@
       '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6" /></svg>',
     check:
       '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 12 5 5L20 7" /></svg>',
+    resume:
+      '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2.3 5.7M20 5v6h-6" /></svg>',
   };
 
   function cardHtml(item) {
@@ -127,6 +129,11 @@
     const canPlay = Boolean(item.playerUrl);
 
     const actions = [];
+    if (item.origin === "local" && item.status === "error") {
+      actions.push(
+        `<button type="button" class="btn primary btn-sm" data-action="resume">${ICON.resume}<span>Reprendre</span></button>`
+      );
+    }
     if (canPlay) {
       actions.push(
         `<a class="btn secondary btn-sm" href="${escapeHtml(item.playerUrl)}" target="_blank" rel="noopener">${ICON.play}<span>Lire</span></a>`
@@ -322,6 +329,34 @@
     renameInput.select();
   }
 
+  async function resumeContent(item, button) {
+    if (button.disabled) return;
+    button.disabled = true;
+    const label = button.querySelector("span");
+    if (label) label.textContent = "Reprise…";
+    showMessage("");
+    try {
+      const response = await fetch(`/api/contents/${encodeURIComponent(item.id)}/resume`, {
+        method: "POST",
+      });
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(payload.error || `Erreur HTTP ${response.status}`);
+      const text =
+        payload.mode === "restart"
+          ? "Segments locaux absents : la conversion repart de zéro."
+          : `Reprise lancée à partir du segment ${payload.resumedFrom} sur ${payload.total}.`;
+      toast(text, "ok");
+      window.TkStatus?.refresh?.();
+      state.selected.clear();
+      load();
+    } catch (err) {
+      showMessage(`Reprise impossible : ${err.message}`);
+      toast(`Reprise impossible : ${err.message}`, "error");
+      button.disabled = false;
+      if (label) label.textContent = "Reprendre";
+    }
+  }
+
   list.addEventListener("click", (event) => {
     const button = event.target.closest("[data-action]");
     if (!button) return;
@@ -332,6 +367,8 @@
     const action = button.dataset.action;
     if (action === "copy") {
       copyLink(item);
+    } else if (action === "resume") {
+      resumeContent(item, button);
     } else if (action === "rename") {
       openRename(item);
     } else if (action === "segments") {
