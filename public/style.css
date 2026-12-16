@@ -311,10 +311,20 @@ body::before {
   white-space: pre-wrap;
 }
 
+.callout.ok {
+  background: rgba(61, 219, 180, 0.08);
+  border-color: rgba(61, 219, 180, 0.3);
+  color: #b9f5e6;
+}
+
 #libMessage,
 #contentMessage,
 #statusMessage {
   margin: 0 0 1rem;
+}
+
+#contentMessage {
+  white-space: pre-line;
 }
 
 code {

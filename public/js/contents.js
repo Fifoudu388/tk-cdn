@@ -14,6 +14,7 @@
   const exportBtn = $("contentExport");
   const importBtn = $("contentImport");
   const importInput = $("contentImportInput");
+  const recoverBtn = $("contentDropboxRecover");
   const dropboxStatusEl = $("dropboxStatus");
   const messageEl = $("contentMessage");
   const badge = $("contentsBadge");
@@ -40,6 +41,8 @@
     deleting: false,
     renamingId: null,
     dropboxConfigured: false,
+    dropboxBackupIntervalMinutes: 30,
+    recovering: false,
   };
 
   const dateFmt = new Intl.DateTimeFormat("fr-FR", {
@@ -131,14 +134,21 @@
   function updateDropboxNotice() {
     if (!dropboxStatusEl) return;
     dropboxStatusEl.hidden = false;
+    if (recoverBtn) {
+      recoverBtn.disabled = !state.dropboxConfigured || state.recovering;
+      recoverBtn.title = state.dropboxConfigured
+        ? "Lister les archives du dossier Dropbox /tk-cdn et réimporter celles qui manquent sur ce serveur"
+        : "Dropbox non configuré sur le serveur.";
+    }
     if (state.dropboxConfigured) {
+      const minutes = Number(state.dropboxBackupIntervalMinutes) || 30;
       dropboxStatusEl.className = "archive-dropbox-status is-ok";
       dropboxStatusEl.innerHTML =
-        "<strong>Sauvegarde Dropbox active.</strong> Chaque contenu prêt est envoyé automatiquement sur Dropbox dans <code>/tk-cdn/&lt;id&gt;.zip</code>. Un échec Dropbox ne change pas le statut du contenu.";
+        `<strong>Sauvegarde Dropbox active.</strong> Chaque contenu prêt est envoyé sur Dropbox dans <code>/tk-cdn/&lt;id&gt;.zip</code> après sa conversion, puis vérifié toutes les ${escapeHtml(String(minutes))} min (rattrapage au démarrage) : seules les archives manquantes ou dépassées sont renvoyées. Un échec Dropbox ne change pas le statut du contenu.`;
     } else {
       dropboxStatusEl.className = "archive-dropbox-status is-warning";
       dropboxStatusEl.innerHTML =
-        "<strong>Dropbox non configuré.</strong> Ajoute <code>DROPBOX_APP_KEY</code>, <code>DROPBOX_APP_SECRET</code> et <code>DROPBOX_REFRESH_TOKEN</code> dans les variables du serveur pour activer l'envoi automatique. La conversion et la lecture fonctionnent sans Dropbox.";
+        "<strong>Dropbox non configuré.</strong> Ajoute <code>DROPBOX_APP_KEY</code>, <code>DROPBOX_APP_SECRET</code> et <code>DROPBOX_REFRESH_TOKEN</code> dans les variables du serveur pour activer l'envoi automatique et la récupération. La conversion et la lecture fonctionnent sans Dropbox.";
     }
   }
 
@@ -153,6 +163,7 @@
     const dropbox = item.dropbox && typeof item.dropbox === "object" ? item.dropbox : null;
     const dropboxSending = dropbox?.status === "sending";
     const dropboxSent = dropbox?.status === "sent";
+    const dropboxOutdated = dropboxSent && Boolean(dropbox?.outdated);
     const dropboxFailed = dropbox?.status === "error";
 
     const actions = [];
@@ -210,7 +221,9 @@
         : "";
 
     const dropboxNote = dropboxSent
-      ? `<p class="content-note">Archive envoyée sur Dropbox${dropbox.path ? ` : <code>${escapeHtml(dropbox.path)}</code>` : ""}${dropbox.uploadedAt ? ` (${formatDate(dropbox.uploadedAt)})` : ""}.</p>`
+      ? dropboxOutdated
+        ? `<p class="content-note">Le contenu a changé depuis le dernier envoi Dropbox : l'archive sera renvoyée automatiquement${dropbox.path ? ` vers <code>${escapeHtml(dropbox.path)}</code>` : ""} (ou clique sur « Renvoyer sur Dropbox »).</p>`
+        : `<p class="content-note">Archive envoyée sur Dropbox${dropbox.path ? ` : <code>${escapeHtml(dropbox.path)}</code>` : ""}${dropbox.uploadedAt ? ` (${formatDate(dropbox.uploadedAt)})` : ""}.</p>`
       : dropboxSending
         ? '<p class="content-note">Envoi de l\'archive sur Dropbox en cours…</p>'
         : dropboxFailed
@@ -228,7 +241,7 @@
             <h3 class="content-name" title="${escapeHtml(item.name)}">${escapeHtml(item.name)}</h3>
             <div class="content-meta">
               ${statusTag(item)}
-              ${dropboxSent ? '<span class="status-tag ok" title="Archive envoyée sur Dropbox">Dropbox</span>' : ""}
+              ${dropboxSent ? `<span class="status-tag ${dropboxOutdated ? "warn" : "ok"}" title="${dropboxOutdated ? "Archive Dropbox à mettre à jour" : "Archive envoyée sur Dropbox"}">Dropbox</span>` : ""}
               ${dropboxSending ? '<span class="status-tag live">Dropbox…</span>' : ""}
               ${dropboxFailed ? '<span class="status-tag err" title="Échec de l\'envoi sur Dropbox">Dropbox</span>' : ""}
               <span>${formatDate(item.createdAt)}</span>
@@ -311,6 +324,7 @@
 
       state.items = Array.isArray(payload.contents) ? payload.contents : [];
       state.dropboxConfigured = Boolean(payload.dropboxConfigured);
+      state.dropboxBackupIntervalMinutes = Number(payload.dropboxBackupIntervalMinutes) || 30;
       state.loaded = true;
       updateDropboxNotice();
 
@@ -546,6 +560,74 @@
     }
   }
 
+  // Récupération depuis Dropbox : liste /tk-cdn, télécharge les archives
+  // absentes localement et les réimporte.
+  async function recoverFromDropbox() {
+    if (!state.dropboxConfigured) {
+      showMessage(
+        "Dropbox n'est pas configuré sur le serveur : ajoute DROPBOX_APP_KEY, DROPBOX_APP_SECRET et DROPBOX_REFRESH_TOKEN dans les variables d'environnement, puis redémarre le serveur."
+      );
+      return;
+    }
+    if (state.recovering) return;
+    state.recovering = true;
+    const span = recoverBtn?.querySelector("span");
+    const previousLabel = span?.textContent;
+    if (span) span.textContent = "Récupération…";
+    updateDropboxNotice();
+    showMessage("");
+    try {
+      const response = await fetch("/api/contents/dropbox/restore", { method: "POST" });
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(payload.error || `Erreur HTTP ${response.status}`);
+      const recovered = Array.isArray(payload.recovered) ? payload.recovered : [];
+      const skipped = Array.isArray(payload.skipped) ? payload.skipped : [];
+      const failed = Array.isArray(payload.failed) ? payload.failed : [];
+      const warnings = Array.isArray(payload.warnings) ? payload.warnings : [];
+      const total = Number(payload.total) || 0;
+      state.selected.clear();
+      await load();
+      if (recovered.length > 0) {
+        window.TkStatus?.refresh?.();
+        window.TkLibrary?.refreshIfLoaded?.();
+      }
+      if (total === 0) {
+        const text = "Aucune archive trouvée dans Dropbox (dossier /tk-cdn).";
+        showMessage(text, "warning");
+        toast(text, "ok");
+        return;
+      }
+      const summary = `${recovered.length} ${recovered.length > 1 ? "récupérées" : "récupérée"}, ${skipped.length} déjà ${skipped.length > 1 ? "présentes" : "présente"}, ${failed.length} ${failed.length > 1 ? "erreurs" : "erreur"} sur ${plural(total, "archive")} Dropbox.`;
+      const details = [];
+      for (const failure of failed) {
+        details.push(`Échec${failure.file ? ` (${failure.file})` : ""} : ${failure.error}`);
+      }
+      for (const warning of warnings) details.push(warning);
+      const fullText = details.length > 0 ? `${summary}\n${details.join("\n")}` : summary;
+      showMessage(fullText, failed.length > 0 ? "error" : warnings.length > 0 ? "warning" : "ok");
+      if (recovered.length > 0 && failed.length === 0) {
+        toast(
+          `${recovered.length} ${recovered.length > 1 ? "archives récupérées" : "archive récupérée"} depuis Dropbox.`,
+          "ok"
+        );
+      } else if (recovered.length > 0) {
+        toast(`${recovered.length} récupérée(s), ${failed.length} en échec.`, "error");
+      } else if (failed.length > 0) {
+        toast(`Aucune archive récupérée : ${failed.length} erreur(s).`, "error");
+      } else {
+        toast("Toutes les archives Dropbox sont déjà présentes localement.", "ok");
+      }
+    } catch (err) {
+      showMessage(`Récupération depuis Dropbox impossible : ${err.message}`);
+      toast("Récupération depuis Dropbox impossible.", "error");
+    } finally {
+      state.recovering = false;
+      if (span && previousLabel) span.textContent = previousLabel;
+      updateDropboxNotice();
+    }
+  }
+
+  recoverBtn?.addEventListener("click", () => recoverFromDropbox());
   importBtn.addEventListener("click", () => importInput.click());
   importInput.addEventListener("change", () => {
     const file = importInput.files?.[0];

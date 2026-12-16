@@ -4,9 +4,15 @@ import fsp from "node:fs/promises";
 import path from "node:path";
 import express from "express";
 import multer from "multer";
-import { buildBackupArchive, importBackupArchive } from "./lib/archive.js";
+import { buildBackupArchive, importBackupArchive, MAX_ARCHIVE_BYTES } from "./lib/archive.js";
 import { config } from "./lib/config.js";
-import { sendContentToDropbox } from "./lib/dropbox.js";
+import {
+  backupSignature,
+  downloadRemoteArchive,
+  listRemoteArchives,
+  sendContentToDropbox,
+  startDropboxScheduler,
+} from "./lib/dropbox.js";
 import {
   getJob,
   listJobs,
@@ -67,6 +73,7 @@ app.get("/api/config", (req, res) => {
   res.json({
     tiktokConfigured: config.tiktokConfigured,
     dropboxConfigured: config.dropboxConfigured,
+    dropboxBackupIntervalMinutes: config.dropboxBackupIntervalMinutes,
   });
 });
 
@@ -167,16 +174,24 @@ function contentFromJob(job, libraryByJob = new Map()) {
       fs.existsSync(path.join(config.outputsDir, job.id, "master.m3u8")) &&
       fs.existsSync(path.join(config.outputsDir, job.id, "enc.key")),
     resumable: job.status === "error" && fs.existsSync(path.join(config.outputsDir, job.id, "source")),
-    dropbox: publicDropboxState(job.dropbox),
+    dropbox: publicDropboxState(job),
   };
 }
 
-function publicDropboxState(dropbox) {
+function publicDropboxState(job) {
+  const dropbox = job?.dropbox;
   if (!dropbox || typeof dropbox !== "object") return null;
   const status = ["sending", "sent", "error"].includes(dropbox.status) ? dropbox.status : "error";
+  const outdated =
+    status === "sent" &&
+    typeof dropbox.signature === "string" &&
+    Boolean(dropbox.signature) &&
+    dropbox.signature !== backupSignature(job);
   return {
     status,
     automatic: Boolean(dropbox.automatic),
+    restored: Boolean(dropbox.restored),
+    outdated,
     path: typeof dropbox.path === "string" ? dropbox.path : null,
     filename: typeof dropbox.filename === "string" ? dropbox.filename : null,
     size: Number.isFinite(dropbox.size) ? dropbox.size : null,
@@ -245,6 +260,7 @@ async function collectContents() {
     contents,
     warning: libraryError ? `Bibliothèque TikTok indisponible : ${libraryError}` : null,
     dropboxConfigured: config.dropboxConfigured,
+    dropboxBackupIntervalMinutes: config.dropboxBackupIntervalMinutes,
   };
 }
 
@@ -294,6 +310,166 @@ app.post("/api/contents/:id/resume", requireTiktok, async (req, res) => {
   } catch (err) {
     console.error(`[resume ${id}]`, err.message);
     res.status(err.statusCode || 500).json({ error: err.userMessage || err.message });
+  }
+});
+
+// Récupère depuis Dropbox les archives de /tk-cdn absentes localement et les
+// réimporte avec la même logique que « Importer une archive ». Une archive dont
+// les images TikTok ont disparu n'est pas créée : elle est signalée en erreur.
+let dropboxRestorePromise = null;
+
+function restoreError(message, statusCode = 502) {
+  const error = new Error(message);
+  error.userMessage = message;
+  error.statusCode = statusCode;
+  return error;
+}
+
+async function recoverFromDropbox() {
+  let listing;
+  try {
+    listing = await listRemoteArchives();
+  } catch (err) {
+    throw restoreError(
+      err?.userMessage || err?.message || "Impossible de lister les archives Dropbox.",
+      Number.isFinite(err?.statusCode) ? err.statusCode : 502
+    );
+  }
+
+  const files = Array.isArray(listing.files) ? listing.files : [];
+  const recovered = [];
+  const skipped = [];
+  const failed = [];
+  const warnings = [];
+  if (files.length === 0) {
+    return {
+      recovered,
+      skipped,
+      failed,
+      warnings,
+      total: 0,
+      folderMissing: Boolean(listing.folderMissing),
+    };
+  }
+
+  let library;
+  try {
+    library = await listLibrary();
+  } catch (err) {
+    throw restoreError(`Bibliothèque TikTok indisponible : ${err.message}`, 502);
+  }
+  const byName = new Map(library.map((image) => [image.name, image]));
+  const byFileId = new Map(library.map((image) => [String(image.fileId), image]));
+
+  for (const file of files) {
+    const id = file.contentId;
+    if (id && (getJob(id) || fs.existsSync(path.join(config.outputsDir, id)))) {
+      skipped.push({ id, file: file.name, reason: "déjà présent localement" });
+      continue;
+    }
+    if (Number.isFinite(file.size) && file.size > MAX_ARCHIVE_BYTES) {
+      failed.push({
+        id,
+        file: file.name,
+        error: "Archive trop volumineuse (10 Mo maximum) : non récupérée.",
+      });
+      continue;
+    }
+
+    let buffer;
+    try {
+      buffer = await downloadRemoteArchive(file.path);
+    } catch (err) {
+      failed.push({ id, file: file.name, error: err.userMessage || err.message });
+      continue;
+    }
+
+    try {
+      const result = await importBackupArchive(buffer, { byName, byFileId });
+      for (const item of result.imported) {
+        const job = getJob(item.id);
+        if (job) {
+          updateJob(item.id, {
+            dropbox: {
+              status: "sent",
+              automatic: true,
+              restored: true,
+              path: file.path,
+              filename: file.name,
+              size: Number.isFinite(file.size) ? file.size : buffer.length,
+              uploadedAt: file.uploadedAt || Date.now(),
+              error: null,
+              signature: backupSignature(job),
+            },
+          });
+          await saveJob(getJob(item.id) || job).catch(() => {});
+        }
+        forgetDeletedPrefix(`${item.id}-seg_`);
+        recovered.push({
+          id: item.id,
+          name: item.name,
+          file: file.name,
+          segmentsTotal: item.segmentsTotal,
+          missingSegments: item.missingSegments,
+        });
+        if (item.missingSegments > 0) {
+          warnings.push(
+            `« ${item.name} » : ${item.missingSegments} segment(s) introuvable(s) dans la bibliothèque TikTok actuelle.`
+          );
+        }
+      }
+      for (const failure of result.failed || []) {
+        failed.push({ id: failure.id || id, file: file.name, error: failure.error });
+      }
+    } catch (err) {
+      failed.push({ id, file: file.name, error: err.userMessage || err.message });
+    }
+  }
+
+  if (recovered.length > 0) void refreshStatusLibrary();
+  return {
+    recovered,
+    skipped,
+    failed,
+    warnings,
+    total: files.length,
+    folderMissing: Boolean(listing.folderMissing),
+  };
+}
+
+// Liste les archives Dropbox (/tk-cdn), télécharge celles qui manquent
+// localement et les réimporte dans outputs/<id>/.
+app.post("/api/contents/dropbox/restore", async (req, res) => {
+  if (!config.dropboxConfigured) {
+    return res.status(503).json({
+      error:
+        "Dropbox n'est pas configuré : renseigne DROPBOX_APP_KEY, DROPBOX_APP_SECRET et DROPBOX_REFRESH_TOKEN dans les variables d'environnement, puis redémarre le serveur.",
+    });
+  }
+  if (!config.tiktokConfigured) {
+    return res.status(503).json({
+      error:
+        "TikTok n'est pas configuré. Renseignez TIKTOK_ORG_ID et TIKTOK_COOKIE (variables d'environnement ou fichier .env), puis relancez le serveur.",
+    });
+  }
+  if (dropboxRestorePromise) {
+    return res.status(409).json({
+      error: "Récupération depuis Dropbox déjà en cours. Patiente quelques secondes.",
+    });
+  }
+
+  dropboxRestorePromise = recoverFromDropbox();
+  try {
+    const result = await dropboxRestorePromise;
+    res.setHeader("Cache-Control", "no-store");
+    res.json({ ok: true, ...result });
+  } catch (err) {
+    console.error("[dropbox restore]", err.userMessage || err.message);
+    res.status(Number.isFinite(err?.statusCode) ? err.statusCode : 502).json({
+      error: err.userMessage || err.message,
+    });
+  } finally {
+    dropboxRestorePromise = null;
   }
 });
 
@@ -719,6 +895,11 @@ app.listen(config.port, config.host, () => {
   if (!config.dropboxConfigured) {
     console.log(
       "Dropbox n'est pas configuré (DROPBOX_APP_KEY / DROPBOX_APP_SECRET / DROPBOX_REFRESH_TOKEN) : la sauvegarde Dropbox est désactivée."
+    );
+  } else {
+    startDropboxScheduler();
+    console.log(
+      `Sauvegarde Dropbox automatique active : toutes les ${config.dropboxBackupIntervalMinutes} min, avec rattrapage au démarrage.`
     );
   }
 });
