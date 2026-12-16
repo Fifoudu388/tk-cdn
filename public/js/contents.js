@@ -11,6 +11,9 @@
   const countEl = $("contentCount");
   const refreshBtn = $("contentRefresh");
   const deleteBtn = $("contentDelete");
+  const exportBtn = $("contentExport");
+  const importBtn = $("contentImport");
+  const importInput = $("contentImportInput");
   const messageEl = $("contentMessage");
   const badge = $("contentsBadge");
 
@@ -117,6 +120,8 @@
       '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 12 5 5L20 7" /></svg>',
     resume:
       '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2.3 5.7M20 5v6h-6" /></svg>',
+    archive:
+      '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v11m0 0 4-4m-4 4-4-4M5 19h14" /></svg>',
   };
 
   function cardHtml(item) {
@@ -129,7 +134,7 @@
     const canPlay = Boolean(item.playerUrl);
 
     const actions = [];
-    if (item.origin === "local" && item.status === "error") {
+    if (item.origin === "local" && item.status === "error" && item.resumable !== false) {
       actions.push(
         `<button type="button" class="btn primary btn-sm" data-action="resume">${ICON.resume}<span>Reprendre</span></button>`
       );
@@ -140,6 +145,11 @@
       );
       actions.push(
         `<button type="button" class="btn ghost btn-sm" data-action="copy">${ICON.link}<span>Copier le lien</span></button>`
+      );
+    }
+    if (item.origin === "local" && item.archivable) {
+      actions.push(
+        `<button type="button" class="btn ghost btn-sm" data-action="archive" title="Télécharger l'archive de sauvegarde (seul moyen de récupérer la vidéo si le disque ou le serveur est perdu)">${ICON.archive}<span>Archive</span></button>`
       );
     }
     if (item.origin === "local") {
@@ -199,6 +209,13 @@
         : `${total} contenu${total > 1 ? "s" : ""}`;
     deleteBtn.disabled = count === 0 || state.deleting;
     deleteBtn.querySelector("span").textContent = state.deleting ? "Suppression…" : "Supprimer";
+
+    const exportable = state.items.filter(
+      (item) => state.selected.has(item.id) && item.origin === "local" && item.archivable
+    ).length;
+    exportBtn.disabled = exportable === 0;
+    exportBtn.querySelector("span").textContent =
+      exportable > 0 ? `Exporter (${exportable})` : "Exporter la sélection";
 
     selectAll.checked = total > 0 && count === total;
     selectAll.indeterminate = count > 0 && count < total;
@@ -357,6 +374,117 @@
     }
   }
 
+  // ---------- Archives de sauvegarde ----------
+
+  async function exportContents(ids, button) {
+    if (!ids.length) return;
+    const span = button?.querySelector("span");
+    const previousLabel = span?.textContent;
+    if (button) button.disabled = true;
+    if (span) span.textContent = "Préparation…";
+    showMessage("");
+    try {
+      const response = await fetch("/api/contents/archive", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ids }),
+      });
+      if (!response.ok) {
+        const payload = await response.json().catch(() => ({}));
+        throw new Error(payload.error || `Erreur HTTP ${response.status}`);
+      }
+      const blob = await response.blob();
+      const disposition = response.headers.get("Content-Disposition") || "";
+      const match = /filename="?([^";]+)"?/i.exec(disposition);
+      let filename = match ? match[1] : "tk-cdn-archive.zip";
+      try {
+        filename = decodeURIComponent(filename);
+      } catch {}
+      const url = URL.createObjectURL(blob);
+      const anchor = document.createElement("a");
+      anchor.href = url;
+      anchor.download = filename;
+      document.body.appendChild(anchor);
+      anchor.click();
+      anchor.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 5000);
+      toast(
+        ids.length > 1 ? `Archive de ${ids.length} contenus téléchargée.` : "Archive téléchargée.",
+        "ok"
+      );
+    } catch (err) {
+      showMessage(`Export impossible : ${err.message}`);
+      toast(`Export impossible : ${err.message}`, "error");
+    } finally {
+      if (button) button.disabled = false;
+      if (span && previousLabel) span.textContent = previousLabel;
+      updateSelectionUi();
+    }
+  }
+
+  async function importArchive(file) {
+    if (!file) return;
+    showMessage("");
+    const span = importBtn.querySelector("span");
+    const previousLabel = span?.textContent;
+    importBtn.disabled = true;
+    if (span) span.textContent = "Import…";
+    try {
+      const body = new FormData();
+      body.append("archive", file, file.name);
+      const response = await fetch("/api/contents/import", { method: "POST", body });
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(payload.error || `Erreur HTTP ${response.status}`);
+      const imported = Array.isArray(payload.imported) ? payload.imported : [];
+      const failed = Array.isArray(payload.failed) ? payload.failed : [];
+      const warnings = Array.isArray(payload.warnings) ? payload.warnings : [];
+      state.selected.clear();
+      await load();
+      window.TkStatus?.refresh?.();
+      const parts = [];
+      if (imported.length > 0) {
+        parts.push(
+          `${plural(imported.length, "contenu")} importé${imported.length > 1 ? "s" : ""} et rattaché${imported.length > 1 ? "s" : ""} à la bibliothèque TikTok.`
+        );
+      }
+      if (failed.length > 0) parts.push(`${failed.length} en échec : ${failed[0].error}`);
+      const summary = [...parts, ...warnings].join(" ");
+      if (summary && (failed.length > 0 || warnings.length > 0)) {
+        showMessage(summary, failed.length > 0 ? "error" : "warning");
+      }
+      toast(
+        imported.length > 0
+          ? `Archive importée : ${plural(imported.length, "contenu")}.`
+          : "Aucun contenu importé.",
+        imported.length > 0 ? "ok" : "error"
+      );
+    } catch (err) {
+      showMessage(`Import impossible : ${err.message}`);
+      toast(`Import impossible : ${err.message}`, "error");
+    } finally {
+      importInput.value = "";
+      importBtn.disabled = false;
+      if (span && previousLabel) span.textContent = previousLabel;
+    }
+  }
+
+  importBtn.addEventListener("click", () => importInput.click());
+  importInput.addEventListener("change", () => {
+    const file = importInput.files?.[0];
+    if (file) importArchive(file);
+  });
+
+  exportBtn.addEventListener("click", () => {
+    const ids = state.items
+      .filter((item) => state.selected.has(item.id) && item.origin === "local" && item.archivable)
+      .map((item) => item.id);
+    if (ids.length === 0) {
+      showMessage("Sélectionne au moins un contenu prêt à lire pour l'exporter.");
+      return;
+    }
+    exportContents(ids, exportBtn);
+  });
+
   list.addEventListener("click", (event) => {
     const button = event.target.closest("[data-action]");
     if (!button) return;
@@ -369,6 +497,8 @@
       copyLink(item);
     } else if (action === "resume") {
       resumeContent(item, button);
+    } else if (action === "archive") {
+      exportContents([item.id], button);
     } else if (action === "rename") {
       openRename(item);
     } else if (action === "segments") {

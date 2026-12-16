@@ -4,6 +4,7 @@ import fsp from "node:fs/promises";
 import path from "node:path";
 import express from "express";
 import multer from "multer";
+import { buildBackupArchive, importBackupArchive } from "./lib/archive.js";
 import { config } from "./lib/config.js";
 import {
   getJob,
@@ -46,6 +47,12 @@ const app = express();
 const upload = multer({
   dest: config.tmpDir,
   limits: { fileSize: 4 * 1024 * 1024 * 1024, files: 1 }, // 4 Go
+});
+
+// Archives de sauvegarde : petites, gardées en mémoire le temps de l'import.
+const archiveUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 10 * 1024 * 1024, files: 1 }, // 10 Mo
 });
 
 app.use(express.static(config.publicDir));
@@ -92,6 +99,11 @@ function rememberDeleted({ fileIds = [], prefix = null } = {}) {
     if (fileId != null) deletedFileIds.set(String(fileId), expiresAt);
   }
   if (prefix) deletedPrefixes.set(prefix, expiresAt);
+}
+
+// Un contenu réimporté depuis une archive ne doit plus être masqué.
+function forgetDeletedPrefix(prefix) {
+  deletedPrefixes.delete(prefix);
 }
 
 function isRecentlyDeleted(image) {
@@ -146,6 +158,11 @@ function contentFromJob(job, libraryByJob = new Map()) {
     playerUrl: job.status === "done" && job.playerUrl ? job.playerUrl : null,
     segments: list,
     incomplete: !job.name || job.duration == null,
+    archivable:
+      job.status === "done" &&
+      fs.existsSync(path.join(config.outputsDir, job.id, "master.m3u8")) &&
+      fs.existsSync(path.join(config.outputsDir, job.id, "enc.key")),
+    resumable: job.status === "error" && fs.existsSync(path.join(config.outputsDir, job.id, "source")),
   };
 }
 
@@ -167,6 +184,8 @@ function contentFromLibrary(id, images) {
     playerUrl: null,
     segments: sorted.map((image) => ({ name: image.name })),
     incomplete: true,
+    archivable: false,
+    resumable: false,
   };
 }
 
@@ -254,6 +273,63 @@ app.post("/api/contents/:id/resume", requireTiktok, async (req, res) => {
     console.error(`[resume ${id}]`, err.message);
     res.status(err.statusCode || 500).json({ error: err.userMessage || err.message });
   }
+});
+
+// Export d'une ou plusieurs archives de sauvegarde (ZIP).
+app.post("/api/contents/archive", express.json(), async (req, res) => {
+  const ids = req.body?.ids;
+  if (
+    !Array.isArray(ids) ||
+    ids.length === 0 ||
+    ids.length > 50 ||
+    ids.some((id) => !UUID_RE.test(String(id)))
+  ) {
+    return res.status(400).json({ error: "Sélection de contenus invalide." });
+  }
+  try {
+    const { buffer, filename } = await buildBackupArchive(ids.map(String));
+    res.setHeader("Content-Type", "application/zip");
+    res.setHeader("Content-Disposition", `attachment; filename="${filename}"`);
+    res.setHeader("Content-Length", String(buffer.length));
+    res.setHeader("Cache-Control", "no-store");
+    res.send(buffer);
+  } catch (err) {
+    console.error("[archive]", err.message);
+    res.status(err.statusCode || 500).json({ error: err.userMessage || err.message });
+  }
+});
+
+// Import d'une archive sur le serveur : recrée outputs/<id>/ et rattache les
+// segments à la bibliothèque TikTok actuelle (recherche par nom et file_id).
+app.post("/api/contents/import", requireTiktok, (req, res) => {
+  archiveUpload.single("archive")(req, res, async (uploadErr) => {
+    if (uploadErr) {
+      const message =
+        uploadErr.code === "LIMIT_FILE_SIZE"
+          ? "Archive trop volumineuse (10 Mo maximum)."
+          : `Envoi de l'archive impossible : ${uploadErr.message}`;
+      return res.status(400).json({ error: message });
+    }
+    const file = req.file;
+    if (!file?.buffer?.length) {
+      return res.status(400).json({ error: "Aucune archive reçue (champ « archive »)." });
+    }
+    try {
+      const result = await importBackupArchive(file.buffer);
+      for (const item of result.imported) {
+        forgetDeletedPrefix(`${item.id}-seg_`);
+      }
+      if (result.imported.length > 0) void refreshStatusLibrary();
+      res.setHeader("Cache-Control", "no-store");
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      console.error("[import]", err.message);
+      res.status(err.statusCode || 500).json({
+        error: err.userMessage || err.message,
+        failed: err.failed || [],
+      });
+    }
+  });
 });
 
 app.delete("/api/contents/:id", requireTiktok, async (req, res) => {
@@ -348,8 +424,10 @@ app.post("/upload", requireTiktok, upload.single("video"), async (req, res) => {
     res.status(202).json({ jobId: job.id });
   } catch (err) {
     console.error(err);
-    await fsp.rm(req.file.path, { force: true }).catch(() => {});
-    res.status(500).json({ error: `Impossible de démarrer le traitement : ${err.message}` });
+    await fsp.rm(req.file?.path, { force: true }).catch(() => {});
+    const statusCode = Number.isFinite(err?.statusCode) ? err.statusCode : 500;
+    const message = err?.userMessage || `Impossible de démarrer le traitement : ${err.message}`;
+    res.status(statusCode).json({ error: message });
   }
 });
 
@@ -565,6 +643,15 @@ app.get("/key/:jobId", (req, res) => {
 
 // Gestion des erreurs (dont celles de multer).
 app.use((err, req, res, next) => {
+  if (err?.code === "ENOSPC" || /no space left on device/i.test(String(err?.message || ""))) {
+    if (req.file?.path) {
+      fsp.rm(req.file.path, { force: true }).catch(() => {});
+    }
+    return res.status(507).json({
+      error:
+        "Espace disque insuffisant sur le serveur : la vidéo n'a pas pu être enregistrée. Libère de l'espace puis réessaie.",
+    });
+  }
   if (err instanceof multer.MulterError) {
     if (req.file?.path) {
       fsp.rm(req.file.path, { force: true }).catch(() => {});
