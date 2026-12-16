@@ -40,6 +40,19 @@
           <button
             type="button"
             class="tab"
+            id="tab-status"
+            role="tab"
+            aria-selected="false"
+            aria-controls="panel-status"
+            data-tab="status"
+          >
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12h4l2.5-7 4 14 2.5-7H21" /></svg>
+            <span>Status</span>
+            <span class="tab-badge" id="statusBadge" hidden>0</span>
+          </button>
+          <button
+            type="button"
+            class="tab"
             id="tab-contents"
             role="tab"
             aria-selected="false"
@@ -81,12 +94,12 @@
 
         <div id="configWarning" class="callout warning" hidden>
           TikTok n'est pas configuré. Ajoutez <code>TIKTOK_ORG_ID</code> et <code>TIKTOK_COOKIE</code>
-          dans le fichier <code>.env</code>, puis relancez le serveur.
+          dans le fichier <code>.env</code> ou dans les variables d'environnement, puis relancez le serveur.
         </div>
 
         <form id="uploadForm" class="card">
           <label class="dropzone" id="dropzone">
-            <input id="videoInput" type="file" name="video" accept="video/*" required />
+            <input id="videoInput" type="file" name="video" accept="video/*" />
             <span class="dropzone-icon" aria-hidden="true">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 16V4m0 0 4 4m-4-4L8 8M4 16v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2" /></svg>
             </span>
@@ -108,6 +121,7 @@
             </button>
           </div>
           <p class="hint">Chaque segment devient une image PNG envoyée dans ta bibliothèque TikTok Business.</p>
+          <p id="uploadError" class="callout error" hidden></p>
         </form>
 
         <section id="progressCard" class="card" hidden aria-live="polite">
@@ -140,6 +154,7 @@
           <div class="progress-wrap">
             <div class="progress-track"><div class="progress-fill" id="progressFill"></div></div>
             <p id="progressDetail" class="muted">Envoi de la vidéo…</p>
+            <a class="status-link" href="#status">Voir toutes les conversions dans Status</a>
           </div>
           <p id="errorBox" class="callout error" hidden></p>
         </section>
@@ -159,6 +174,73 @@
             <iframe id="playerFrame" title="Lecteur vidéo" allowfullscreen></iframe>
           </div>
         </section>
+      </section>
+
+      <!-- Onglet Status -->
+      <section class="panel" id="panel-status" role="tabpanel" aria-labelledby="tab-status" hidden>
+        <div class="hero compact">
+          <p class="eyebrow">Suivi en direct</p>
+          <h1>Ce qui se passe, <em>en temps réel</em>.</h1>
+          <p class="lead">
+            Suis chaque conversion : étape en cours, pourcentage réel, temps restant et erreurs.
+            La page se met à jour automatiquement.
+          </p>
+        </div>
+
+        <div class="status-head">
+          <div class="status-live" id="statusLive">
+            <span class="live-dot" id="statusLiveDot" aria-hidden="true"></span>
+            <span id="statusLiveText">Mise à jour automatique…</span>
+          </div>
+          <button
+            type="button"
+            id="statusRefresh"
+            class="btn ghost icon-btn"
+            title="Actualiser maintenant"
+            aria-label="Actualiser maintenant"
+          >
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2.3 5.7M20 5v6h-6" /></svg>
+          </button>
+        </div>
+
+        <div id="statusMessage" class="callout error" hidden></div>
+
+        <div id="statusActiveWrap">
+          <div class="section-head">
+            <h2>En cours</h2>
+            <span class="muted" id="statusActiveCount"></span>
+          </div>
+          <div id="statusActive" class="status-list"></div>
+          <div id="statusNoActive" class="status-calm" hidden>
+            <span class="status-calm-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="m5 12 5 5L20 7" /></svg>
+            </span>
+            <div>
+              <p class="status-calm-title">Aucune conversion en cours</p>
+              <p class="muted">Tout est calme. Les conversions récentes restent listées ci-dessous.</p>
+            </div>
+          </div>
+        </div>
+
+        <div id="statusRecentWrap" hidden>
+          <div class="section-head">
+            <h2>Récentes</h2>
+            <span class="muted" id="statusRecentCount"></span>
+          </div>
+          <div id="statusRecent" class="status-list"></div>
+        </div>
+
+        <div id="statusSkeleton" class="status-list" hidden></div>
+
+        <div id="statusEmpty" class="empty" hidden>
+          <div class="empty-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12h4l2.5-7 4 14 2.5-7H21" /></svg>
+          </div>
+          <p class="empty-title">Aucune conversion en cours</p>
+          <p class="muted">
+            Démarre une conversion depuis l'onglet Convertir : son avancement s'affichera ici en direct.
+          </p>
+        </div>
       </section>
 
       <!-- Onglet Contenus -->
@@ -303,6 +385,7 @@
 
     <script src="/js/library.js"></script>
     <script src="/js/contents.js"></script>
+    <script src="/js/status.js"></script>
     <script src="/js/app.js"></script>
   </body>
 </html>

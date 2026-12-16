@@ -1,6 +1,7 @@
 const form = document.getElementById("uploadForm");
 const submitBtn = document.getElementById("submitBtn");
 const configWarning = document.getElementById("configWarning");
+const uploadError = document.getElementById("uploadError");
 const progressCard = document.getElementById("progressCard");
 const stepsEl = document.getElementById("steps");
 const progressDetail = document.getElementById("progressDetail");
@@ -11,6 +12,7 @@ const playerLink = document.getElementById("playerLink");
 const playerFrame = document.getElementById("playerFrame");
 
 const videoInput = document.getElementById("videoInput");
+const segInput = document.getElementById("segInput");
 const dropzone = document.getElementById("dropzone");
 const dropTitle = document.getElementById("dropTitle");
 const dropHint = document.getElementById("dropHint");
@@ -18,12 +20,20 @@ const dropHint = document.getElementById("dropHint");
 const tabs = [...document.querySelectorAll(".tab")];
 const panels = {
   convert: document.getElementById("panel-convert"),
+  status: document.getElementById("panel-status"),
   contents: document.getElementById("panel-contents"),
   library: document.getElementById("panel-library"),
 };
 
-const STEP_ORDER = ["converting", "uploading", "done"];
-let configured = false;
+const MAX_FILE_SIZE = 4 * 1024 * 1024 * 1024; // 4 Go, comme le serveur
+const VIDEO_EXT_RE =
+  /\.(mp4|m4v|mov|webm|mkv|avi|ogv|ogg|3gp|mpeg|mpg|ts|flv|wmv|mts|m2ts)$/i;
+const ACTIVE_JOB_KEY = "tkcdn:activeJob";
+const UPLOAD_KEY_PREFIX = "tkcdn:upload:";
+
+let configured = true;
+let trackedJobId = null;
+let trackToken = 0;
 
 // ---------- Onglets ----------
 
@@ -40,6 +50,8 @@ function activateTab(name, updateHash = true) {
   if (updateHash) {
     history.replaceState(null, "", `#${name}`);
   }
+  if (name === "status") window.TkStatus?.activate();
+  else window.TkStatus?.deactivate();
   if (name === "library") window.TkLibrary?.activate();
   if (name === "contents") window.TkContents?.activate();
 }
@@ -68,7 +80,9 @@ fetch("/api/config")
       submitBtn.querySelector("span").textContent = "TikTok non configuré";
     }
   })
-  .catch(() => {});
+  .catch(() => {
+    // Serveur momentanément injoignable : l'envoi affichera une erreur claire.
+  });
 
 // ---------- Zone de dépôt ----------
 
@@ -78,8 +92,26 @@ function formatFileSize(bytes) {
   return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} Go`;
 }
 
+function fileProblem(file) {
+  if (!file) return "Choisis d'abord une vidéo.";
+  if (file.size > MAX_FILE_SIZE) return "La vidéo dépasse la limite de 4 Go.";
+  if (file.size === 0) return "Ce fichier est vide.";
+  const looksLikeVideo =
+    (file.type && file.type.startsWith("video/")) || VIDEO_EXT_RE.test(file.name || "");
+  if (!looksLikeVideo) {
+    return "Ce fichier n'est pas une vidéo reconnue. Choisis un fichier MP4, MOV ou WebM.";
+  }
+  return null;
+}
+
+function showUploadError(message) {
+  uploadError.textContent = message || "";
+  uploadError.hidden = !message;
+}
+
 function updateFileInfo() {
   const file = videoInput.files?.[0];
+  showUploadError("");
   if (!file) {
     dropzone.classList.remove("has-file");
     dropTitle.textContent = "Dépose ta vidéo ici";
@@ -89,6 +121,8 @@ function updateFileInfo() {
   dropzone.classList.add("has-file");
   dropTitle.textContent = file.name;
   dropHint.textContent = `${formatFileSize(file.size)} · clique pour changer de vidéo`;
+  const problem = fileProblem(file);
+  if (problem) showUploadError(problem);
 }
 
 videoInput.addEventListener("change", updateFileInfo);
@@ -113,41 +147,169 @@ dropzone.addEventListener("drop", (event) => {
   }
 });
 
+// ---------- Aides progression ----------
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+function formatDuration(seconds) {
+  if (!Number.isFinite(seconds) || seconds < 0) return null;
+  if (seconds < 60) return `${Math.round(seconds)} s`;
+  const total = Math.round(seconds);
+  const m = Math.floor(total / 60);
+  const s = total % 60;
+  return `${m} min ${String(s).padStart(2, "0")} s`;
+}
+
+function makeJobId() {
+  if (globalThis.crypto?.randomUUID) return crypto.randomUUID();
+  const bytes = new Uint8Array(16);
+  crypto.getRandomValues(bytes);
+  bytes[6] = (bytes[6] & 0x0f) | 0x40;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  const hex = [...bytes].map((b) => b.toString(16).padStart(2, "0")).join("");
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+
+function publishUpload(entry) {
+  try {
+    localStorage.setItem(UPLOAD_KEY_PREFIX + entry.id, JSON.stringify(entry));
+  } catch {
+    // stockage indisponible : le suivi Status de l'upload sera simplement absent
+  }
+  window.dispatchEvent(new CustomEvent("tkcdn:uploads"));
+}
+
+function clearUpload(id) {
+  try {
+    localStorage.removeItem(UPLOAD_KEY_PREFIX + id);
+  } catch {}
+  window.dispatchEvent(new CustomEvent("tkcdn:uploads"));
+}
+
+function rememberActiveJob(id) {
+  try {
+    sessionStorage.setItem(ACTIVE_JOB_KEY, id);
+  } catch {}
+}
+
+function forgetActiveJob() {
+  try {
+    sessionStorage.removeItem(ACTIVE_JOB_KEY);
+  } catch {}
+}
+
 // ---------- Envoi et suivi ----------
 
 function setProgress(percent) {
-  progressFill.style.width = `${percent}%`;
+  progressFill.style.width = `${Math.max(0, Math.min(100, percent))}%`;
+}
+
+function resetSteps() {
+  for (const li of stepsEl.querySelectorAll("li")) {
+    li.classList.remove("active", "done", "failed");
+  }
+}
+
+function uploadVideo(file, seg, jobId, onProgress) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open("POST", `/upload?id=${encodeURIComponent(jobId)}`);
+    xhr.upload.addEventListener("progress", (event) => {
+      if (event.lengthComputable) onProgress(event.loaded, event.total);
+    });
+    xhr.addEventListener("load", () => {
+      let payload = null;
+      try {
+        payload = xhr.responseText ? JSON.parse(xhr.responseText) : null;
+      } catch {
+        payload = null;
+      }
+      if (xhr.status >= 200 && xhr.status < 300) {
+        resolve(payload || { jobId });
+      } else {
+        reject(new Error(payload?.error || `Erreur HTTP ${xhr.status}.`));
+      }
+    });
+    xhr.addEventListener("error", () => {
+      reject(
+        new Error("Connexion interrompue pendant l'envoi. Vérifie le réseau puis réessaie.")
+      );
+    });
+    xhr.addEventListener("abort", () => {
+      reject(new Error("Envoi annulé."));
+    });
+
+    const data = new FormData();
+    data.append("video", file);
+    data.append("seg", String(seg));
+    xhr.send(data);
+  });
 }
 
 form.addEventListener("submit", async (event) => {
   event.preventDefault();
   if (!configured) return;
 
+  const file = videoInput.files?.[0];
+  const problem = fileProblem(file);
+  if (problem) {
+    showUploadError(problem);
+    return;
+  }
+  showUploadError("");
+
+  const seg = Math.max(2, Math.min(10, Math.round(Number(segInput.value) || 6)));
+  const jobId = makeJobId();
+  const token = ++trackToken;
+  trackedJobId = jobId;
+
   errorBox.hidden = true;
   resultCard.hidden = true;
   progressCard.hidden = false;
-  for (const li of stepsEl.querySelectorAll("li")) {
-    li.classList.remove("active", "done", "failed");
-  }
+  resetSteps();
   progressDetail.textContent = "Envoi de la vidéo…";
-  setProgress(4);
+  setProgress(1);
   submitBtn.disabled = true;
   progressCard.scrollIntoView({ behavior: "smooth", block: "nearest" });
 
+  const uploadEntry = {
+    id: jobId,
+    name: file.name,
+    size: file.size,
+    loaded: 0,
+    total: file.size,
+    startedAt: Date.now(),
+    updatedAt: Date.now(),
+  };
+  let lastPublish = 0;
+
   try {
-    const response = await fetch("/upload", {
-      method: "POST",
-      body: new FormData(form),
+    const payload = await uploadVideo(file, seg, jobId, (loaded, total) => {
+      const ratio = total > 0 ? Math.min(1, loaded / total) : 0;
+      if (token === trackToken) {
+        progressDetail.textContent = `Envoi de la vidéo… ${Math.round(ratio * 100)} %`;
+        setProgress(1 + ratio * 9);
+      }
+      const now = Date.now();
+      if (now - lastPublish > 250 || loaded >= total) {
+        lastPublish = now;
+        publishUpload({ ...uploadEntry, loaded, total, updatedAt: now });
+      }
     });
-    const payload = await response.json().catch(() => ({}));
-    if (!response.ok) {
-      throw new Error(payload.error || `Erreur HTTP ${response.status}`);
-    }
-    await followJob(payload.jobId);
-  } catch (err) {
-    showError(err.message);
-  } finally {
+    clearUpload(jobId);
+    if (token !== trackToken) return;
+
+    window.TkStatus?.refresh?.();
     submitBtn.disabled = false;
+    rememberActiveJob(payload.jobId || jobId);
+    await followJob(payload.jobId || jobId, token);
+  } catch (err) {
+    clearUpload(jobId);
+    window.TkStatus?.refresh?.();
+    if (token !== trackToken) return;
+    showError(err.message || "L'envoi a échoué.");
+  } finally {
+    if (token === trackToken) submitBtn.disabled = false;
   }
 });
 
@@ -155,7 +317,8 @@ function showError(message) {
   errorBox.textContent = message;
   errorBox.hidden = false;
   progressDetail.textContent = "";
-  const active = stepsEl.querySelector("li.active");
+  const active =
+    stepsEl.querySelector("li.active") || stepsEl.querySelector('li[data-step="converting"]');
   if (active) {
     active.classList.remove("active");
     active.classList.add("failed");
@@ -163,43 +326,159 @@ function showError(message) {
 }
 
 function renderJob(job) {
-  const currentIndex = STEP_ORDER.indexOf(job.status);
-  for (const li of stepsEl.querySelectorAll("li")) {
-    const idx = STEP_ORDER.indexOf(li.dataset.step);
-    li.classList.toggle("done", idx < currentIndex || job.status === "done");
-    li.classList.toggle("active", idx === currentIndex && job.status !== "done");
+  if (job.id !== trackedJobId) return;
+  const stage = job.stage || job.status;
+  const percent = Number.isFinite(job.percent) ? job.percent : null;
+  const items = [...stepsEl.querySelectorAll("li")];
+  const stepOrder = ["converting", "uploading", "done"];
+  let activeStep = null;
+  let doneBefore = 0;
+  if (stage === "queued" || stage === "converting") {
+    activeStep = "converting";
+  } else if (stage === "uploading") {
+    activeStep = "uploading";
+    doneBefore = 1;
+  } else if (stage === "finalizing") {
+    activeStep = "done";
+    doneBefore = 2;
+  } else if (stage === "done") {
+    doneBefore = 3;
   }
+  items.forEach((li) => {
+    const idx = stepOrder.indexOf(li.dataset.step);
+    const isActive = stage !== "done" && li.dataset.step === activeStep;
+    const isDone = stage === "done" || idx < doneBefore;
+    li.classList.toggle("active", isActive);
+    li.classList.toggle("done", isDone && !isActive);
+  });
 
-  if (job.status === "converting") {
-    progressDetail.textContent = "Conversion en HLS chiffré (FFmpeg)…";
-    setProgress(12);
-  } else if (job.status === "uploading") {
-    const total = job.segmentsTotal || 1;
-    progressDetail.textContent = `Envoi des PNG : ${job.segmentsUploaded} / ${job.segmentsTotal || "?"}`;
-    setProgress(15 + (job.segmentsUploaded / total) * 85);
-  } else if (job.status === "done") {
+  if (stage === "queued") {
+    progressDetail.textContent = "Préparation de la conversion…";
+    if (percent != null) setProgress(percent);
+    return;
+  }
+  if (stage === "converting") {
+    const parts = ["Conversion FFmpeg"];
+    parts.push(percent != null ? `${percent} %` : "calcul…");
+    if (Number.isFinite(job.speed) && job.speed > 0) {
+      parts.push(`vitesse ${job.speed.toFixed(1).replace(".", ",")}×`);
+    }
+    const total = job.segmentsTotal || job.segmentsEstimated;
+    if (total) parts.push(`segments ${job.segmentsGenerated ?? 0}/${total}`);
+    if (Number.isFinite(job.etaSeconds)) parts.push(`reste ~${formatDuration(job.etaSeconds) || "0 s"}`);
+    progressDetail.textContent = parts.join(" · ");
+    if (percent != null) setProgress(percent);
+    return;
+  }
+  if (stage === "uploading") {
+    const total = job.segmentsTotal || 0;
+    const done = job.segmentsUploaded || 0;
+    const uploadPct = total > 0 ? Math.round((done / total) * 100) : 0;
+    const parts = [`Envoi TikTok : ${done} / ${total || "?"} segments (${uploadPct} %)`];
+    if (Number.isFinite(job.etaSeconds)) parts.push(`reste ~${formatDuration(job.etaSeconds) || "0 s"}`);
+    progressDetail.textContent = parts.join(" · ");
+    if (percent != null) setProgress(percent);
+    return;
+  }
+  if (stage === "finalizing") {
+    progressDetail.textContent = "Réécriture de la playlist et vérification des liens…";
+    setProgress(percent != null ? percent : 98);
+    return;
+  }
+  if (stage === "done") {
     progressDetail.textContent = "Vidéo prête.";
     setProgress(100);
   }
 }
 
-async function followJob(jobId) {
+function onJobDone(job) {
+  forgetActiveJob();
+  playerLink.href = job.playerUrl;
+  playerFrame.src = job.playerUrl;
+  resultCard.hidden = false;
+  resultCard.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  window.TkContents?.onContentAdded();
+  window.TkStatus?.refresh?.();
+}
+
+async function followJob(jobId, token) {
+  let failures = 0;
   for (;;) {
-    const response = await fetch(`/api/jobs/${jobId}`);
-    if (!response.ok) throw new Error("Traitement introuvable.");
-    const job = await response.json();
+    if (token !== trackToken) return;
+    let response;
+    try {
+      response = await fetch(`/api/jobs/${encodeURIComponent(jobId)}`, { cache: "no-store" });
+      failures = 0;
+    } catch {
+      failures++;
+      if (failures >= 20) {
+        throw new Error(
+          "Connexion perdue. Le traitement continue sur le serveur : ouvre l'onglet Status pour suivre son avancement."
+        );
+      }
+      if (token === trackToken) progressDetail.textContent = "Connexion perdue, nouvelle tentative…";
+      await sleep(1500);
+      continue;
+    }
+
+    if (response.status === 404) {
+      throw new Error("Traitement introuvable (le serveur a peut-être redémarré).");
+    }
+    const job = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      throw new Error(job?.error || `Erreur serveur (HTTP ${response.status}).`);
+    }
+    if (token !== trackToken) return;
+
     if (job.status === "error") {
+      forgetActiveJob();
+      window.TkStatus?.refresh?.();
       throw new Error(job.error || "Le traitement a échoué.");
     }
     renderJob(job);
     if (job.status === "done") {
-      playerLink.href = job.playerUrl;
-      playerFrame.src = job.playerUrl;
-      resultCard.hidden = false;
-      resultCard.scrollIntoView({ behavior: "smooth", block: "nearest" });
-      window.TkContents?.onContentAdded();
+      onJobDone(job);
       return;
     }
-    await new Promise((resolve) => setTimeout(resolve, 700));
+    await sleep(600);
   }
 }
+
+// Reprend le suivi si la page est rafraîchie pendant une conversion.
+async function resumeActiveJob() {
+  let jobId = null;
+  try {
+    jobId = sessionStorage.getItem(ACTIVE_JOB_KEY);
+  } catch {}
+  if (!jobId) return;
+
+  try {
+    const response = await fetch(`/api/jobs/${encodeURIComponent(jobId)}`, { cache: "no-store" });
+    if (!response.ok) {
+      forgetActiveJob();
+      return;
+    }
+    const job = await response.json();
+    const token = ++trackToken;
+    trackedJobId = job.id;
+    errorBox.hidden = true;
+    progressCard.hidden = false;
+    resetSteps();
+    renderJob(job);
+
+    if (job.status === "error") {
+      forgetActiveJob();
+      showError(job.error || "Le traitement a échoué.");
+      return;
+    }
+    if (job.status === "done") {
+      onJobDone(job);
+      return;
+    }
+    await followJob(job.id, token);
+  } catch {
+    // Serveur injoignable : on garde l'identifiant pour réessayer au prochain chargement.
+  }
+}
+
+resumeActiveJob();

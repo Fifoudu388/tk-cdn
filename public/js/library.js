@@ -90,7 +90,7 @@
           <span class="lib-sub">
             ${isSegment ? '<span class="tag">segment</span>' : ""}
             <span>${date}</span>
-            ${dims ? `<span>·</span><span>${dims}</span>` : ""}
+            ${dims ? `<span>${dims}</span>` : ""}
           </span>
         </span>
       </label>`;

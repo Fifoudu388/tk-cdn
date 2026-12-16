@@ -51,15 +51,42 @@ async function main() {
     return fail("hls.js n'est pas disponible ou n'est pas supporté par ce navigateur.");
   }
 
+  // Vérifie la playlist avant hls.js pour afficher une erreur claire (cookie expiré, contenu supprimé).
+  try {
+    const response = await fetch(`/hls/${encodeURIComponent(job)}/master.m3u8`, {
+      cache: "no-store",
+    });
+    if (!response.ok) {
+      const text = await response.text().catch(() => "");
+      if (response.status === 404) {
+        return fail("Vidéo introuvable : ce contenu a peut-être été supprimé.");
+      }
+      return fail(
+        text && text.length < 400
+          ? text
+          : `Impossible de charger la vidéo (HTTP ${response.status}).`
+      );
+    }
+  } catch {
+    return fail("Serveur injoignable. Vérifie la connexion puis recharge la page.");
+  }
+
   const hls = new Hls();
   hls.on(Hls.Events.ERROR, (event, data) => {
-    if (data.fatal) {
+    if (!data.fatal) return;
+    if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
+      fail(
+        "Erreur réseau pendant la lecture : vérifie la connexion, ou que la session TikTok est encore valide."
+      );
+    } else if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
+      fail("Lecture impossible : le navigateur ne peut pas décoder cette vidéo.");
+    } else {
       fail(`Erreur de lecture (${data.type}${data.details ? ` : ${data.details}` : ""}).`);
     }
   });
   hls.on(Hls.Events.MANIFEST_PARSED, () => hideOverlay());
 
-  hls.loadSource(`/hls/${job}/master.m3u8`);
+  hls.loadSource(`/hls/${encodeURIComponent(job)}/master.m3u8`);
   hls.attachMedia(video);
 }
 

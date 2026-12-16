@@ -5,13 +5,41 @@ import path from "node:path";
 import express from "express";
 import multer from "multer";
 import { config } from "./lib/config.js";
-import { getJob, listJobs, publicJob, removeJob, saveJob, updateJob, UUID_RE } from "./lib/jobs.js";
+import {
+  getJob,
+  listJobs,
+  publicJob,
+  removeJob,
+  saveJob,
+  updateJob,
+  UUID_RE,
+} from "./lib/jobs.js";
 import { startJob } from "./lib/pipeline.js";
 import { deleteImages, listLibrary, resolveImageUrls } from "./lib/tiktok.js";
 
 for (const dir of [config.outputsDir, config.tmpDir]) {
   fs.mkdirSync(dir, { recursive: true });
 }
+
+// Nettoie les fichiers d'envoi abandonnés (plus de 24 h) au démarrage.
+async function cleanStaleUploads() {
+  try {
+    const names = await fsp.readdir(config.tmpDir);
+    const cutoff = Date.now() - 24 * 3600 * 1000;
+    for (const name of names) {
+      const filePath = path.join(config.tmpDir, name);
+      try {
+        const stat = await fsp.stat(filePath);
+        if (stat.isFile() && stat.mtimeMs < cutoff) await fsp.rm(filePath, { force: true });
+      } catch {
+        // fichier déjà supprimé ou inaccessible
+      }
+    }
+  } catch {
+    // dossier temporaire absent ou illisible
+  }
+}
+void cleanStaleUploads();
 
 const app = express();
 
@@ -119,6 +147,7 @@ async function collectContents() {
   const localJobs = listJobs();
   const localIds = new Set(localJobs.map((job) => job.id));
   const libraryByJob = new Map();
+  let libraryError = null;
 
   if (config.tiktokConfigured) {
     try {
@@ -132,6 +161,7 @@ async function collectContents() {
       }
     } catch (err) {
       // La liste locale reste disponible même si TikTok ne répond pas.
+      libraryError = err.message;
       console.warn("[contents] bibliothèque TikTok indisponible :", err.message);
     }
   }
@@ -142,12 +172,17 @@ async function collectContents() {
     contents.push(contentFromLibrary(id, images));
   }
   contents.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
-  return contents;
+  return {
+    contents,
+    warning: libraryError ? `Bibliothèque TikTok indisponible : ${libraryError}` : null,
+  };
 }
 
 app.get("/api/contents", async (req, res) => {
   try {
-    res.json({ contents: await collectContents() });
+    const { contents, warning } = await collectContents();
+    res.setHeader("Cache-Control", "no-store");
+    res.json({ contents, warning });
   } catch (err) {
     console.error("[contents]", err);
     res.status(500).json({ error: err.message });
@@ -167,7 +202,7 @@ app.patch("/api/contents/:id", express.json(), async (req, res) => {
   try {
     updateJob(id, { name });
     await saveJob(job);
-    const contents = await collectContents();
+    const { contents } = await collectContents();
     const content = contents.find((item) => item.id === id) || contentFromJob(job);
     res.json({ content });
   } catch (err) {
@@ -183,6 +218,12 @@ app.delete("/api/contents/:id", requireTiktok, async (req, res) => {
   }
 
   const job = getJob(id);
+  if (job && !["done", "error", "recovered"].includes(job.status)) {
+    return res.status(409).json({
+      error: "Conversion en cours : attendez la fin avant de supprimer ce contenu.",
+    });
+  }
+
   let library;
   try {
     library = await listLibrary();
@@ -230,6 +271,10 @@ app.delete("/api/contents/:id", requireTiktok, async (req, res) => {
       removeJob(id);
       await fsp.rm(path.join(config.outputsDir, id), { recursive: true, force: true });
     }
+    const deletedIds = results.filter((result) => result.ok).map((result) => result.fileId);
+    if (deletedIds.length > 0) {
+      removeFromStatusLibraryCache({ fileIds: deletedIds, prefix: `${id}-seg_` });
+    }
     res.json({ ok: true, id, deletedImages: results.length });
   } catch (err) {
     console.error("[contents]", err);
@@ -244,10 +289,16 @@ app.post("/upload", requireTiktok, upload.single("video"), async (req, res) => {
   try {
     const requested = Math.round(Number(req.body.seg) || 6);
     const seg = Math.max(2, Math.min(10, requested));
-    const job = await startJob(req.file.path, seg, {
-      name: cleanFileName(req.file.originalname),
-      size: req.file.size,
-    });
+    const requestedId = typeof req.query.id === "string" ? req.query.id : null;
+    const job = await startJob(
+      req.file.path,
+      seg,
+      {
+        name: cleanFileName(req.file.originalname),
+        size: req.file.size,
+      },
+      requestedId
+    );
     res.status(202).json({ jobId: job.id });
   } catch (err) {
     console.error(err);
@@ -259,7 +310,130 @@ app.post("/upload", requireTiktok, upload.single("video"), async (req, res) => {
 app.get("/api/jobs/:id", (req, res) => {
   const job = getJob(req.params.id);
   if (!job) return res.status(404).json({ error: "Traitement introuvable." });
+  res.setHeader("Cache-Control", "no-store");
   res.json(publicJob(job));
+});
+
+// ---------- Status : suivi en direct de toutes les conversions ----------
+
+// Cache court de la bibliothèque TikTok pour les archives : évite d'interroger
+// TikTok à chaque sondage du Status (1 s). Rafraîchi en arrière-plan.
+const statusArchiveCache = {
+  images: [],
+  fetchedAt: 0,
+  error: null,
+  pending: null,
+};
+const STATUS_LIBRARY_TTL = 20_000;
+
+// Retire tout de suite les images supprimées du cache Status : la liste TikTok
+// peut mettre quelques secondes à les retirer, ce qui afficherait une fausse archive.
+function removeFromStatusLibraryCache({ fileIds = [], prefix = null } = {}) {
+  const ids = new Set(fileIds.map(String));
+  statusArchiveCache.images = statusArchiveCache.images.filter((image) => {
+    if (ids.has(String(image.fileId))) return false;
+    if (prefix && String(image.name || "").startsWith(prefix)) return false;
+    return true;
+  });
+}
+
+function refreshStatusLibrary() {
+  if (!config.tiktokConfigured || statusArchiveCache.pending) return statusArchiveCache.pending;
+  statusArchiveCache.pending = (async () => {
+    try {
+      const images = await listLibrary();
+      statusArchiveCache.images = images;
+      statusArchiveCache.error = null;
+      statusArchiveCache.fetchedAt = Date.now();
+    } catch (err) {
+      statusArchiveCache.error = err.message;
+      console.warn("[status] bibliothèque TikTok indisponible :", err.message);
+    } finally {
+      statusArchiveCache.pending = null;
+    }
+  })();
+  return statusArchiveCache.pending;
+}
+
+app.get("/api/status", async (req, res) => {
+  try {
+    const now = Date.now();
+    if (
+      config.tiktokConfigured &&
+      !statusArchiveCache.pending &&
+      (!statusArchiveCache.fetchedAt || now - statusArchiveCache.fetchedAt > STATUS_LIBRARY_TTL)
+    ) {
+      void refreshStatusLibrary();
+    }
+
+    const localJobs = listJobs();
+    const localIds = new Set(localJobs.map((job) => job.id));
+    const jobs = localJobs.map((job) => publicJob(job, now));
+
+    const archivesByJob = new Map();
+    for (const image of statusArchiveCache.images) {
+      const match = SEGMENT_IMAGE_RE.exec(image.name || "");
+      if (!match) continue;
+      const id = match[1].toLowerCase();
+      if (localIds.has(id)) continue;
+      if (!archivesByJob.has(id)) archivesByJob.set(id, []);
+      archivesByJob.get(id).push(image);
+    }
+    for (const [id, images] of archivesByJob) {
+      const sorted = [...images].sort((a, b) =>
+        String(a.name).localeCompare(String(b.name))
+      );
+      const first = sorted[0];
+      jobs.push({
+        id,
+        name: `Vidéo ${id.slice(0, 8)}`,
+        origin: "library",
+        status: "recovered",
+        stage: "recovered",
+        stageLabel: "Archive TikTok",
+        stageHint: "Fichiers locaux absents : segments retrouvés dans la bibliothèque TikTok",
+        active: false,
+        percent: 100,
+        etaSeconds: 0,
+        elapsedSeconds: null,
+        speed: null,
+        duration: null,
+        size: null,
+        segDuration: null,
+        segmentsTotal: sorted.length,
+        segmentsEstimated: sorted.length,
+        segmentsGenerated: sorted.length,
+        segmentsUploaded: sorted.length,
+        error: null,
+        playerUrl: null,
+        createdAt: first?.createdAt ? Date.parse(`${first.createdAt}T00:00:00`) || null : null,
+        finishedAt: null,
+        incomplete: true,
+      });
+    }
+
+    jobs.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+    const activeJobs = jobs.filter((job) => job.active);
+    // « Récentes » borné : les 20 dernières conversions terminées ou archives.
+    const recentJobs = jobs.filter((job) => !job.active).slice(0, 20);
+    const activeCount = activeJobs.length;
+    const warnings = [];
+    if (statusArchiveCache.error) {
+      warnings.push(`Bibliothèque TikTok indisponible : ${statusArchiveCache.error}`);
+    }
+
+    res.setHeader("Cache-Control", "no-store");
+    res.json({
+      now,
+      tiktokConfigured: config.tiktokConfigured,
+      activeCount,
+      jobs: [...activeJobs, ...recentJobs],
+      warnings,
+    });
+  } catch (err) {
+    console.error("[status]", err);
+    res.status(500).json({ error: err.message });
+  }
 });
 
 // Bibliothèque TikTok : liste et suppression des images envoyées.
@@ -284,6 +458,8 @@ app.delete("/api/library", requireTiktok, express.json(), async (req, res) => {
   }
   try {
     const results = await deleteImages(ids.map(String));
+    const deletedIds = results.filter((result) => result.ok).map((result) => result.fileId);
+    if (deletedIds.length > 0) removeFromStatusLibraryCache({ fileIds: deletedIds });
     res.json({ results });
   } catch (err) {
     console.error("[library]", err);
@@ -339,11 +515,17 @@ app.get("/key/:jobId", (req, res) => {
 // Gestion des erreurs (dont celles de multer).
 app.use((err, req, res, next) => {
   if (err instanceof multer.MulterError) {
+    if (req.file?.path) {
+      fsp.rm(req.file.path, { force: true }).catch(() => {});
+    }
     const message =
       err.code === "LIMIT_FILE_SIZE"
         ? "La vidéo dépasse la limite de 4 Go."
         : `Erreur d'envoi : ${err.message}`;
     return res.status(400).json({ error: message });
+  }
+  if (err?.type === "entity.parse.failed") {
+    return res.status(400).json({ error: "Requête invalide." });
   }
   console.error(err);
   res.status(500).json({ error: "Erreur interne du serveur." });

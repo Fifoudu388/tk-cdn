@@ -66,9 +66,10 @@
     }, 4500);
   }
 
-  function showMessage(text) {
+  function showMessage(text, kind = "error") {
     messageEl.textContent = text;
     messageEl.hidden = !text;
+    messageEl.className = `callout ${kind}`;
   }
 
   function plural(n, word) {
@@ -168,9 +169,9 @@
             <div class="content-meta">
               ${statusTag(item)}
               <span>${formatDate(item.createdAt)}</span>
-              ${duration ? `<span>·</span><span>${duration}</span>` : ""}
-              ${size ? `<span>·</span><span>${escapeHtml(size)}</span>` : ""}
-              <span>·</span><span>${plural(segCount, "segment")}</span>
+              ${duration ? `<span>${duration}</span>` : ""}
+              ${size ? `<span>${escapeHtml(size)}</span>` : ""}
+              <span>${plural(segCount, "segment")}</span>
             </div>
           </div>
           ${recoveredNote}
@@ -245,6 +246,7 @@
       state.expanded = new Set([...state.expanded].filter((id) => existing.has(id)));
 
       render();
+      if (payload.warning) showMessage(payload.warning, "warning");
     } catch (err) {
       skeleton.hidden = true;
       showMessage(`Impossible de charger les contenus : ${err.message}`);
