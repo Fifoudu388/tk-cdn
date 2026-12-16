@@ -20,6 +20,8 @@ npm start
 
 Ouvrir http://localhost:3000, choisir une vidéo, lancer la conversion, puis regarder le lecteur.
 
+Toute la configuration passe par des variables d'environnement (voir `.env.example`). Le fichier `.env` reste local et n'est jamais commité.
+
 Le cookie se copie depuis une session connectée sur business.tiktok.com (outils de développement → onglet Réseau → en-tête `Cookie`). Le jeton CSRF est extrait du cookie `csrftoken` s'il n'est pas renseigné. L'`org_id` est l'identifiant du Business Center (pas celui du compte annonceur).
 
 ## Fonctionnement
@@ -33,9 +35,27 @@ Le cookie se copie depuis une session connectée sur business.tiktok.com (outils
 
 ## Fichiers produits
 
-- `outputs/<jobId>/master.m3u8` : playlist avec les noms de segments (réécrite à la volée)
-- `outputs/<jobId>/job.json` : métadonnées du traitement, dont le nom d'origine, la durée, la taille et la correspondance segment → `webUri` / `file_id` (survit au redémarrage)
-- `outputs/<jobId>/enc.key` : clé AES de la vidéo
+Tous les fichiers écrits sont dans `DATA_DIR` (racine du projet par défaut, `/data` dans l'image Docker) :
+
+- `<DATA_DIR>/outputs/<jobId>/master.m3u8` : playlist avec les noms de segments (réécrite à la volée)
+- `<DATA_DIR>/outputs/<jobId>/job.json` : métadonnées du traitement, dont le nom d'origine, la durée, la taille et la correspondance segment → `webUri` / `file_id` (survit au redémarrage)
+- `<DATA_DIR>/outputs/<jobId>/enc.key` : clé AES de la vidéo
+- `<DATA_DIR>/tmp/` : fichiers de travail pendant la conversion (vidéo envoyée, segments `.ts` avant camouflage)
+
+## Déploiement sur Railway
+
+Le dépôt contient un `Dockerfile` (Node 24 + FFmpeg), un `railway.json` et un `.env.example`.
+
+1. Sur GitHub, se connecter avec le compte qui possède `tk-cdn`, puis ouvrir le dépôt.
+2. Dans Railway : **New Project** → **Deploy from GitHub repo** → choisir ce dépôt. Railway lit `railway.json` et construit l'image Docker.
+3. Ajouter un volume : ouvrir le service → **Variables** / **Settings** → **Volumes** → **New Volume**, point de montage `/data`. (Plan gratuit : un seul volume, taille limitée ; c'est suffisant pour des tests.)
+4. Ajouter les variables du service (onglet **Variables**) : `TIKTOK_ORG_ID`, `TIKTOK_COOKIE`, et si besoin `TIKTOK_CSRF_TOKEN`. Ne pas remplir `PORT`, Railway le fournit. `DATA_DIR=/data` est déjà défini par le `Dockerfile`, on peut aussi le mettre explicitement.
+5. Redéployer, puis ouvrir **Settings** → **Networking** → **Generate Domain** pour obtenir l'URL HTTPS publique.
+6. Ouvrir cette URL : l'application fonctionne comme en local (conversion, Contenus, lecture, suppression).
+
+**Le volume est obligatoire** : sans lui, chaque redémarrage ou redéploiement efface `outputs/<id>` (clé `enc.key`, `master.m3u8`, `job.json`). Les vidéos existantes ne seront plus listées ni lisibles, même si les segments sont toujours sur TikTok. Avec le volume monté sur `/data`, `DATA_DIR=/data` garde ces fichiers entre les redémarrages.
+
+Limite du plan gratuit : le disque est petit (pour des tests avec de petites vidéos) et le service peut s'endormir ou s'arrêter selon le quota. Les cookies TikTok restent à renouveler à la main dans les variables si la session expire.
 
 ## Limites
 

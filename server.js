@@ -35,7 +35,7 @@ function requireTiktok(req, res, next) {
   if (!config.tiktokConfigured) {
     return res.status(503).json({
       error:
-        "TikTok n'est pas configuré. Renseignez TIKTOK_ORG_ID et TIKTOK_COOKIE dans le fichier .env, puis relancez le serveur.",
+        "TikTok n'est pas configuré. Renseignez TIKTOK_ORG_ID et TIKTOK_COOKIE (variables d'environnement ou fichier .env), puis relancez le serveur.",
     });
   }
   next();
@@ -349,8 +349,8 @@ app.use((err, req, res, next) => {
   res.status(500).json({ error: "Erreur interne du serveur." });
 });
 
-app.listen(config.port, () => {
-  console.log(`Serveur démarré sur http://localhost:${config.port}`);
+app.listen(config.port, config.host, () => {
+  console.log(`Serveur démarré sur http://${config.host}:${config.port} (données : ${config.dataDir})`);
   if (!config.tiktokConfigured) {
     console.warn(
       "Attention : TikTok n'est pas configuré (TIKTOK_ORG_ID / TIKTOK_COOKIE). L'envoi de vidéos est désactivé."
