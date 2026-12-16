@@ -25,6 +25,33 @@ const panels = {
   library: document.getElementById("panel-library"),
 };
 
+const userNameEl = document.getElementById("userName");
+const logoutBtn = document.getElementById("logoutBtn");
+
+// Toute réponse 401 sur l'API (session expirée) ramène à la page de connexion.
+const nativeFetch = window.fetch.bind(window);
+window.fetch = async (input, init) => {
+  const response = await nativeFetch(input, init);
+  if (response.status === 401) {
+    const url = typeof input === "string" ? input : input?.url || "";
+    if (url.startsWith("/api/") && !url.startsWith("/api/auth/")) {
+      window.location.replace("/login");
+    }
+  }
+  return response;
+};
+
+logoutBtn?.addEventListener("click", async () => {
+  if (logoutBtn.disabled) return;
+  logoutBtn.disabled = true;
+  try {
+    await fetch("/api/auth/logout", { method: "POST" });
+  } catch {
+    // Même si le serveur ne répond pas, on revient à la page de connexion.
+  }
+  window.location.replace("/login");
+});
+
 const MAX_FILE_SIZE = 4 * 1024 * 1024 * 1024; // 4 Go, comme le serveur
 const VIDEO_EXT_RE =
   /\.(mp4|m4v|mov|webm|mkv|avi|ogv|ogg|3gp|mpeg|mpg|ts|flv|wmv|mts|m2ts)$/i;
@@ -73,6 +100,10 @@ window.TkContents?.init();
 fetch("/api/config")
   .then((r) => r.json())
   .then((cfg) => {
+    if (cfg.user && userNameEl) {
+      userNameEl.textContent = cfg.user.username;
+      userNameEl.title = cfg.user.role === "admin" ? "Compte administrateur" : "Compte utilisateur";
+    }
     configured = Boolean(cfg.tiktokConfigured);
     if (!configured) {
       configWarning.hidden = false;

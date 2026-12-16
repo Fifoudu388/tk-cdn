@@ -5,6 +5,16 @@ import path from "node:path";
 import express from "express";
 import multer from "multer";
 import { buildBackupArchive, importBackupArchive, MAX_ARCHIVE_BYTES } from "./lib/archive.js";
+import {
+  clearLoginFailures,
+  clearSessionCookie,
+  getSessionUser,
+  loginAttemptKey,
+  loginRetrySeconds,
+  recordLoginFailure,
+  setSessionCookie,
+  SESSION_TTL_MS,
+} from "./lib/auth.js";
 import { config } from "./lib/config.js";
 import {
   backupSignature,
@@ -16,6 +26,7 @@ import {
 import {
   getJob,
   listJobs,
+  migrateLegacyJobOwners,
   publicJob,
   removeJob,
   saveJob,
@@ -24,9 +35,37 @@ import {
 } from "./lib/jobs.js";
 import { resumeJob, startJob } from "./lib/pipeline.js";
 import { deleteImages, listLibrary, resolveImageUrls } from "./lib/tiktok.js";
+import { initUsers, publicUser, verifyCredentials } from "./lib/users.js";
+
+// tk-cdn n'est plus public : sans ADMIN_USER / ADMIN_PASSWORD, le serveur
+// refuse de démarrer au lieu de rester ouvert à tous.
+if (!config.admin.user || !config.admin.password) {
+  console.error(
+    "Démarrage refusé : ADMIN_USER et ADMIN_PASSWORD manquent. Définis ces deux variables (fichier .env ou variables d'environnement/Railway) pour protéger l'accès à tk-cdn, puis redémarre le serveur."
+  );
+  process.exit(1);
+}
+try {
+  initUsers();
+} catch (err) {
+  console.error(`Démarrage refusé : ${err.message}`);
+  process.exit(1);
+}
 
 for (const dir of [config.outputsDir, config.tmpDir]) {
   fs.mkdirSync(dir, { recursive: true });
+}
+
+// Les contenus déjà existants (job.json sans propriétaire) sont rattachés à l'admin.
+try {
+  const migrated = await migrateLegacyJobOwners(config.admin.user);
+  if (migrated > 0) {
+    console.log(
+      `${migrated} contenu(s) existant(s) rattaché(s) au compte admin « ${config.admin.user} ».`
+    );
+  }
+} catch (err) {
+  console.warn("Rattachement des anciens contenus à l'admin impossible :", err.message);
 }
 
 // Nettoie les fichiers d'envoi abandonnés (plus de 24 h) au démarrage.
@@ -62,6 +101,92 @@ const archiveUpload = multer({
   limits: { fileSize: 10 * 1024 * 1024, files: 1 }, // 10 Mo
 });
 
+// ---------- Connexion, sessions et contrôle d'accès ----------
+
+const loginPagePath = path.join(config.publicDir, "login.html");
+
+app.get("/login", (req, res) => {
+  if (getSessionUser(req)) return res.redirect(302, "/");
+  res.setHeader("Cache-Control", "no-store");
+  res.sendFile(loginPagePath);
+});
+
+app.post("/api/auth/login", express.json(), async (req, res) => {
+  const username = typeof req.body?.username === "string" ? req.body.username.trim() : "";
+  const password = typeof req.body?.password === "string" ? req.body.password : "";
+  if (!username || !password) {
+    return res.status(400).json({ error: "Renseigne ton identifiant et ton mot de passe." });
+  }
+  const key = loginAttemptKey(req, username);
+  const retrySeconds = loginRetrySeconds(key);
+  if (retrySeconds > 0) {
+    res.setHeader("Retry-After", String(retrySeconds));
+    return res.status(429).json({
+      error: `Trop d'essais de connexion. Réessaie dans ${Math.max(1, Math.ceil(retrySeconds / 60))} min.`,
+    });
+  }
+  try {
+    const user = await verifyCredentials(username, password);
+    if (!user) {
+      recordLoginFailure(key);
+      return res.status(401).json({ error: "Identifiant ou mot de passe incorrect." });
+    }
+    clearLoginFailures(key);
+    setSessionCookie(req, res, user.username);
+    res.setHeader("Cache-Control", "no-store");
+    res.json({
+      ok: true,
+      user,
+      sessionDays: Math.round(SESSION_TTL_MS / 86_400_000),
+    });
+  } catch (err) {
+    console.error("[auth login]", err.message);
+    res.status(500).json({
+      error: "Connexion impossible pour le moment. Réessaie dans un instant.",
+    });
+  }
+});
+
+app.post("/api/auth/logout", (req, res) => {
+  clearSessionCookie(req, res);
+  res.setHeader("Cache-Control", "no-store");
+  res.json({ ok: true });
+});
+
+app.get("/api/auth/me", (req, res) => {
+  const user = getSessionUser(req);
+  if (!user) return res.status(401).json({ error: "Connexion requise." });
+  res.setHeader("Cache-Control", "no-store");
+  res.json({ user });
+});
+
+// L'inscription publique est préparée (lib/users.js) mais reste fermée.
+app.post("/api/auth/register", (req, res) => {
+  res.status(403).json({ error: "L'inscription publique est désactivée pour le moment." });
+});
+
+// Tout le reste exige une session valide : pages, API, flux HLS et clé AES.
+const PUBLIC_STATIC_PATHS = new Set(["/login", "/style.css", "/sw.js", "/js/png-payload.js"]);
+
+app.use((req, res, next) => {
+  if (req.method === "GET" && PUBLIC_STATIC_PATHS.has(req.path)) return next();
+  if (req.method === "GET" && req.path === "/login.html") return res.redirect(302, "/login");
+  const user = getSessionUser(req);
+  if (user) {
+    req.user = user;
+    return next();
+  }
+  if (req.path.startsWith("/api/") || req.path === "/upload") {
+    return res.status(401).json({ error: "Connexion requise." });
+  }
+  if (req.path.startsWith("/hls/") || req.path.startsWith("/key/")) {
+    return res.status(401).send("Connexion requise.");
+  }
+  const wantsHtml = req.method === "GET" && String(req.headers.accept || "").includes("text/html");
+  if (wantsHtml) return res.redirect(302, "/login");
+  return res.status(401).end("Connexion requise.");
+});
+
 app.use(express.static(config.publicDir));
 
 // hls.js servi localement (pas de dépendance à un CDN externe pour le lecteur).
@@ -74,8 +199,30 @@ app.get("/api/config", (req, res) => {
     tiktokConfigured: config.tiktokConfigured,
     dropboxConfigured: config.dropboxConfigured,
     dropboxBackupIntervalMinutes: config.dropboxBackupIntervalMinutes,
+    registrationEnabled: config.registrationEnabled,
+    user: publicUser(req.user),
   });
 });
+
+function isAdminUser(user) {
+  return Boolean(user && user.username === config.admin.user);
+}
+
+function ownsJob(job, user) {
+  return Boolean(job && user && job.owner === user.username);
+}
+
+function imageOwner(image, jobsById) {
+  const match = SEGMENT_IMAGE_RE.exec(image.name || "");
+  if (!match) return config.admin.user;
+  const job = jobsById.get(match[1].toLowerCase());
+  return job ? job.owner || config.admin.user : config.admin.user;
+}
+
+function libraryImagesForUser(images, user) {
+  const jobsById = new Map(listJobs().map((job) => [job.id, job]));
+  return images.filter((image) => imageOwner(image, jobsById) === user.username);
+}
 
 function requireTiktok(req, res, next) {
   if (!config.tiktokConfigured) {
@@ -227,9 +374,13 @@ function contentFromLibrary(id, images) {
 
 // Contenus locaux (fichiers de suivi) + archives TikTok dont les fichiers
 // locaux ont disparu (segments nommés <uuid>-seg_xxxxx), les plus récents d'abord.
-async function collectContents() {
-  const localJobs = listJobs();
-  const localIds = new Set(localJobs.map((job) => job.id));
+// Les listes sont filtrées par propriétaire ; les archives orphelines
+// (anciennes images sans job.json) appartiennent à l'admin.
+async function collectContents(user) {
+  const allLocalJobs = listJobs();
+  const allJobsById = new Map(allLocalJobs.map((job) => [job.id, job]));
+  const localJobs = allLocalJobs.filter((job) => ownsJob(job, user));
+  const localIds = new Set(allLocalJobs.map((job) => job.id));
   const libraryByJob = new Map();
   let libraryError = null;
 
@@ -240,6 +391,12 @@ async function collectContents() {
         const match = SEGMENT_IMAGE_RE.exec(image.name || "");
         if (!match) continue;
         const id = match[1].toLowerCase();
+        const ownerJob = allJobsById.get(id);
+        if (ownerJob) {
+          if (!ownsJob(ownerJob, user)) continue;
+        } else if (!isAdminUser(user)) {
+          continue;
+        }
         if (!libraryByJob.has(id)) libraryByJob.set(id, []);
         libraryByJob.get(id).push(image);
       }
@@ -266,9 +423,10 @@ async function collectContents() {
 
 app.get("/api/contents", async (req, res) => {
   try {
-    const { contents, warning, dropboxConfigured } = await collectContents();
+    const { contents, warning, dropboxConfigured, dropboxBackupIntervalMinutes } =
+      await collectContents(req.user);
     res.setHeader("Cache-Control", "no-store");
-    res.json({ contents, warning, dropboxConfigured });
+    res.json({ contents, warning, dropboxConfigured, dropboxBackupIntervalMinutes });
   } catch (err) {
     console.error("[contents]", err);
     res.status(500).json({ error: err.message });
@@ -278,7 +436,9 @@ app.get("/api/contents", async (req, res) => {
 app.patch("/api/contents/:id", express.json(), async (req, res) => {
   const { id } = req.params;
   const job = getJob(id);
-  if (!job) return res.status(404).json({ error: "Contenu introuvable." });
+  if (!job || !ownsJob(job, req.user)) {
+    return res.status(404).json({ error: "Contenu introuvable." });
+  }
 
   const name = typeof req.body?.name === "string" ? req.body.name.trim() : "";
   if (name.length < 1 || name.length > 120) {
@@ -288,7 +448,7 @@ app.patch("/api/contents/:id", express.json(), async (req, res) => {
   try {
     updateJob(id, { name });
     await saveJob(job);
-    const { contents } = await collectContents();
+    const { contents } = await collectContents(req.user);
     const content = contents.find((item) => item.id === id) || contentFromJob(job);
     res.json({ content });
   } catch (err) {
@@ -301,6 +461,10 @@ app.post("/api/contents/:id/resume", requireTiktok, async (req, res) => {
   const { id } = req.params;
   if (!UUID_RE.test(id)) {
     return res.status(400).json({ error: "Identifiant de contenu invalide." });
+  }
+  const owned = getJob(id);
+  if (!owned || !ownsJob(owned, req.user)) {
+    return res.status(404).json({ error: "Contenu introuvable." });
   }
   try {
     const info = await resumeJob(id);
@@ -325,7 +489,7 @@ function restoreError(message, statusCode = 502) {
   return error;
 }
 
-async function recoverFromDropbox() {
+async function recoverFromDropbox(owner) {
   let listing;
   try {
     listing = await listRemoteArchives();
@@ -385,7 +549,7 @@ async function recoverFromDropbox() {
     }
 
     try {
-      const result = await importBackupArchive(buffer, { byName, byFileId });
+      const result = await importBackupArchive(buffer, { byName, byFileId }, owner);
       for (const item of result.imported) {
         const job = getJob(item.id);
         if (job) {
@@ -458,7 +622,7 @@ app.post("/api/contents/dropbox/restore", async (req, res) => {
     });
   }
 
-  dropboxRestorePromise = recoverFromDropbox();
+  dropboxRestorePromise = recoverFromDropbox(req.user.username);
   try {
     const result = await dropboxRestorePromise;
     res.setHeader("Cache-Control", "no-store");
@@ -478,6 +642,10 @@ app.post("/api/contents/:id/dropbox", async (req, res) => {
   const { id } = req.params;
   if (!UUID_RE.test(id)) {
     return res.status(400).json({ error: "Identifiant de contenu invalide." });
+  }
+  const job = getJob(id);
+  if (!job || !ownsJob(job, req.user)) {
+    return res.status(404).json({ error: "Contenu introuvable sur ce serveur." });
   }
   try {
     const dropbox = await sendContentToDropbox(id, { automatic: false });
@@ -501,6 +669,12 @@ app.post("/api/contents/archive", express.json(), async (req, res) => {
     ids.some((id) => !UUID_RE.test(String(id)))
   ) {
     return res.status(400).json({ error: "Sélection de contenus invalide." });
+  }
+  for (const id of ids) {
+    const job = getJob(String(id).toLowerCase());
+    if (!job || !ownsJob(job, req.user)) {
+      return res.status(404).json({ error: "Contenu introuvable." });
+    }
   }
   try {
     const { buffer, filename } = await buildBackupArchive(ids.map(String));
@@ -531,7 +705,7 @@ app.post("/api/contents/import", requireTiktok, (req, res) => {
       return res.status(400).json({ error: "Aucune archive reçue (champ « archive »)." });
     }
     try {
-      const result = await importBackupArchive(file.buffer);
+      const result = await importBackupArchive(file.buffer, null, req.user.username);
       for (const item of result.imported) {
         forgetDeletedPrefix(`${item.id}-seg_`);
       }
@@ -555,6 +729,12 @@ app.delete("/api/contents/:id", requireTiktok, async (req, res) => {
   }
 
   const job = getJob(id);
+  if (job && !ownsJob(job, req.user)) {
+    return res.status(404).json({ error: "Contenu introuvable." });
+  }
+  if (!job && !isAdminUser(req.user)) {
+    return res.status(404).json({ error: "Contenu introuvable." });
+  }
   if (job && !["done", "error", "recovered"].includes(job.status)) {
     return res.status(409).json({
       error: "Conversion en cours : attendez la fin avant de supprimer ce contenu.",
@@ -634,6 +814,7 @@ app.post("/upload", requireTiktok, upload.single("video"), async (req, res) => {
       {
         name: cleanFileName(req.file.originalname),
         size: req.file.size,
+        owner: req.user.username,
       },
       requestedId
     );
@@ -649,7 +830,9 @@ app.post("/upload", requireTiktok, upload.single("video"), async (req, res) => {
 
 app.get("/api/jobs/:id", (req, res) => {
   const job = getJob(req.params.id);
-  if (!job) return res.status(404).json({ error: "Traitement introuvable." });
+  if (!job || !ownsJob(job, req.user)) {
+    return res.status(404).json({ error: "Traitement introuvable." });
+  }
   res.setHeader("Cache-Control", "no-store");
   res.json(publicJob(job));
 });
@@ -706,19 +889,22 @@ app.get("/api/status", async (req, res) => {
       void refreshStatusLibrary();
     }
 
-    const localJobs = listJobs();
-    const localIds = new Set(localJobs.map((job) => job.id));
+    const allLocalJobs = listJobs();
+    const localIds = new Set(allLocalJobs.map((job) => job.id));
+    const localJobs = allLocalJobs.filter((job) => ownsJob(job, req.user));
     const jobs = localJobs.map((job) => publicJob(job, now));
 
     const archivesByJob = new Map();
-    for (const image of statusArchiveCache.images) {
-      if (isRecentlyDeleted(image)) continue;
-      const match = SEGMENT_IMAGE_RE.exec(image.name || "");
-      if (!match) continue;
-      const id = match[1].toLowerCase();
-      if (localIds.has(id)) continue;
-      if (!archivesByJob.has(id)) archivesByJob.set(id, []);
-      archivesByJob.get(id).push(image);
+    if (isAdminUser(req.user)) {
+      for (const image of statusArchiveCache.images) {
+        if (isRecentlyDeleted(image)) continue;
+        const match = SEGMENT_IMAGE_RE.exec(image.name || "");
+        if (!match) continue;
+        const id = match[1].toLowerCase();
+        if (localIds.has(id)) continue;
+        if (!archivesByJob.has(id)) archivesByJob.set(id, []);
+        archivesByJob.get(id).push(image);
+      }
     }
     for (const [id, images] of archivesByJob) {
       const sorted = [...images].sort((a, b) =>
@@ -781,7 +967,7 @@ app.get("/api/status", async (req, res) => {
 app.get("/api/library", requireTiktok, async (req, res) => {
   try {
     const images = (await listLibrary()).filter((image) => !isRecentlyDeleted(image));
-    res.json({ images });
+    res.json({ images: libraryImagesForUser(images, req.user) });
   } catch (err) {
     console.error("[library]", err);
     res.status(502).json({ error: err.message });
@@ -799,7 +985,17 @@ app.delete("/api/library", requireTiktok, express.json(), async (req, res) => {
     return res.status(400).json({ error: "Liste d'identifiants invalide." });
   }
   try {
-    const results = await deleteImages(ids.map(String));
+    const library = await listLibrary();
+    const allowed = new Set(
+      libraryImagesForUser(library, req.user).map((image) => String(image.fileId))
+    );
+    const requested = ids.map(String);
+    if (requested.some((id) => !allowed.has(id))) {
+      return res.status(403).json({
+        error: "Tu ne peux pas supprimer une image qui n'appartient pas à ton compte.",
+      });
+    }
+    const results = await deleteImages(requested);
     const deletedIds = results.filter((result) => result.ok).map((result) => result.fileId);
     if (deletedIds.length > 0) {
       rememberDeleted({ fileIds: deletedIds });
@@ -816,7 +1012,7 @@ app.delete("/api/library", requireTiktok, express.json(), async (req, res) => {
 app.get("/hls/:jobId/:file", async (req, res) => {
   const { jobId, file } = req.params;
   const job = getJob(jobId);
-  if (file !== "master.m3u8" || !job?.segments?.length) {
+  if (!job || !ownsJob(job, req.user) || file !== "master.m3u8" || !job?.segments?.length) {
     return res.status(404).end("Introuvable");
   }
   const playlistPath = path.join(config.outputsDir, jobId, "master.m3u8");
@@ -841,7 +1037,9 @@ app.get("/hls/:jobId/:file", async (req, res) => {
 app.get("/key/:jobId", (req, res) => {
   const { jobId } = req.params;
   const job = getJob(jobId);
-  if (!job?.token) return res.status(404).end("Introuvable");
+  if (!job || !ownsJob(job, req.user) || !job.token) {
+    return res.status(404).end("Introuvable");
+  }
 
   const supplied = Buffer.from(String(req.query.k || ""));
   const expected = Buffer.from(job.token);

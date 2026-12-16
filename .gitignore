@@ -4,3 +4,5 @@ tmp/
 data/
 .env
 *.log
+users.json
+users.json.*.tmp

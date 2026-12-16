@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="fr">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Connexion — TK-CDN</title>
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect width='24' height='24' rx='6' fill='%238b7cff'/%3E%3Cpath d='M9 6.5v11l8.5-5.5z' fill='white'/%3E%3C/svg%3E" />
+    <meta name="robots" content="noindex" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Sora:wght@500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <link rel="stylesheet" href="/style.css" />
+  </head>
+  <body class="login-page">
+    <main class="login-wrap">
+      <section class="login-card" aria-labelledby="loginTitle">
+        <div class="login-brand" aria-hidden="true">
+          <span class="brand-mark">
+            <svg viewBox="0 0 24 24" fill="currentColor"><path d="M8 5.2v13.6a.6.6 0 0 0 .92.5l10.6-6.8a.6.6 0 0 0 0-1L8.92 4.7A.6.6 0 0 0 8 5.2Z" /></svg>
+          </span>
+          <span class="brand-name">tk<span>·</span>cdn</span>
+          <span class="login-beta">Accès privé</span>
+        </div>
+        <p class="eyebrow">HLS <span>·</span> AES-128 <span>·</span> PNG</p>
+        <h1 id="loginTitle">Connexion</h1>
+        <p class="login-lead">
+          Identifie-toi pour accéder aux vidéos converties, à la bibliothèque TikTok et aux
+          archives de sauvegarde.
+        </p>
+
+        <form id="loginForm" class="login-form" novalidate>
+          <label class="login-field">
+            <span>Identifiant</span>
+            <input
+              id="loginUser"
+              name="username"
+              type="text"
+              autocomplete="username"
+              autocapitalize="none"
+              spellcheck="false"
+              maxlength="64"
+              required
+              autofocus
+            />
+          </label>
+          <label class="login-field">
+            <span>Mot de passe</span>
+            <input
+              id="loginPass"
+              name="password"
+              type="password"
+              autocomplete="current-password"
+              required
+            />
+          </label>
+
+          <div id="loginError" class="callout error login-error" role="alert" hidden></div>
+
+          <button type="submit" id="loginSubmit" class="btn primary login-submit">
+            <span>Se connecter</span>
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14m0 0-5-5m5 5-5 5" /></svg>
+          </button>
+        </form>
+      </section>
+      <p class="login-foot">Démo éducative · les images sont stockées sur ton compte TikTok Business.</p>
+    </main>
+
+    <script>
+      (() => {
+        const form = document.getElementById("loginForm");
+        const userInput = document.getElementById("loginUser");
+        const passInput = document.getElementById("loginPass");
+        const errorEl = document.getElementById("loginError");
+        const submitBtn = document.getElementById("loginSubmit");
+        const submitLabel = submitBtn.querySelector("span");
+
+        function showError(message) {
+          errorEl.textContent = message || "";
+          errorEl.hidden = !message;
+        }
+
+        form.addEventListener("submit", async (event) => {
+          event.preventDefault();
+          const username = userInput.value.trim();
+          const password = passInput.value;
+          if (!username || !password) {
+            showError("Renseigne ton identifiant et ton mot de passe.");
+            (username ? passInput : userInput).focus();
+            return;
+          }
+          showError("");
+          submitBtn.disabled = true;
+          submitLabel.textContent = "Connexion…";
+          try {
+            const response = await fetch("/api/auth/login", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ username, password }),
+            });
+            const payload = await response.json().catch(() => ({}));
+            if (!response.ok) {
+              throw new Error(payload.error || `Connexion impossible (HTTP ${response.status}).`);
+            }
+            window.location.replace("/");
+          } catch (err) {
+            showError(err.message || "Connexion impossible. Vérifie ta connexion puis réessaie.");
+            submitBtn.disabled = false;
+            submitLabel.textContent = "Se connecter";
+            passInput.value = "";
+            passInput.focus();
+          }
+        });
+      })();
+    </script>
+  </body>
+</html>

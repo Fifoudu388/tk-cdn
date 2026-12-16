@@ -58,6 +58,9 @@ async function main() {
     });
     if (!response.ok) {
       const text = await response.text().catch(() => "");
+      if (response.status === 401) {
+        return fail("Session expirée ou connexion requise. Retourne à l'accueil pour te reconnecter.");
+      }
       if (response.status === 404) {
         return fail("Vidéo introuvable : ce contenu a peut-être été supprimé.");
       }
