@@ -179,6 +179,11 @@
       actions.push(
         `<button type="button" class="btn ghost btn-sm" data-action="copy">${ICON.link}<span>Copier le lien</span></button>`
       );
+      if (item.m3u8Direct) {
+        actions.push(
+          `<button type="button" class="btn ghost btn-sm" data-action="copy-m3u8" title="Lien m3u8 direct réservé à l'administrateur (VLC, application externe), valable 24 h">${ICON.link}<span>Copier le lien m3u8</span></button>`
+        );
+      }
     }
     if (item.origin === "local" && item.archivable) {
       actions.push(
@@ -376,26 +381,50 @@
 
   // ---------- Actions sur une carte ----------
 
+  async function copyText(url) {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(url);
+      return;
+    }
+    const area = document.createElement("textarea");
+    area.value = url;
+    area.setAttribute("readonly", "");
+    area.style.position = "fixed";
+    area.style.opacity = "0";
+    document.body.appendChild(area);
+    area.select();
+    document.execCommand("copy");
+    area.remove();
+  }
+
   async function copyLink(item) {
     if (!item.playerUrl) return;
     const url = new URL(item.playerUrl, window.location.origin).href;
     try {
-      if (navigator.clipboard?.writeText) {
-        await navigator.clipboard.writeText(url);
-      } else {
-        const area = document.createElement("textarea");
-        area.value = url;
-        area.setAttribute("readonly", "");
-        area.style.position = "fixed";
-        area.style.opacity = "0";
-        document.body.appendChild(area);
-        area.select();
-        document.execCommand("copy");
-        area.remove();
-      }
+      await copyText(url);
       toast("Lien copié dans le presse-papiers.", "ok");
     } catch {
       toast("Impossible de copier le lien.", "error");
+    }
+  }
+
+  // Lien m3u8 direct : demandé au serveur au clic (admin seulement), valable 24 h.
+  async function copyM3u8Link(item, button) {
+    if (!item.m3u8Direct || button.disabled) return;
+    button.disabled = true;
+    try {
+      const response = await fetch(
+        `/api/contents/${encodeURIComponent(item.id)}/direct-link`
+      );
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(payload.error || `Erreur HTTP ${response.status}`);
+      const url = new URL(payload.url, window.location.origin).href;
+      await copyText(url);
+      toast("Lien m3u8 direct copié (valable 24 h).", "ok");
+    } catch (err) {
+      toast(`Lien m3u8 impossible : ${err.message}`, "error");
+    } finally {
+      button.disabled = false;
     }
   }
 
@@ -655,6 +684,8 @@
     const action = button.dataset.action;
     if (action === "copy") {
       copyLink(item);
+    } else if (action === "copy-m3u8") {
+      copyM3u8Link(item, button);
     } else if (action === "resume") {
       resumeContent(item, button);
     } else if (action === "archive") {

@@ -8,12 +8,15 @@ import { buildBackupArchive, importBackupArchive, MAX_ARCHIVE_BYTES } from "./li
 import {
   clearLoginFailures,
   clearSessionCookie,
+  createDirectLinkToken,
+  DIRECT_LINK_TTL_MS,
   getSessionUser,
   loginAttemptKey,
   loginRetrySeconds,
   recordLoginFailure,
   setSessionCookie,
   SESSION_TTL_MS,
+  verifyDirectLinkToken,
 } from "./lib/auth.js";
 import { config } from "./lib/config.js";
 import {
@@ -33,6 +36,7 @@ import {
   updateJob,
   UUID_RE,
 } from "./lib/jobs.js";
+import { extractSegment } from "./lib/png.js";
 import { resumeJob, startJob } from "./lib/pipeline.js";
 import { deleteImages, listLibrary, resolveImageUrls } from "./lib/tiktok.js";
 import { initUsers, publicUser, verifyCredentials } from "./lib/users.js";
@@ -171,6 +175,8 @@ const PUBLIC_STATIC_PATHS = new Set(["/login", "/style.css", "/sw.js", "/js/png-
 app.use((req, res, next) => {
   if (req.method === "GET" && PUBLIC_STATIC_PATHS.has(req.path)) return next();
   if (req.method === "GET" && req.path === "/login.html") return res.redirect(302, "/login");
+  // Lien m3u8 direct : pas de cookie exigé, le jeton signé est vérifié par la route.
+  if (req.method === "GET" && req.path.startsWith("/hls-direct/")) return next();
   const user = getSessionUser(req);
   if (user) {
     req.user = user;
@@ -205,7 +211,7 @@ app.get("/api/config", (req, res) => {
 });
 
 function isAdminUser(user) {
-  return Boolean(user && user.username === config.admin.user);
+  return Boolean(user && (user.username === config.admin.user || user.role === "admin"));
 }
 
 function ownsJob(job, user) {
@@ -407,7 +413,13 @@ async function collectContents(user) {
     }
   }
 
-  const contents = localJobs.map((job) => contentFromJob(job, libraryByJob));
+  const isAdmin = isAdminUser(user);
+  const contents = localJobs.map((job) => {
+    const content = contentFromJob(job, libraryByJob);
+    // Bouton « Copier le lien m3u8 » : admin uniquement, jamais envoyé aux users.
+    if (isAdmin && content.archivable) content.m3u8Direct = true;
+    return content;
+  });
   for (const [id, images] of libraryByJob) {
     if (localIds.has(id)) continue;
     contents.push(contentFromLibrary(id, images));
@@ -431,6 +443,37 @@ app.get("/api/contents", async (req, res) => {
     console.error("[contents]", err);
     res.status(500).json({ error: err.message });
   }
+});
+
+// Lien m3u8 direct (admin seulement) : URL signée, valable 24 h, qui marche
+// sans cookie de session dans VLC ou une application externe.
+app.get("/api/contents/:id/direct-link", (req, res) => {
+  res.setHeader("Cache-Control", "no-store");
+  if (!isAdminUser(req.user)) {
+    return res.status(403).json({ error: "Le lien m3u8 direct est réservé à l'administrateur." });
+  }
+  const { id } = req.params;
+  if (!UUID_RE.test(id)) {
+    return res.status(400).json({ error: "Identifiant de contenu invalide." });
+  }
+  const job = getJob(id);
+  if (!job || !ownsJob(job, req.user)) {
+    return res.status(404).json({ error: "Contenu introuvable." });
+  }
+  if (job.status !== "done" || !Array.isArray(job.segments) || job.segments.length === 0) {
+    return res.status(409).json({ error: "Ce contenu n'est pas prêt à être lu." });
+  }
+  if (
+    !fs.existsSync(path.join(config.outputsDir, id, "master.m3u8")) ||
+    !fs.existsSync(path.join(config.outputsDir, id, "enc.key"))
+  ) {
+    return res.status(404).json({ error: "Fichiers du contenu introuvables." });
+  }
+  const token = createDirectLinkToken(id);
+  res.json({
+    url: `/hls-direct/${id}/master.m3u8?t=${encodeURIComponent(token)}`,
+    expiresInSeconds: Math.floor(DIRECT_LINK_TTL_MS / 1000),
+  });
 });
 
 app.patch("/api/contents/:id", express.json(), async (req, res) => {
@@ -1030,6 +1073,103 @@ app.get("/hls/:jobId/:file", async (req, res) => {
   } catch (err) {
     console.error(`[hls ${jobId}]`, err);
     res.status(502).end(`Impossible de préparer la playlist : ${err.message}`);
+  }
+});
+
+// ---------- Lien m3u8 direct (admin uniquement, sans cookie) ----------
+
+// Le jeton signé est limité à ce contenu ; il n'ouvre que les contenus de
+// l'admin. Aucun lien, jeton ou clé n'est écrit dans les logs.
+function checkDirectAccess(req, res, jobId) {
+  if (req.user && !isAdminUser(req.user)) {
+    res.status(403).end("Accès réservé à l'administrateur.");
+    return null;
+  }
+  const token = typeof req.query.t === "string" ? req.query.t : "";
+  if (!verifyDirectLinkToken(token, jobId)) {
+    res.status(403).end("Lien invalide ou expiré.");
+    return null;
+  }
+  const job = getJob(jobId);
+  if (!job || !ownsJob(job, { username: config.admin.user })) {
+    res.status(404).end("Introuvable");
+    return null;
+  }
+  return { job, token };
+}
+
+// Playlist réécrite : segments et clé pointent vers tk-cdn (le lecteur externe
+// n'a pas de cookie et ne peut pas décoder les PNG TikTok tout seul).
+app.get("/hls-direct/:jobId/master.m3u8", async (req, res) => {
+  const { jobId } = req.params;
+  const access = checkDirectAccess(req, res, jobId);
+  if (!access) return;
+  const { job, token } = access;
+  if (job.status !== "done" || !Array.isArray(job.segments) || job.segments.length === 0) {
+    return res.status(404).end("Introuvable");
+  }
+  const playlistPath = path.join(config.outputsDir, jobId, "master.m3u8");
+  if (!fs.existsSync(playlistPath)) return res.status(404).end("Introuvable");
+
+  try {
+    const query = encodeURIComponent(token);
+    let playlist = await fsp.readFile(playlistPath, "utf8");
+    for (const segment of job.segments) {
+      const segmentUrl = `/hls-direct/${jobId}/${encodeURIComponent(segment.segment)}?t=${query}`;
+      playlist = playlist.split(segment.segment).join(segmentUrl);
+    }
+    playlist = playlist.replace(
+      /(#EXT-X-KEY:[^\n]*URI=")[^"]*(")/,
+      (_, before, after) => `${before}/hls-direct/${jobId}/key?t=${query}${after}`
+    );
+    res.setHeader("Content-Type", "application/vnd.apple.mpegurl");
+    res.setHeader("Cache-Control", "no-store");
+    res.send(playlist);
+  } catch {
+    console.error(`[hls-direct ${jobId}] playlist indisponible`);
+    res.status(502).end("Impossible de préparer la playlist.");
+  }
+});
+
+// Clé AES du lien direct : le jeton admin suffit, pas de cookie.
+app.get("/hls-direct/:jobId/key", (req, res) => {
+  const { jobId } = req.params;
+  const access = checkDirectAccess(req, res, jobId);
+  if (!access) return;
+  if (!access.job.token) return res.status(404).end("Introuvable");
+  const keyPath = path.join(config.outputsDir, jobId, "enc.key");
+  if (!fs.existsSync(keyPath)) return res.status(404).end("Introuvable");
+  res.setHeader("Content-Type", "application/octet-stream");
+  res.setHeader("Cache-Control", "no-store");
+  res.sendFile(keyPath);
+});
+
+// Segments du lien direct : récupère le PNG TikTok, extrait le .ts et le sert.
+app.get("/hls-direct/:jobId/:file", async (req, res) => {
+  const { jobId, file } = req.params;
+  const access = checkDirectAccess(req, res, jobId);
+  if (!access) return;
+  const { job } = access;
+  const entry = Array.isArray(job.segments)
+    ? job.segments.find((segment) => segment.segment === file)
+    : null;
+  if (!entry?.webUri) return res.status(404).end("Introuvable");
+
+  try {
+    const urls = await resolveImageUrls([entry.webUri]);
+    const cdnUrl = urls.get(entry.webUri);
+    if (!cdnUrl) return res.status(502).end("Segment indisponible.");
+    const upstream = await fetch(cdnUrl);
+    if (!upstream.ok) return res.status(502).end("Segment indisponible.");
+    const bytes = Buffer.from(await upstream.arrayBuffer());
+    const payload = await extractSegment(bytes);
+    res.setHeader("Content-Type", "video/mp2t");
+    res.setHeader("Content-Length", String(payload.length));
+    res.setHeader("Cache-Control", "no-store");
+    res.send(payload);
+  } catch {
+    console.error(`[hls-direct ${jobId}] segment indisponible`);
+    res.status(502).end("Segment indisponible.");
   }
 });
 
