@@ -5,7 +5,8 @@
   "type": "module",
   "description": "Convertit une vidéo en HLS chiffré AES-128, caché dans des PNG hébergés sur le CDN de TikTok.",
   "scripts": {
-    "start": "node server.js"
+    "start": "node server.js",
+    "dropbox:auth": "node scripts/dropbox-auth.mjs"
   },
   "dependencies": {
     "express": "^5.3.0",

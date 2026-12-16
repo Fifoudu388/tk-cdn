@@ -14,6 +14,7 @@
   const exportBtn = $("contentExport");
   const importBtn = $("contentImport");
   const importInput = $("contentImportInput");
+  const dropboxStatusEl = $("dropboxStatus");
   const messageEl = $("contentMessage");
   const badge = $("contentsBadge");
 
@@ -38,6 +39,7 @@
     loaded: false,
     deleting: false,
     renamingId: null,
+    dropboxConfigured: false,
   };
 
   const dateFmt = new Intl.DateTimeFormat("fr-FR", {
@@ -122,7 +124,23 @@
       '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2.3 5.7M20 5v6h-6" /></svg>',
     archive:
       '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v11m0 0 4-4m-4 4-4-4M5 19h14" /></svg>',
+    dropbox:
+      '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 18a4.5 4.5 0 0 1-.9-8.9 6 6 0 0 1 11.6 1.4A3.8 3.8 0 0 1 17 18H7Zm5-3v-6m0 0-2.5 2.5M12 9l2.5 2.5" /></svg>',
   };
+
+  function updateDropboxNotice() {
+    if (!dropboxStatusEl) return;
+    dropboxStatusEl.hidden = false;
+    if (state.dropboxConfigured) {
+      dropboxStatusEl.className = "archive-dropbox-status is-ok";
+      dropboxStatusEl.innerHTML =
+        "<strong>Sauvegarde Dropbox active.</strong> Chaque contenu prêt est envoyé automatiquement sur Dropbox dans <code>/tk-cdn/&lt;id&gt;.zip</code>. Un échec Dropbox ne change pas le statut du contenu.";
+    } else {
+      dropboxStatusEl.className = "archive-dropbox-status is-warning";
+      dropboxStatusEl.innerHTML =
+        "<strong>Dropbox non configuré.</strong> Ajoute <code>DROPBOX_APP_KEY</code>, <code>DROPBOX_APP_SECRET</code> et <code>DROPBOX_REFRESH_TOKEN</code> dans les variables du serveur pour activer l'envoi automatique. La conversion et la lecture fonctionnent sans Dropbox.";
+    }
+  }
 
   function cardHtml(item) {
     const checked = state.selected.has(item.id);
@@ -132,6 +150,10 @@
     const segments = Array.isArray(item.segments) ? item.segments : [];
     const segCount = item.segmentsTotal || segments.length || item.segmentsUploaded || 0;
     const canPlay = Boolean(item.playerUrl);
+    const dropbox = item.dropbox && typeof item.dropbox === "object" ? item.dropbox : null;
+    const dropboxSending = dropbox?.status === "sending";
+    const dropboxSent = dropbox?.status === "sent";
+    const dropboxFailed = dropbox?.status === "error";
 
     const actions = [];
     if (item.origin === "local" && item.status === "error" && item.resumable !== false) {
@@ -150,6 +172,19 @@
     if (item.origin === "local" && item.archivable) {
       actions.push(
         `<button type="button" class="btn ghost btn-sm" data-action="archive" title="Télécharger l'archive de sauvegarde (seul moyen de récupérer la vidéo si le disque ou le serveur est perdu)">${ICON.archive}<span>Archive</span></button>`
+      );
+      const dropboxLabel = dropboxSending
+        ? "Envoi Dropbox…"
+        : dropboxSent
+          ? "Renvoyer sur Dropbox"
+          : "Envoyer sur Dropbox";
+      const dropboxTitle = !state.dropboxConfigured
+        ? "Dropbox non configuré sur le serveur."
+        : dropboxSent && dropbox?.path
+          ? `Archive déjà envoyée sur Dropbox : ${dropbox.path}`
+          : "Envoyer l'archive de sauvegarde sur Dropbox";
+      actions.push(
+        `<button type="button" class="btn ghost btn-sm" data-action="dropbox" ${!state.dropboxConfigured || dropboxSending ? "disabled" : ""} title="${escapeHtml(dropboxTitle)}">${ICON.dropbox}<span>${dropboxLabel}</span></button>`
       );
     }
     if (item.origin === "local") {
@@ -174,6 +209,14 @@
         ? '<p class="content-note">Fichiers locaux absents : segments retrouvés depuis la bibliothèque TikTok.</p>'
         : "";
 
+    const dropboxNote = dropboxSent
+      ? `<p class="content-note">Archive envoyée sur Dropbox${dropbox.path ? ` : <code>${escapeHtml(dropbox.path)}</code>` : ""}${dropbox.uploadedAt ? ` (${formatDate(dropbox.uploadedAt)})` : ""}.</p>`
+      : dropboxSending
+        ? '<p class="content-note">Envoi de l\'archive sur Dropbox en cours…</p>'
+        : dropboxFailed
+          ? `<p class="content-error">Dropbox : ${escapeHtml(dropbox.error || "envoi impossible.")}</p>`
+          : "";
+
     return `
       <article class="content-card${checked ? " is-selected" : ""}" data-id="${escapeHtml(item.id)}">
         <label class="content-check" title="Sélectionner">
@@ -185,6 +228,9 @@
             <h3 class="content-name" title="${escapeHtml(item.name)}">${escapeHtml(item.name)}</h3>
             <div class="content-meta">
               ${statusTag(item)}
+              ${dropboxSent ? '<span class="status-tag ok" title="Archive envoyée sur Dropbox">Dropbox</span>' : ""}
+              ${dropboxSending ? '<span class="status-tag live">Dropbox…</span>' : ""}
+              ${dropboxFailed ? '<span class="status-tag err" title="Échec de l\'envoi sur Dropbox">Dropbox</span>' : ""}
               <span>${formatDate(item.createdAt)}</span>
               ${duration ? `<span>${duration}</span>` : ""}
               ${size ? `<span>${escapeHtml(size)}</span>` : ""}
@@ -193,6 +239,7 @@
           </div>
           ${recoveredNote}
           ${item.error ? `<p class="content-error">${escapeHtml(item.error)}</p>` : ""}
+          ${dropboxNote}
           <div class="content-actions">${actions.join("")}</div>
           ${segmentsHtml}
         </div>
@@ -263,7 +310,9 @@
       if (!response.ok) throw new Error(payload.error || `Erreur HTTP ${response.status}`);
 
       state.items = Array.isArray(payload.contents) ? payload.contents : [];
+      state.dropboxConfigured = Boolean(payload.dropboxConfigured);
       state.loaded = true;
+      updateDropboxNotice();
 
       const existing = new Set(state.items.map((item) => item.id));
       state.selected = new Set([...state.selected].filter((id) => existing.has(id)));
@@ -468,6 +517,35 @@
     }
   }
 
+  async function sendToDropbox(item) {
+    if (!state.dropboxConfigured) {
+      showMessage(
+        "Dropbox n'est pas configuré sur le serveur : ajoute DROPBOX_APP_KEY, DROPBOX_APP_SECRET et DROPBOX_REFRESH_TOKEN dans les variables d'environnement, puis redémarre le serveur."
+      );
+      return;
+    }
+    item.dropbox = { ...(item.dropbox || {}), status: "sending", error: null };
+    render();
+    showMessage("");
+    try {
+      const response = await fetch(`/api/contents/${encodeURIComponent(item.id)}/dropbox`, {
+        method: "POST",
+      });
+      const payload = await response.json().catch(() => ({}));
+      if (payload.dropbox) item.dropbox = payload.dropbox;
+      if (!response.ok) throw new Error(payload.error || `Erreur HTTP ${response.status}`);
+      render();
+      toast("Archive envoyée sur Dropbox.", "ok");
+    } catch (err) {
+      if (!item.dropbox || item.dropbox.status !== "error") {
+        item.dropbox = { ...(item.dropbox || {}), status: "error", error: err.message };
+      }
+      render();
+      showMessage(`Envoi sur Dropbox impossible : ${err.message}`);
+      toast("Envoi sur Dropbox impossible.", "error");
+    }
+  }
+
   importBtn.addEventListener("click", () => importInput.click());
   importInput.addEventListener("change", () => {
     const file = importInput.files?.[0];
@@ -499,6 +577,8 @@
       resumeContent(item, button);
     } else if (action === "archive") {
       exportContents([item.id], button);
+    } else if (action === "dropbox") {
+      sendToDropbox(item);
     } else if (action === "rename") {
       openRename(item);
     } else if (action === "segments") {

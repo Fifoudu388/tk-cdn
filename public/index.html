@@ -257,19 +257,20 @@
 
         <div class="archive-box">
           <div class="callout warning">
-            <strong>Sauvegarde indispensable.</strong> Télécharge l'archive d'un contenu : c'est le seul
-            moyen de récupérer la vidéo (playlist <code>master.m3u8</code>, clé <code>enc.key</code>,
-            <code>job.json</code> et liste des segments avec leurs liens TikTok) si le disque ou le
-            serveur est perdu. Les liens d'images TikTok signés expirent après environ 24 h ; à
-            l'import sur un autre serveur, les images sont retrouvées par leur <code>file_id</code>
-            dans la bibliothèque TikTok du compte. Garde l'archive en sécurité : elle contient la clé
-            de déchiffrement.
+            <strong>Sauvegarde indispensable.</strong> Télécharge l'archive d'un contenu (ou envoie-la
+            sur Dropbox) : c'est le seul moyen de récupérer la vidéo (playlist
+            <code>master.m3u8</code>, clé <code>enc.key</code>, <code>job.json</code> et liste des
+            segments avec leurs liens TikTok) si le disque ou le serveur est perdu. Les liens
+            d'images TikTok signés expirent après environ 24 h ; à l'import sur un autre serveur, les
+            images sont retrouvées par leur <code>file_id</code> dans la bibliothèque TikTok du
+            compte. Garde l'archive en sécurité : elle contient la clé de déchiffrement.
           </div>
           <button type="button" id="contentImport" class="btn secondary">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 16V5m0 0 4 4m-4-4L8 9M5 19h14" /></svg>
             <span>Importer une archive</span>
           </button>
           <input type="file" id="contentImportInput" accept=".zip,application/zip,application/x-zip-compressed" hidden />
+          <p id="dropboxStatus" class="archive-dropbox-status" hidden></p>
         </div>
 
         <div id="contentToolbar" class="lib-toolbar" hidden>

@@ -20,7 +20,7 @@ npm start
 
 Ouvrir http://localhost:3000, choisir une vidéo, lancer la conversion, puis regarder le lecteur.
 
-Toute la configuration passe par des variables d'environnement (voir `.env.example`). Le fichier `.env` reste local et n'est jamais commité.
+Toute la configuration passe par des variables d'environnement (voir `.env.example`). Le fichier `.env` reste local et n'est jamais commité. TikTok est obligatoire. Dropbox est facultatif : sans `DROPBOX_APP_KEY`, `DROPBOX_APP_SECRET` et `DROPBOX_REFRESH_TOKEN`, l'application fonctionne normalement et l'envoi Dropbox est simplement indiqué comme non configuré.
 
 Le cookie se copie depuis une session connectée sur business.tiktok.com (outils de développement → onglet Réseau → en-tête `Cookie`). Le jeton CSRF est extrait du cookie `csrftoken` s'il n'est pas renseigné. L'`org_id` est l'identifiant du Business Center (pas celui du compte annonceur).
 
@@ -32,15 +32,64 @@ Le cookie se copie depuis une session connectée sur business.tiktok.com (outils
 4. **Lecture** (`server.js`, `public/player.html`, `public/sw.js`) : quand le lecteur demande `master.m3u8`, le serveur récupère les URLs CDN signées et à jour depuis la bibliothèque TikTok (elles expirent au bout d'environ 24 h) et les insère dans la playlist. Un service worker intercepte ces URLs, extrait le `.ts` des pixels du PNG et le renvoie au lecteur hls.js. La clé AES est servie par le serveur local, protégée par un jeton.
 5. **Contenus** (onglet « Contenus », `public/js/contents.js`, `server.js`) : liste les vidéos envoyées (nom, date, durée, taille, segments, lien de lecture), permet de les renommer, copier leur lien, voir leurs segments et les supprimer avec confirmation. Un contenu en échec propose aussi « Reprendre » (`POST /api/contents/:id/resume`). La liste vient des fichiers de suivi `outputs/*/job.json` (anciens contenus compris) et des archives TikTok dont les segments sont nommés `<uuid>-seg_xxxxx`. Supprimer un contenu efface ses images TikTok (`DELETE /api/contents/:id`), qu'il soit terminé ou en échec, son dossier `outputs/<id>` (segments locaux et vidéo d'origine compris) et son entrée de suivi ; les images isolées ne sont pas touchées.
 6. **Sauvegarde et réimport** (`lib/archive.js`) : chaque contenu terminé propose un bouton « Archive » (`POST /api/contents/archive`) qui télécharge un ZIP contenant `master.m3u8`, `enc.key`, `job.json`, `segments.json` (liste des segments avec leurs liens TikTok), `LISEZMOI.txt` et `manifest.json`. La sélection multiple de l'onglet Contenus permet d'exporter plusieurs contenus dans une seule archive. C'est le seul moyen de récupérer une vidéo si le volume `/data` ou le serveur est perdu : sans `enc.key` et `master.m3u8`, les images TikTok sont indéchiffrables et illisibles. Le bouton « Importer une archive » (`POST /api/contents/import`) recrée `outputs/<id>/` sur un nouveau serveur et rattache le contenu à la bibliothèque TikTok actuelle en retrouvant chaque image par son nom (`<id>-seg_xxxxx`) et son `file_id` ; les liens signés `ibyteimg` de l'archive (valables environ 24 h) ne sont pas nécessaires, le serveur redemande des liens frais à la lecture. Les segments `.ts` ne sont pas dans l'archive. Garder une archive en sécurité : elle contient la clé AES.
-6. **Bibliothèque** (onglet « Bibliothèque », `public/js/library.js`, `lib/tiktok.js`) : liste les images de la bibliothèque TikTok (nom, date, aperçu) et permet de les supprimer avec confirmation. La suppression passe par `POST /api/v3/bm/material/delete/` avec la liste `ids` contenant les **`file_id`** des images (pas les `material_id`).
-7. **Status** (onglet « Status », `public/js/status.js`, `GET /api/status`) : suivi en temps réel des conversions (en cours, récentes et archives TikTok). Le serveur calcule un pourcentage réel : durée traitée par FFmpeg (`-progress`) pour la conversion, puis segments envoyés à TikTok. L'onglet indique l'étape, la vitesse, les segments, le temps écoulé, le temps restant et les erreurs. La page interroge `/api/status` toutes les secondes (sondage court, sans connexion persistante, donc fiable derrière le proxy Railway) et chaque conversion a sa propre carte. Pendant une relance automatique, l'étape affichée est « Nouvelle tentative (erreur TikTok 10009) » avec le numéro d'essai et le délai. Les jobs terminés sont relus depuis `outputs/*/job.json` après un redémarrage ; un job interrompu par un redémarrage est marqué en échec et peut être repris s'il reste des segments locaux.
+7. **Sauvegarde Dropbox** (`lib/dropbox.js`) : si Dropbox est configuré, chaque conversion réussie envoie automatiquement son archive ZIP sur Dropbox dans `/tk-cdn/<id>.zip` (dans le dossier de l'application pour un accès « App folder »). L'onglet Contenus affiche l'état de l'envoi (en cours, envoyée avec le chemin, échec avec message clair) et propose un bouton « Envoyer sur Dropbox » / « Renvoyer sur Dropbox » (`POST /api/contents/:id/dropbox`). L'API Dropbox est appelée avec `fetch` et OAuth2 : le jeton d'accès court est renouvelé automatiquement avec le refresh token, et renouvelé une fois si Dropbox répond 401. Un échec Dropbox (jeton révoqué, réseau, permission) est enregistré dans `job.dropbox` mais ne met jamais le contenu en échec : il reste prêt et lisible.
+8. **Bibliothèque** (onglet « Bibliothèque », `public/js/library.js`, `lib/tiktok.js`) : liste les images de la bibliothèque TikTok (nom, date, aperçu) et permet de les supprimer avec confirmation. La suppression passe par `POST /api/v3/bm/material/delete/` avec la liste `ids` contenant les **`file_id`** des images (pas les `material_id`).
+9. **Status** (onglet « Status », `public/js/status.js`, `GET /api/status`) : suivi en temps réel des conversions (en cours, récentes et archives TikTok). Le serveur calcule un pourcentage réel : durée traitée par FFmpeg (`-progress`) pour la conversion, puis segments envoyés à TikTok. L'onglet indique l'étape, la vitesse, les segments, le temps écoulé, le temps restant et les erreurs. La page interroge `/api/status` toutes les secondes (sondage court, sans connexion persistante, donc fiable derrière le proxy Railway) et chaque conversion a sa propre carte. Pendant une relance automatique, l'étape affichée est « Nouvelle tentative (erreur TikTok 10009) » avec le numéro d'essai et le délai. Les jobs terminés sont relus depuis `outputs/*/job.json` après un redémarrage ; un job interrompu par un redémarrage est marqué en échec et peut être repris s'il reste des segments locaux.
 
 ## Récupérer une vidéo après la perte du serveur
 
-1. Avant de quitter un serveur (ou régulièrement), ouvrir **Contenus** et cliquer sur **Archive** pour chaque vidéo, ou sélectionner plusieurs vidéos puis **Exporter la sélection**. Garder les fichiers `.zip` hors du serveur (ordinateur, disque externe, stockage en ligne).
+1. Avant de quitter un serveur (ou régulièrement), ouvrir **Contenus** et cliquer sur **Archive** pour chaque vidéo, ou sélectionner plusieurs vidéos puis **Exporter la sélection**. Si Dropbox est configuré, chaque vidéo prête y est aussi envoyée automatiquement (et le bouton **Envoyer sur Dropbox** permet de renvoyer une archive). Garder les fichiers `.zip` hors du serveur (ordinateur, disque externe, Dropbox).
 2. Sur le nouveau serveur, se connecter au même compte TikTok Business (mêmes `TIKTOK_ORG_ID` et `TIKTOK_COOKIE`) : les images des segments doivent être présentes dans la bibliothèque.
 3. Ouvrir **Contenus**, cliquer sur **Importer une archive** et choisir le `.zip`. Le contenu réapparaît prêt à lire, sans reconvertir ni renvoyer les segments.
 4. Si les liens signés de l'archive ont expiré (environ 24 h), ce n'est pas un problème : l'import retrouve les images par leur `file_id` et leur nom dans la bibliothèque, et la lecture génère de nouveaux liens signés.
+5. Avec Dropbox : télécharger l'archive depuis Dropbox (dossier de l'application ou `/tk-cdn/<id>.zip`), puis l'importer sur le nouveau serveur avec **Importer une archive**. L'archive Dropbox contient exactement le même ZIP que le bouton **Archive**.
+
+## Configurer la sauvegarde Dropbox
+
+L'envoi Dropbox utilise une application Dropbox API avec un jeton de rafraîchissement (refresh token). Il faut trois variables : `DROPBOX_APP_KEY`, `DROPBOX_APP_SECRET` et `DROPBOX_REFRESH_TOKEN`.
+
+### 1. Créer l'application dans l'App Console Dropbox
+
+1. Ouvrir https://www.dropbox.com/developers/apps et se connecter avec le compte Dropbox dédié aux sauvegardes.
+2. Cliquer sur **Create app**.
+3. Choisir **Scoped access** (accès limité aux permissions choisies).
+4. Choisir **App folder** (recommandé : l'application ne voit qu'un dossier dédié `Applications/<nom de l'app>`) ou **Full Dropbox** (accès à tout le compte). Valider avec **Create app**.
+5. Onglet **Permissions** : cocher `files.content.write` (obligatoire pour l'envoi) et `files.content.read` (utile pour voir les archives), puis cliquer sur **Submit**.
+6. Onglet **Settings** : noter **App key** et **App secret** (bouton **Show**). Dans la section **OAuth 2**, ajouter l'adresse de redirection `http://localhost:53682/callback` dans **Redirect URIs**, puis **Add**.
+
+### 2. Obtenir le refresh token (méthode automatique)
+
+Dans le dossier du projet, mettre l'App key et l'App secret dans `.env` :
+
+```bash
+DROPBOX_APP_KEY=ta_cle
+DROPBOX_APP_SECRET=ton_secret
+```
+
+Lancer :
+
+```bash
+npm run dropbox:auth
+```
+
+La commande affiche une adresse `https://www.dropbox.com/oauth2/authorize?...` : l'ouvrir dans un navigateur, se connecter au bon compte Dropbox et cliquer sur **Allow**. Dropbox redirige vers `http://localhost:53682/callback`, la commande échange le code automatiquement et affiche les trois lignes à copier dans `.env` :
+
+```bash
+DROPBOX_APP_KEY=...
+DROPBOX_APP_SECRET=...
+DROPBOX_REFRESH_TOKEN=...
+```
+
+Redémarrer ensuite le serveur (`npm start`). Si le port 53682 est occupé : `DROPBOX_AUTH_PORT=53683 npm run dropbox:auth` et ajouter `http://localhost:53683/callback` dans les Redirect URIs Dropbox.
+
+Le refresh token est réutilisable et ne se périme pas seul. S'il est révoqué (Dropbox → Settings → Connected apps → retirer l'app, ou régénération), relancer `npm run dropbox:auth` et mettre à jour `DROPBOX_REFRESH_TOKEN`.
+
+### 3. Utilisation
+
+- Chaque conversion réussie envoie automatiquement l'archive vers `/tk-cdn/<id>.zip` (chemin relatif au dossier de l'app en mode App folder).
+- Dans **Contenus**, chaque carte prête affiche l'état Dropbox (en cours, envoyée avec le chemin, ou échec avec le message) et un bouton **Envoyer sur Dropbox** / **Renvoyer sur Dropbox**. Un envoi écrase l'archive précédente du même contenu.
+- Sans les trois variables, la mention « Dropbox non configuré » apparaît dans **Contenus** et le bouton est désactivé ; conversion, lecture et archives locales restent inchangées.
+- En cas d'échec (jeton révoqué, réseau coupé, permission manquante), le message explique la cause et le contenu reste prêt à lire.
 
 ## Fichiers produits
 
@@ -60,13 +109,13 @@ Le dépôt contient un `Dockerfile` (Node 24 + FFmpeg), un `railway.json` et un 
 1. Sur GitHub, se connecter avec le compte qui possède `tk-cdn`, puis ouvrir le dépôt.
 2. Dans Railway : **New Project** → **Deploy from GitHub repo** → choisir ce dépôt. Railway lit `railway.json` et construit l'image Docker.
 3. Ajouter un volume : ouvrir le service → **Variables** / **Settings** → **Volumes** → **New Volume**, point de montage `/data`. (Plan gratuit : un seul volume, taille limitée ; c'est suffisant pour des tests.)
-4. Ajouter les variables du service (onglet **Variables**) : `TIKTOK_ORG_ID`, `TIKTOK_COOKIE`, et si besoin `TIKTOK_CSRF_TOKEN`. Ne pas remplir `PORT`, Railway le fournit. `DATA_DIR=/data` est déjà défini par le `Dockerfile`, on peut aussi le mettre explicitement.
+4. Ajouter les variables du service (onglet **Variables**) : `TIKTOK_ORG_ID`, `TIKTOK_COOKIE`, et si besoin `TIKTOK_CSRF_TOKEN`. Pour la sauvegarde Dropbox, ajouter aussi `DROPBOX_APP_KEY`, `DROPBOX_APP_SECRET` et `DROPBOX_REFRESH_TOKEN` (obtenues avec `npm run dropbox:auth`). Ne pas remplir `PORT`, Railway le fournit. `DATA_DIR=/data` est déjà défini par le `Dockerfile`, on peut aussi le mettre explicitement.
 5. Redéployer, puis ouvrir **Settings** → **Networking** → **Generate Domain** pour obtenir l'URL HTTPS publique.
 6. Ouvrir cette URL : l'application fonctionne comme en local (conversion, Contenus, lecture, suppression).
 
 **Le volume est obligatoire** : sans lui, chaque redémarrage ou redéploiement efface `outputs/<id>` (clé `enc.key`, `master.m3u8`, `job.json`). Les vidéos existantes ne seront plus listées ni lisibles, même si les segments sont toujours sur TikTok. Avec le volume monté sur `/data`, `DATA_DIR=/data` garde ces fichiers entre les redémarrages.
 
-Si le compte Railway change et que le volume `/data` est perdu, les archives `.zip` téléchargées depuis **Contenus** permettent de restaurer chaque vidéo sur le nouveau serveur. Sans archive, les images TikTok restent visibles comme « Archive TikTok » mais sont indéchiffrables (clé `enc.key` perdue).
+Si le compte Railway change et que le volume `/data` est perdu, les archives `.zip` téléchargées depuis **Contenus** ou envoyées sur Dropbox permettent de restaurer chaque vidéo sur le nouveau serveur. Sans archive, les images TikTok restent visibles comme « Archive TikTok » mais sont indéchiffrables (clé `enc.key` perdue).
 
 Limite du plan gratuit : le disque est petit (pour des tests avec de petites vidéos) et le service peut s'endormir ou s'arrêter selon le quota. Les cookies TikTok restent à renouveler à la main dans les variables si la session expire.
 

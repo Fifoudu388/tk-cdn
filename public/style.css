@@ -1193,6 +1193,43 @@ input[type="checkbox"] {
   flex: 0 0 auto;
 }
 
+.archive-dropbox-status {
+  flex: 1 1 100%;
+  margin: 0;
+  padding: 0.65rem 0.85rem;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: rgba(255, 255, 255, 0.03);
+  color: var(--muted);
+  font-size: 0.84rem;
+  line-height: 1.5;
+}
+
+.archive-dropbox-status strong {
+  color: var(--text);
+}
+
+.archive-dropbox-status code {
+  font-family: var(--mono);
+  font-size: 0.85em;
+}
+
+.archive-dropbox-status.is-ok {
+  border-color: rgba(61, 219, 180, 0.3);
+  background: rgba(61, 219, 180, 0.06);
+}
+
+.archive-dropbox-status.is-warning {
+  border-color: rgba(255, 196, 107, 0.28);
+  background: rgba(255, 196, 107, 0.05);
+}
+
+.content-note code {
+  font-family: var(--mono);
+  font-size: 0.85em;
+  overflow-wrap: anywhere;
+}
+
 @media (max-width: 720px) {
   .archive-box .btn {
     width: 100%;

@@ -6,6 +6,7 @@ import express from "express";
 import multer from "multer";
 import { buildBackupArchive, importBackupArchive } from "./lib/archive.js";
 import { config } from "./lib/config.js";
+import { sendContentToDropbox } from "./lib/dropbox.js";
 import {
   getJob,
   listJobs,
@@ -63,7 +64,10 @@ app.get("/vendor/hls.min.js", (req, res) => {
 });
 
 app.get("/api/config", (req, res) => {
-  res.json({ tiktokConfigured: config.tiktokConfigured });
+  res.json({
+    tiktokConfigured: config.tiktokConfigured,
+    dropboxConfigured: config.dropboxConfigured,
+  });
 });
 
 function requireTiktok(req, res, next) {
@@ -163,6 +167,22 @@ function contentFromJob(job, libraryByJob = new Map()) {
       fs.existsSync(path.join(config.outputsDir, job.id, "master.m3u8")) &&
       fs.existsSync(path.join(config.outputsDir, job.id, "enc.key")),
     resumable: job.status === "error" && fs.existsSync(path.join(config.outputsDir, job.id, "source")),
+    dropbox: publicDropboxState(job.dropbox),
+  };
+}
+
+function publicDropboxState(dropbox) {
+  if (!dropbox || typeof dropbox !== "object") return null;
+  const status = ["sending", "sent", "error"].includes(dropbox.status) ? dropbox.status : "error";
+  return {
+    status,
+    automatic: Boolean(dropbox.automatic),
+    path: typeof dropbox.path === "string" ? dropbox.path : null,
+    filename: typeof dropbox.filename === "string" ? dropbox.filename : null,
+    size: Number.isFinite(dropbox.size) ? dropbox.size : null,
+    uploadedAt: Number.isFinite(dropbox.uploadedAt) ? dropbox.uploadedAt : null,
+    failedAt: Number.isFinite(dropbox.failedAt) ? dropbox.failedAt : null,
+    error: typeof dropbox.error === "string" ? dropbox.error : null,
   };
 }
 
@@ -186,6 +206,7 @@ function contentFromLibrary(id, images) {
     incomplete: true,
     archivable: false,
     resumable: false,
+    dropbox: null,
   };
 }
 
@@ -223,14 +244,15 @@ async function collectContents() {
   return {
     contents,
     warning: libraryError ? `Bibliothèque TikTok indisponible : ${libraryError}` : null,
+    dropboxConfigured: config.dropboxConfigured,
   };
 }
 
 app.get("/api/contents", async (req, res) => {
   try {
-    const { contents, warning } = await collectContents();
+    const { contents, warning, dropboxConfigured } = await collectContents();
     res.setHeader("Cache-Control", "no-store");
-    res.json({ contents, warning });
+    res.json({ contents, warning, dropboxConfigured });
   } catch (err) {
     console.error("[contents]", err);
     res.status(500).json({ error: err.message });
@@ -272,6 +294,24 @@ app.post("/api/contents/:id/resume", requireTiktok, async (req, res) => {
   } catch (err) {
     console.error(`[resume ${id}]`, err.message);
     res.status(err.statusCode || 500).json({ error: err.userMessage || err.message });
+  }
+});
+
+// Envoie l'archive d'un contenu prêt sur Dropbox (bouton « Envoyer sur Dropbox »).
+app.post("/api/contents/:id/dropbox", async (req, res) => {
+  const { id } = req.params;
+  if (!UUID_RE.test(id)) {
+    return res.status(400).json({ error: "Identifiant de contenu invalide." });
+  }
+  try {
+    const dropbox = await sendContentToDropbox(id, { automatic: false });
+    res.setHeader("Cache-Control", "no-store");
+    res.json({ ok: true, dropbox });
+  } catch (err) {
+    console.error(`[dropbox ${id}]`, err.userMessage || err.message);
+    res
+      .status(Number.isFinite(err?.statusCode) ? err.statusCode : 502)
+      .json({ error: err.userMessage || err.message, dropbox: err.dropbox || null });
   }
 });
 
@@ -674,6 +714,11 @@ app.listen(config.port, config.host, () => {
   if (!config.tiktokConfigured) {
     console.warn(
       "Attention : TikTok n'est pas configuré (TIKTOK_ORG_ID / TIKTOK_COOKIE). L'envoi de vidéos est désactivé."
+    );
+  }
+  if (!config.dropboxConfigured) {
+    console.log(
+      "Dropbox n'est pas configuré (DROPBOX_APP_KEY / DROPBOX_APP_SECRET / DROPBOX_REFRESH_TOKEN) : la sauvegarde Dropbox est désactivée."
     );
   }
 });
