@@ -53,6 +53,19 @@
           <button
             type="button"
             class="tab"
+            id="tab-media"
+            role="tab"
+            aria-selected="false"
+            aria-controls="panel-media"
+            data-tab="media"
+          >
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 7.5a2 2 0 0 1 2-2h4l2 2h7a2 2 0 0 1 2 2v7.5a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2V7.5Z" /></svg>
+            <span>Médias</span>
+            <span class="tab-badge" id="mediaBadge" hidden>0</span>
+          </button>
+          <button
+            type="button"
+            class="tab"
             id="tab-contents"
             role="tab"
             aria-selected="false"
@@ -256,6 +269,95 @@
         </div>
       </section>
 
+      <!-- Onglet Médias -->
+      <section class="panel" id="panel-media" role="tabpanel" aria-labelledby="tab-media" hidden>
+        <div id="mediaBrowser" data-view="list">
+          <div class="hero compact media-hero">
+            <p class="eyebrow">Médias <span>·</span> Espace personnel</p>
+            <h1>Ton espace, <em>bien rangé</em>.</h1>
+            <p class="lead">
+              Range tes vidéos dans des dossiers, retrouve-les par recherche et ouvre leur fiche :
+              couverture, description et lecture au même endroit.
+            </p>
+          </div>
+
+          <div class="media-workspace-bar">
+            <div class="media-workspace-id">
+              <span class="media-avatar" id="mediaAvatar" aria-hidden="true">M</span>
+              <div>
+                <p class="media-workspace-kicker">Espace de</p>
+                <p class="media-workspace-name" id="mediaWorkspaceName">Mon espace</p>
+              </div>
+            </div>
+            <div class="media-workspace-stats" id="mediaWorkspaceStats"></div>
+          </div>
+
+          <nav id="mediaBreadcrumb" class="media-breadcrumb" aria-label="Chemin du dossier" hidden></nav>
+
+          <div class="media-toolbar">
+            <label class="media-search">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7" /><path d="m20 20-3.5-3.5" /></svg>
+              <input id="mediaSearch" type="search" placeholder="Rechercher un média, un dossier…" autocomplete="off" aria-label="Rechercher un média" />
+            </label>
+            <div class="media-toolbar-actions">
+              <button type="button" id="mediaNewFolder" class="btn primary btn-sm">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14M5 12h14" /></svg>
+                <span>Nouveau dossier</span>
+              </button>
+              <label class="media-sort">
+                <span class="media-sort-label">Trier</span>
+                <select id="mediaSort" aria-label="Trier les médias">
+                  <option value="recent">Plus récents</option>
+                  <option value="oldest">Plus anciens</option>
+                  <option value="name-asc">Nom A → Z</option>
+                  <option value="name-desc">Nom Z → A</option>
+                  <option value="size-desc">Taille</option>
+                  <option value="duration-desc">Durée</option>
+                </select>
+              </label>
+              <div class="media-view-toggle" role="group" aria-label="Mode d'affichage">
+                <button type="button" id="mediaViewList" class="media-view-btn is-active" title="Vue liste" aria-label="Vue liste" aria-pressed="true">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 6h12M8 12h12M8 18h12M4 6h.01M4 12h.01M4 18h.01" /></svg>
+                </button>
+                <button type="button" id="mediaViewGrid" class="media-view-btn" title="Vue grille" aria-label="Vue grille" aria-pressed="false">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="4" width="7" height="7" rx="1.5" /><rect x="13" y="4" width="7" height="7" rx="1.5" /><rect x="4" y="13" width="7" height="7" rx="1.5" /><rect x="13" y="13" width="7" height="7" rx="1.5" /></svg>
+                </button>
+              </div>
+              <button type="button" id="mediaRefresh" class="btn ghost icon-btn" title="Actualiser" aria-label="Actualiser les médias">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2.3 5.7M20 5v6h-6" /></svg>
+              </button>
+            </div>
+          </div>
+
+          <div id="mediaMessage" class="callout error" hidden></div>
+
+          <section id="mediaFoldersSection" class="media-section" hidden>
+            <div class="media-section-head">
+              <h2 id="mediaFoldersTitle">Dossiers</h2>
+              <span class="muted" id="mediaFoldersCount"></span>
+            </div>
+            <div id="mediaFolderGrid" class="media-folder-grid"></div>
+          </section>
+
+          <section id="mediaListSection" class="media-section">
+            <div class="media-section-head">
+              <h2 id="mediaListTitle">Tous les médias</h2>
+              <span class="muted" id="mediaListCount"></span>
+            </div>
+            <div id="mediaList" class="media-list"></div>
+            <div id="mediaEmpty" class="media-empty" hidden></div>
+          </section>
+
+          <div id="mediaSkeleton" class="media-skeleton" hidden>
+            <div class="media-skeleton-card"></div>
+            <div class="media-skeleton-card"></div>
+            <div class="media-skeleton-card"></div>
+          </div>
+        </div>
+
+        <div id="mediaDetail" class="media-detail" hidden></div>
+      </section>
+
       <!-- Onglet Contenus -->
       <section class="panel" id="panel-contents" role="tabpanel" aria-labelledby="tab-contents" hidden>
         <div class="hero compact">
@@ -421,9 +523,107 @@
       </form>
     </dialog>
 
+    <dialog id="mediaNameDialog" class="dialog" aria-labelledby="mediaNameTitle">
+      <form id="mediaNameForm" class="dialog-body">
+        <div class="dialog-icon rename-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 7.5a2 2 0 0 1 2-2h4l2 2h7a2 2 0 0 1 2 2v7.5a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2V7.5Z" /></svg>
+        </div>
+        <h2 id="mediaNameTitle">Nouveau dossier</h2>
+        <label class="rename-field">
+          <span id="mediaNameLabel">Nom du dossier</span>
+          <input id="mediaNameInput" type="text" maxlength="60" required autocomplete="off" />
+        </label>
+        <div class="dialog-actions">
+          <button type="button" class="btn ghost" id="mediaNameCancel">Annuler</button>
+          <button type="submit" class="btn primary" id="mediaNameSubmit">Créer le dossier</button>
+        </div>
+      </form>
+    </dialog>
+
+    <dialog id="mediaMoveDialog" class="dialog" aria-labelledby="mediaMoveTitle">
+      <div class="dialog-body">
+        <div class="dialog-icon rename-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 7.5a2 2 0 0 1 2-2h4l2 2h7a2 2 0 0 1 2 2v7.5a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2V7.5Z" /><path d="M12 11v5m0 0-2-2m2 2 2-2" /></svg>
+        </div>
+        <h2 id="mediaMoveTitle">Déplacer le média</h2>
+        <p class="muted" id="mediaMoveText">Choisis le dossier de destination.</p>
+        <div id="mediaMoveList" class="media-choice-list" role="radiogroup" aria-label="Dossier de destination"></div>
+        <p id="mediaMoveError" class="callout error" hidden></p>
+        <div class="dialog-actions">
+          <button type="button" class="btn ghost" id="mediaMoveCancel">Annuler</button>
+          <button type="button" class="btn primary" id="mediaMoveOk">Déplacer</button>
+        </div>
+      </div>
+    </dialog>
+
+    <dialog id="mediaDeleteFolderDialog" class="dialog" aria-labelledby="mediaDeleteFolderTitle">
+      <div class="dialog-body">
+        <div class="dialog-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h16M9 7V5a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2m-8 0 1 12a2 2 0 0 0 2 2h4a2 2 0 0 0 2-2l1-12M10 11v6M14 11v6" /></svg>
+        </div>
+        <h2 id="mediaDeleteFolderTitle">Supprimer ce dossier ?</h2>
+        <p class="muted" id="mediaDeleteFolderText"></p>
+        <div id="mediaDeleteFolderChoices" class="media-delete-choices">
+          <label class="media-radio">
+            <input type="radio" name="mediaDeleteMode" value="unfile" checked />
+            <span><strong>Déplacer le contenu vers « Sans dossier »</strong><small>Les médias restent intacts et rangés nulle part.</small></span>
+          </label>
+          <label class="media-radio">
+            <input type="radio" name="mediaDeleteMode" value="trash" />
+            <span><strong>Mettre le contenu à la corbeille</strong><small>Les médias sont masqués mais peuvent être restaurés depuis la corbeille.</small></span>
+          </label>
+        </div>
+        <p class="dialog-warn">Le dossier et ses sous-dossiers seront supprimés. Aucune vidéo ne sera effacée.</p>
+        <p id="mediaDeleteFolderError" class="callout error" hidden></p>
+        <div class="dialog-actions">
+          <button type="button" class="btn ghost" id="mediaDeleteFolderCancel">Annuler</button>
+          <button type="button" class="btn danger" id="mediaDeleteFolderOk">Supprimer le dossier</button>
+        </div>
+      </div>
+    </dialog>
+
+    <dialog id="mediaDeleteItemDialog" class="dialog" aria-labelledby="mediaDeleteItemTitle">
+      <div class="dialog-body">
+        <div class="dialog-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h16M9 7V5a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2m-8 0 1 12a2 2 0 0 0 2 2h4a2 2 0 0 0 2-2l1-12M10 11v6M14 11v6" /></svg>
+        </div>
+        <h2 id="mediaDeleteItemTitle">Supprimer ce média ?</h2>
+        <p class="muted" id="mediaDeleteItemText"></p>
+        <p class="dialog-warn">
+          Cette action est définitive : les segments TikTok associés et les fichiers locaux seront supprimés.
+        </p>
+        <p id="mediaDeleteItemError" class="callout error" hidden></p>
+        <div class="dialog-actions">
+          <button type="button" class="btn ghost" id="mediaDeleteItemCancel">Annuler</button>
+          <button type="button" class="btn danger" id="mediaDeleteItemOk">Supprimer définitivement</button>
+        </div>
+      </div>
+    </dialog>
+
+    <dialog id="mediaCoverDialog" class="dialog" aria-labelledby="mediaCoverTitle">
+      <div class="dialog-body">
+        <div class="dialog-icon rename-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2.5" /><circle cx="8.5" cy="9.5" r="1.5" /><path d="m21 15-5-5-9 9" /></svg>
+        </div>
+        <h2 id="mediaCoverTitle">Image de couverture depuis TikTok</h2>
+        <p class="muted">
+          Choisis une image TikTok de ce contenu. Une image fixe (640 px max) en sera extraite et
+          rangée dans le dossier du média.
+        </p>
+        <div id="mediaCoverList" class="media-cover-list"></div>
+        <p id="mediaCoverDialogError" class="callout error" hidden></p>
+        <div class="dialog-actions">
+          <button type="button" class="btn ghost" id="mediaCoverCancel">Annuler</button>
+        </div>
+      </div>
+    </dialog>
+
+    <div id="mediaMenu" class="media-menu" role="menu" hidden></div>
+
     <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
 
     <script src="/js/library.js"></script>
+    <script src="/js/media.js"></script>
     <script src="/js/contents.js"></script>
     <script src="/js/status.js"></script>
     <script src="/js/app.js"></script>

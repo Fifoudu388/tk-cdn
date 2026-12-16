@@ -21,6 +21,7 @@ const tabs = [...document.querySelectorAll(".tab")];
 const panels = {
   convert: document.getElementById("panel-convert"),
   status: document.getElementById("panel-status"),
+  media: document.getElementById("panel-media"),
   contents: document.getElementById("panel-contents"),
   library: document.getElementById("panel-library"),
 };
@@ -80,6 +81,7 @@ function activateTab(name, updateHash = true) {
   if (name === "status") window.TkStatus?.activate();
   else window.TkStatus?.deactivate();
   if (name === "library") window.TkLibrary?.activate();
+  if (name === "media") window.TkMedia?.activate();
   if (name === "contents") window.TkContents?.activate();
 }
 
@@ -94,6 +96,7 @@ for (const tab of tabs) {
 window.addEventListener("hashchange", () => activateTab(tabFromHash(), false));
 activateTab(tabFromHash(), false);
 window.TkContents?.init();
+window.TkMedia?.init();
 
 // ---------- Configuration ----------
 
@@ -433,6 +436,7 @@ function onJobDone(job) {
   resultCard.hidden = false;
   resultCard.scrollIntoView({ behavior: "smooth", block: "nearest" });
   window.TkContents?.onContentAdded();
+  window.TkMedia?.refreshIfLoaded?.();
   window.TkStatus?.refresh?.();
 }
 

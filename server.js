@@ -37,6 +37,23 @@ import {
   UUID_RE,
 } from "./lib/jobs.js";
 import { extractSegment } from "./lib/png.js";
+import {
+  coverFilePath,
+  createFolder,
+  deleteFolder,
+  ensureUserSpace,
+  getMediaState,
+  itemHasCover,
+  MediaError,
+  removeCoverFile,
+  removeMediaItemEverywhere,
+  renameFolder,
+  restoreItem,
+  saveCoverFromImage,
+  setItemCover,
+  trashItem,
+  updateMediaItem,
+} from "./lib/media.js";
 import { resumeJob, startJobFromStream } from "./lib/pipeline.js";
 import { deleteImages, listLibrary, resolveImageUrls } from "./lib/tiktok.js";
 import { initUsers, publicUser, verifyCredentials } from "./lib/users.js";
@@ -365,6 +382,19 @@ function contentFromJob(job, libraryByJob = new Map()) {
     createdAt: job.createdAt || null,
     duration: Number.isFinite(job.duration) ? job.duration : null,
     size: Number.isFinite(job.size) ? job.size : null,
+    quality:
+      typeof job.quality === "string" && job.quality
+        ? job.quality
+        : Number.isFinite(job.height) && job.height > 0
+          ? `${Math.round(job.height)}p`
+          : null,
+    resolution:
+      typeof job.resolution === "string" && job.resolution
+        ? job.resolution
+        : Number.isFinite(job.width) && Number.isFinite(job.height) && job.width > 0 && job.height > 0
+          ? `${Math.round(job.width)}×${Math.round(job.height)}`
+          : null,
+    audioTracks: Number.isFinite(job.audioTracks) ? job.audioTracks : null,
     segDuration: job.segDuration || null,
     status:
       job.status === "done" ? "done" : job.status === "error" ? "error" : "processing",
@@ -416,6 +446,9 @@ function contentFromLibrary(id, images) {
     createdAt: first?.createdAt ? Date.parse(`${first.createdAt}T00:00:00`) || null : null,
     duration: null,
     size: null,
+    quality: null,
+    resolution: null,
+    audioTracks: null,
     segDuration: null,
     status: "recovered",
     error: null,
@@ -484,6 +517,317 @@ async function collectContents(user) {
     dropboxBackupIntervalMinutes: config.dropboxBackupIntervalMinutes,
   };
 }
+
+// ---------- Médias : dossiers, fiches, couvertures (par utilisateur) ----------
+
+const coverUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 2 * 1024 * 1024, files: 1 }, // 2 Mo
+});
+
+function mediaAccess(req, contentId) {
+  if (!UUID_RE.test(contentId)) {
+    return { error: [400, "Identifiant de contenu invalide."] };
+  }
+  const job = getJob(contentId);
+  if (job) {
+    if (!ownsJob(job, req.user)) return { error: [404, "Contenu introuvable."] };
+    return { job, origin: "local" };
+  }
+  // Archive TikTok sans job.json : seul l'admin gère ses archives orphelines.
+  if (!isAdminUser(req.user)) return { error: [404, "Contenu introuvable."] };
+  return { job: null, origin: "library" };
+}
+
+function folderPathFor(folders, folderId) {
+  if (!folderId) return [];
+  const byId = new Map(folders.map((folder) => [folder.id, folder]));
+  const pathItems = [];
+  const seen = new Set();
+  let current = byId.get(folderId);
+  while (current && !seen.has(current.id)) {
+    seen.add(current.id);
+    pathItems.unshift({ id: current.id, name: current.name });
+    current = current.parentId ? byId.get(current.parentId) : null;
+  }
+  return pathItems;
+}
+
+function mediaCoverVersion(entry, contentId) {
+  if (entry?.cover?.updatedAt) return entry.cover.updatedAt;
+  try {
+    return Math.round(fs.statSync(coverFilePath(contentId)).mtimeMs);
+  } catch {
+    return 0;
+  }
+}
+
+function enrichMediaItem(content, entry, folders, isAdmin) {
+  const folderIds = new Set(folders.map((folder) => folder.id));
+  const rawFolderId = entry?.folderId && folderIds.has(entry.folderId) ? entry.folderId : null;
+  const coverUrl = itemHasCover(content.id)
+    ? `/api/media/${content.id}/cover?v=${mediaCoverVersion(entry, content.id)}`
+    : null;
+  const item = {
+    ...content,
+    name:
+      content.origin === "library" && typeof entry?.title === "string" && entry.title.trim()
+        ? entry.title.trim()
+        : content.name,
+    description: typeof entry?.description === "string" ? entry.description : "",
+    folderId: rawFolderId,
+    folderPath: folderPathFor(folders, rawFolderId),
+    trashedAt: Number.isFinite(entry?.trashedAt) ? entry.trashedAt : null,
+    coverUrl,
+    coverUpdatedAt: entry?.cover?.updatedAt || null,
+  };
+  if (!isAdmin) delete item.m3u8Direct;
+  return item;
+}
+
+app.get("/api/media", async (req, res) => {
+  try {
+    const collected = await collectContents(req.user);
+    const state = getMediaState(req.user.username);
+    const isAdmin = isAdminUser(req.user);
+    const items = collected.contents.map((content) =>
+      enrichMediaItem(content, state.items[content.id], state.folders, isAdmin)
+    );
+    res.setHeader("Cache-Control", "no-store");
+    res.json({
+      folders: state.folders,
+      items,
+      warning: collected.warning,
+      dropboxConfigured: collected.dropboxConfigured,
+      dropboxBackupIntervalMinutes: collected.dropboxBackupIntervalMinutes,
+      user: publicUser(req.user),
+    });
+  } catch (err) {
+    console.error("[media]", err);
+    res.status(err instanceof MediaError ? err.statusCode : 500).json({
+      error: err instanceof MediaError ? err.message : err.message,
+    });
+  }
+});
+
+app.post("/api/media/folders", express.json(), (req, res) => {
+  try {
+    const folder = createFolder(req.user.username, {
+      name: req.body?.name,
+      parentId: req.body?.parentId ?? null,
+    });
+    res.status(201).json({ ok: true, folder });
+  } catch (err) {
+    res.status(err instanceof MediaError ? err.statusCode : 500).json({ error: err.message });
+  }
+});
+
+app.patch("/api/media/folders/:folderId", express.json(), (req, res) => {
+  try {
+    const folder = renameFolder(req.user.username, req.params.folderId, req.body?.name);
+    res.json({ ok: true, folder });
+  } catch (err) {
+    res.status(err instanceof MediaError ? err.statusCode : 500).json({ error: err.message });
+  }
+});
+
+app.delete("/api/media/folders/:folderId", (req, res) => {
+  try {
+    const mode = req.query.contents === "trash" ? "trash" : "unfile";
+    const result = deleteFolder(req.user.username, req.params.folderId, mode);
+    res.json({ ok: true, ...result });
+  } catch (err) {
+    res.status(err instanceof MediaError ? err.statusCode : 500).json({ error: err.message });
+  }
+});
+
+app.patch("/api/media/:id", express.json(), async (req, res) => {
+  const { id } = req.params;
+  const access = mediaAccess(req, id);
+  if (access.error) return res.status(access.error[0]).json({ error: access.error[1] });
+
+  const body = req.body && typeof req.body === "object" ? req.body : {};
+  const patch = {};
+  let title = null;
+  let hasChange = false;
+
+  if (Object.prototype.hasOwnProperty.call(body, "title")) {
+    title = typeof body.title === "string" ? body.title.trim() : "";
+    if (title.length < 1 || title.length > 120) {
+      return res.status(400).json({ error: "Le titre doit contenir entre 1 et 120 caractères." });
+    }
+    hasChange = true;
+  }
+  if (Object.prototype.hasOwnProperty.call(body, "description")) {
+    if (typeof body.description !== "string") {
+      return res.status(400).json({ error: "Description invalide." });
+    }
+    if (body.description.trim().length > 2000) {
+      return res.status(400).json({ error: "La description doit contenir 2000 caractères maximum." });
+    }
+    patch.description = body.description;
+    hasChange = true;
+  }
+  if (Object.prototype.hasOwnProperty.call(body, "folderId")) {
+    const folderId = body.folderId === null || body.folderId === "" ? null : String(body.folderId);
+    if (folderId) {
+      const state = getMediaState(req.user.username);
+      if (!state.folders.some((folder) => folder.id === folderId)) {
+        return res.status(404).json({ error: "Dossier introuvable." });
+      }
+    }
+    patch.folderId = folderId;
+    hasChange = true;
+  }
+  if (!hasChange) {
+    return res.status(400).json({ error: "Aucune modification demandée." });
+  }
+
+  try {
+    if (title) {
+      if (access.job) {
+        const job = getJob(id);
+        updateJob(id, { name: title });
+        await saveJob(getJob(id) || job);
+      } else {
+        patch.title = title;
+      }
+    }
+    if (Object.keys(patch).length > 0) updateMediaItem(req.user.username, id, patch);
+    res.json({ ok: true, id, title: title || undefined });
+  } catch (err) {
+    console.error("[media]", err.message);
+    res.status(err instanceof MediaError ? err.statusCode : 500).json({ error: err.message });
+  }
+});
+
+app.post("/api/media/:id/trash", (req, res) => {
+  const access = mediaAccess(req, req.params.id);
+  if (access.error) return res.status(access.error[0]).json({ error: access.error[1] });
+  try {
+    trashItem(req.user.username, req.params.id);
+    res.json({ ok: true, id: req.params.id });
+  } catch (err) {
+    res.status(err instanceof MediaError ? err.statusCode : 500).json({ error: err.message });
+  }
+});
+
+app.post("/api/media/:id/restore", (req, res) => {
+  const access = mediaAccess(req, req.params.id);
+  if (access.error) return res.status(access.error[0]).json({ error: access.error[1] });
+  try {
+    restoreItem(req.user.username, req.params.id);
+    res.json({ ok: true, id: req.params.id });
+  } catch (err) {
+    res.status(err instanceof MediaError ? err.statusCode : 500).json({ error: err.message });
+  }
+});
+
+app.get("/api/media/:id/cover", (req, res) => {
+  const access = mediaAccess(req, req.params.id);
+  if (access.error) return res.status(access.error[0]).json({ error: access.error[1] });
+  const coverPath = coverFilePath(req.params.id);
+  if (!fs.existsSync(coverPath)) return res.status(404).end("Introuvable");
+  res.setHeader("Content-Type", "image/jpeg");
+  res.setHeader("Cache-Control", "private, max-age=30");
+  res.sendFile(coverPath);
+});
+
+app.post("/api/media/:id/cover", (req, res) => {
+  coverUpload.single("cover")(req, res, async (uploadErr) => {
+    if (uploadErr) {
+      const message =
+        uploadErr.code === "LIMIT_FILE_SIZE"
+          ? "Image trop volumineuse (2 Mo maximum)."
+          : `Envoi de l'image impossible : ${uploadErr.message}`;
+      return res.status(400).json({ error: message });
+    }
+    const access = mediaAccess(req, req.params.id);
+    if (access.error) return res.status(access.error[0]).json({ error: access.error[1] });
+    if (!access.job) {
+      return res.status(409).json({
+        error: "La couverture n'est disponible que pour un contenu présent sur ce serveur.",
+      });
+    }
+    if (!req.file?.buffer?.length) {
+      return res.status(400).json({ error: "Aucune image reçue (champ « cover »)." });
+    }
+    try {
+      const result = await saveCoverFromImage(req.params.id, req.file.buffer, { source: "upload" });
+      setItemCover(req.user.username, req.params.id, { source: "upload" });
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      console.error("[media cover]", err.message);
+      res.status(err instanceof MediaError ? err.statusCode : 500).json({ error: err.message });
+    }
+  });
+});
+
+app.post("/api/media/:id/cover/from-tiktok", express.json(), async (req, res) => {
+  const access = mediaAccess(req, req.params.id);
+  if (access.error) return res.status(access.error[0]).json({ error: access.error[1] });
+  if (!access.job) {
+    return res.status(409).json({ error: "Aucune image TikTok n'est disponible pour ce contenu." });
+  }
+  if (!config.tiktokConfigured) {
+    return res.status(503).json({
+      error: "TikTok n'est pas configuré : impossible de récupérer une image TikTok.",
+    });
+  }
+  const job = getJob(req.params.id);
+  const segments = (Array.isArray(job.segments) ? job.segments : []).filter((segment) => segment?.webUri);
+  if (segments.length === 0) {
+    return res.status(409).json({ error: "Ce contenu n'a aucune image TikTok associée." });
+  }
+  const requestedName =
+    typeof req.body?.segmentName === "string" ? req.body.segmentName.trim() : null;
+  const requestedIndex = Number.isInteger(req.body?.segmentIndex) ? req.body.segmentIndex : 0;
+  const segment = requestedName
+    ? segments.find((entry) => entry.segment === requestedName || entry.name === requestedName)
+    : segments[Math.max(0, Math.min(segments.length - 1, requestedIndex))];
+  if (!segment) return res.status(404).json({ error: "Image TikTok introuvable pour ce contenu." });
+
+  try {
+    const urls = await resolveImageUrls([segment.webUri]);
+    const cdnUrl = urls.get(segment.webUri);
+    if (!cdnUrl) throw new Error("Image TikTok indisponible.");
+    const upstream = await fetch(cdnUrl, { signal: AbortSignal.timeout(30_000) });
+    if (!upstream.ok) {
+      throw new Error(`Téléchargement de l'image TikTok impossible (HTTP ${upstream.status}).`);
+    }
+    const imageBytes = Buffer.from(await upstream.arrayBuffer());
+    if (imageBytes.length > 30 * 1024 * 1024) {
+      throw new Error("Image TikTok trop volumineuse pour une couverture.");
+    }
+    const payload = await extractSegment(imageBytes);
+    const result = await saveCoverFromImage(req.params.id, payload, {
+      source: "tiktok",
+      segment: segment.segment || segment.name,
+    });
+    setItemCover(req.user.username, req.params.id, { source: "tiktok" });
+    res.json({ ok: true, ...result });
+  } catch (err) {
+    console.error(`[media cover tiktok ${req.params.id}]`, err.userMessage || err.message);
+    res.status(502).json({
+      error:
+        err.userMessage ||
+        err.message ||
+        "Impossible d'extraire une image de couverture depuis TikTok.",
+    });
+  }
+});
+
+app.delete("/api/media/:id/cover", (req, res) => {
+  const access = mediaAccess(req, req.params.id);
+  if (access.error) return res.status(access.error[0]).json({ error: access.error[1] });
+  try {
+    removeCoverFile(req.params.id);
+    setItemCover(req.user.username, req.params.id, null);
+    res.json({ ok: true });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
 
 app.get("/api/contents", async (req, res) => {
   try {
@@ -881,6 +1225,7 @@ app.delete("/api/contents/:id", requireTiktok, async (req, res) => {
   try {
     if (job) {
       removeJob(id);
+      removeMediaItemEverywhere(id);
       await fsp.rm(path.join(config.outputsDir, id), { recursive: true, force: true });
     }
     const deletedIds = results.filter((result) => result.ok).map((result) => result.fileId);
