@@ -42,6 +42,8 @@
     renamingId: null,
     dropboxConfigured: false,
     dropboxBackupIntervalMinutes: 30,
+    user: null,
+    isAdmin: false,
     recovering: false,
   };
 
@@ -135,16 +137,18 @@
     if (!dropboxStatusEl) return;
     dropboxStatusEl.hidden = false;
     if (recoverBtn) {
-      recoverBtn.disabled = !state.dropboxConfigured || state.recovering;
-      recoverBtn.title = state.dropboxConfigured
-        ? "Lister les archives du dossier Dropbox /tk-cdn et réimporter celles qui manquent sur ce serveur"
-        : "Dropbox non configuré sur le serveur.";
+      recoverBtn.disabled = !state.dropboxConfigured || state.recovering || !state.isAdmin;
+      recoverBtn.title = !state.dropboxConfigured
+        ? "Dropbox non configuré sur le serveur."
+        : !state.isAdmin
+          ? "Récupération complète réservée à l'administrateur (comptes, dossiers et contenus de tous les comptes)"
+          : "Restaurer l'état complet (comptes, dossiers, médias, couvertures) et les archives manquantes depuis Dropbox";
     }
     if (state.dropboxConfigured) {
       const minutes = Number(state.dropboxBackupIntervalMinutes) || 30;
       dropboxStatusEl.className = "archive-dropbox-status is-ok";
       dropboxStatusEl.innerHTML =
-        `<strong>Sauvegarde Dropbox active.</strong> Chaque contenu prêt est envoyé sur Dropbox dans <code>/tk-cdn/&lt;id&gt;.zip</code> après sa conversion, puis vérifié toutes les ${escapeHtml(String(minutes))} min (rattrapage au démarrage) : seules les archives manquantes ou dépassées sont renvoyées. Un échec Dropbox ne change pas le statut du contenu.`;
+        `<strong>Sauvegarde Dropbox active.</strong> Chaque contenu prêt est envoyé dans <code>/tk-cdn/&lt;id&gt;.zip</code>, et l'état complet (comptes, dossiers, médias, corbeille, couvertures) dans <code>/tk-cdn/tkcdn-state.zip</code> après sa conversion puis toutes les ${escapeHtml(String(minutes))} min (rattrapage au démarrage). Un échec Dropbox ne change pas le statut du contenu.`;
     } else {
       dropboxStatusEl.className = "archive-dropbox-status is-warning";
       dropboxStatusEl.innerHTML =
@@ -330,6 +334,8 @@
       state.items = Array.isArray(payload.contents) ? payload.contents : [];
       state.dropboxConfigured = Boolean(payload.dropboxConfigured);
       state.dropboxBackupIntervalMinutes = Number(payload.dropboxBackupIntervalMinutes) || 30;
+      state.user = payload.user || null;
+      state.isAdmin = payload.user?.role === "admin";
       state.loaded = true;
       updateDropboxNotice();
 
@@ -578,7 +584,10 @@
       if (payload.dropbox) item.dropbox = payload.dropbox;
       if (!response.ok) throw new Error(payload.error || `Erreur HTTP ${response.status}`);
       render();
-      toast("Archive envoyée sur Dropbox.", "ok");
+      if (payload.stateWarning) {
+        showMessage(`Archive envoyée, mais sauvegarde d'état incomplète : ${payload.stateWarning}`, "warning");
+      }
+      toast("Archive et état envoyés sur Dropbox.", "ok");
     } catch (err) {
       if (!item.dropbox || item.dropbox.status !== "error") {
         item.dropbox = { ...(item.dropbox || {}), status: "error", error: err.message };
@@ -592,6 +601,10 @@
   // Récupération depuis Dropbox : liste /tk-cdn, télécharge les archives
   // absentes localement et les réimporte.
   async function recoverFromDropbox() {
+    if (!state.isAdmin) {
+      showMessage("La récupération depuis Dropbox est réservée à l'administrateur.");
+      return;
+    }
     if (!state.dropboxConfigured) {
       showMessage(
         "Dropbox n'est pas configuré sur le serveur : ajoute DROPBOX_APP_KEY, DROPBOX_APP_SECRET et DROPBOX_REFRESH_TOKEN dans les variables d'environnement, puis redémarre le serveur."
@@ -614,19 +627,24 @@
       const failed = Array.isArray(payload.failed) ? payload.failed : [];
       const warnings = Array.isArray(payload.warnings) ? payload.warnings : [];
       const total = Number(payload.total) || 0;
+      const restoredState = payload.stateRestored && typeof payload.stateRestored === "object" ? payload.stateRestored : null;
       state.selected.clear();
       await load();
-      if (recovered.length > 0) {
+      if (recovered.length > 0 || restoredState) {
         window.TkStatus?.refresh?.();
         window.TkLibrary?.refreshIfLoaded?.();
+        window.TkMedia?.refreshIfLoaded?.();
       }
-      if (total === 0) {
-        const text = "Aucune archive trouvée dans Dropbox (dossier /tk-cdn).";
+      if (total === 0 && !restoredState) {
+        const text = "Aucune archive ni sauvegarde d'état trouvée dans Dropbox (dossier /tk-cdn).";
         showMessage(text, "warning");
         toast(text, "ok");
         return;
       }
-      const summary = `${recovered.length} ${recovered.length > 1 ? "récupérées" : "récupérée"}, ${skipped.length} déjà ${skipped.length > 1 ? "présentes" : "présente"}, ${failed.length} ${failed.length > 1 ? "erreurs" : "erreur"} sur ${plural(total, "archive")} Dropbox.`;
+      const stateSummary = restoredState
+        ? ` État restauré : ${plural(Number(restoredState.users) || 0, "compte")}, ${plural(Number(restoredState.folders) || 0, "dossier")}, ${plural(Number(restoredState.items) || 0, "média")}, ${plural(Number(restoredState.covers) || 0, "couverture")}${Array.isArray(restoredState.coversMissing) && restoredState.coversMissing.length > 0 ? ` (${restoredState.coversMissing.length} couverture(s) signalée(s) indisponible(s))` : ""}.`
+        : "";
+      const summary = `${recovered.length} ${recovered.length > 1 ? "récupérées" : "récupérée"}, ${skipped.length} déjà ${skipped.length > 1 ? "présentes" : "présente"}, ${failed.length} ${failed.length > 1 ? "erreurs" : "erreur"} sur ${plural(total, "archive")} Dropbox.${stateSummary}`;
       const details = [];
       for (const failure of failed) {
         details.push(`Échec${failure.file ? ` (${failure.file})` : ""} : ${failure.error}`);
@@ -639,6 +657,8 @@
           `${recovered.length} ${recovered.length > 1 ? "archives récupérées" : "archive récupérée"} depuis Dropbox.`,
           "ok"
         );
+      } else if (!recovered.length && restoredState && failed.length === 0) {
+        toast("Comptes, dossiers et médias restaurés depuis Dropbox.", "ok");
       } else if (recovered.length > 0) {
         toast(`${recovered.length} récupérée(s), ${failed.length} en échec.`, "error");
       } else if (failed.length > 0) {

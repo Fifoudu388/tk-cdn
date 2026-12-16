@@ -936,8 +936,8 @@
               ${item.coverUrl ? `<button type="button" class="btn ghost btn-sm" data-action="cover-remove">Retirer</button>` : ""}
             </div>
             <input type="file" id="mediaCoverInput" accept="image/jpeg,image/png,image/webp" hidden />
-            <p class="media-poster-hint">JPEG, PNG ou WebP · 2 Mo max. L'image est redimensionnée (640 px max) et rangée dans <code>outputs/${escapeHtml(item.id.slice(0, 8))}…/cover.jpg</code>.</p>
-            <p id="mediaCoverError" class="callout error media-inline-error" hidden></p>
+            <p class="media-poster-hint">JPEG, PNG ou WebP · 2 Mo max. L'image est redimensionnée (640 px max) puis stockée dans la bibliothèque Images TikTok.</p>
+            <p id="mediaCoverError" class="callout error media-inline-error" ${item.coverMissing ? "" : "hidden"}>${item.coverMissing ? "Couverture introuvable dans la bibliothèque TikTok : envoie une nouvelle image ou réessaie plus tard." : ""}</p>
           </section>
         </aside>
       </div>
@@ -1707,7 +1707,7 @@
       coverDialog.close();
       state.coverItemId = null;
       await load({ silent: true });
-      toast("Couverture extraite de l'image TikTok.", "ok");
+      toast("Couverture extraite et enregistrée sur TikTok.", "ok");
     } catch (err) {
       coverDialogError.textContent = `Extraction impossible : ${err.message}`;
       coverDialogError.hidden = false;
@@ -1758,6 +1758,71 @@
     }
   });
 
+  // Une couverture dont l'image TikTok a disparu ne casse pas la fiche :
+  // l'image est remplacée par un visuel de secours et un message clair s'affiche.
+  function handleBrokenCover(img) {
+    const poster = img.closest(".media-poster");
+    if (poster) {
+      img.remove();
+      const empty = document.createElement("div");
+      empty.className = "media-poster-empty";
+      empty.innerHTML = `${ICON.image}<span>Couverture indisponible sur TikTok</span>`;
+      poster.appendChild(empty);
+      const notice = document.getElementById("mediaCoverError");
+      if (notice) {
+        notice.textContent =
+          "Couverture introuvable dans la bibliothèque TikTok (image disparue ou TikTok indisponible). Choisis une nouvelle image ou réessaie plus tard.";
+        notice.hidden = false;
+      }
+    }
+    const preview = img.closest(".media-preview");
+    if (preview) {
+      img.remove();
+      if (!preview.querySelector(".media-preview-placeholder")) {
+        const placeholder = document.createElement("div");
+        placeholder.className = "media-preview-placeholder";
+        placeholder.setAttribute("aria-hidden", "true");
+        placeholder.innerHTML = ICON.film;
+        preview.prepend(placeholder);
+      }
+    }
+    const card = img.closest(".media-card-cover");
+    if (card) {
+      img.remove();
+      if (!card.querySelector(".media-card-cover-empty")) {
+        const empty = document.createElement("span");
+        empty.className = "media-card-cover-empty";
+        empty.setAttribute("aria-hidden", "true");
+        empty.innerHTML = ICON.film;
+        card.prepend(empty);
+      }
+    }
+    const thumb = img.closest(".media-thumb");
+    if (thumb) {
+      img.remove();
+      if (!thumb.querySelector(".media-thumb-placeholder")) {
+        const placeholder = document.createElement("span");
+        placeholder.className = "media-thumb-placeholder";
+        placeholder.setAttribute("aria-hidden", "true");
+        placeholder.innerHTML = ICON.film;
+        thumb.prepend(placeholder);
+      }
+    }
+  }
+
+  for (const container of [panel, detail]) {
+    container.addEventListener(
+      "error",
+      (event) => {
+        const img = event.target;
+        if (img instanceof HTMLImageElement && img.closest(".media-poster, .media-preview, .media-card-cover, .media-thumb")) {
+          handleBrokenCover(img);
+        }
+      },
+      true
+    );
+  }
+
   detail.addEventListener("change", async (event) => {
     if (event.target?.id !== "mediaCoverInput") return;
     const item = itemById(state.openItemId);
@@ -1800,7 +1865,7 @@
       const payload = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(payload.error || `Erreur HTTP ${response.status}`);
       await load({ silent: true });
-      toast("Couverture enregistrée.", "ok");
+      toast("Couverture enregistrée sur TikTok.", "ok");
     } catch (err) {
       showCoverError(`Couverture impossible : ${err.message}`);
       toast(`Couverture impossible : ${err.message}`, "error");

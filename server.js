@@ -5,6 +5,7 @@ import path from "node:path";
 import express from "express";
 import multer from "multer";
 import { buildBackupArchive, importBackupArchive, MAX_ARCHIVE_BYTES } from "./lib/archive.js";
+import { parseStateArchive } from "./lib/state.js";
 import {
   clearLoginFailures,
   clearSessionCookie,
@@ -22,8 +23,10 @@ import { config } from "./lib/config.js";
 import {
   backupSignature,
   downloadRemoteArchive,
+  downloadRemoteState,
   listRemoteArchives,
   sendContentToDropbox,
+  sendStateToDropbox,
   startDropboxScheduler,
 } from "./lib/dropbox.js";
 import {
@@ -38,25 +41,40 @@ import {
 } from "./lib/jobs.js";
 import { extractSegment } from "./lib/png.js";
 import {
-  coverFilePath,
+  applyMediaStore,
+  clearItemCover,
+  COVER_IMAGE_RE,
   createFolder,
   deleteFolder,
   ensureUserSpace,
+  exportMediaStore,
   getMediaState,
-  itemHasCover,
+  importMediaStore,
+  legacyCoverFilePath,
+  makeCoverImageName,
   MediaError,
-  removeCoverFile,
+  extractH264FromTs,
+  prepareCoverPng,
+  prepareMediaStore,
+  prepareCoverPngFromH264,
+  removeLegacyCoverFile,
   removeMediaItemEverywhere,
   renameFolder,
   restoreItem,
-  saveCoverFromImage,
   setItemCover,
   trashItem,
   updateMediaItem,
 } from "./lib/media.js";
 import { resumeJob, startJobFromStream } from "./lib/pipeline.js";
-import { deleteImages, listLibrary, resolveImageUrls } from "./lib/tiktok.js";
-import { initUsers, publicUser, verifyCredentials } from "./lib/users.js";
+import { deleteImages, listLibrary, resolveImageUrls, uploadPng } from "./lib/tiktok.js";
+import {
+  applyUsersSnapshot,
+  importUsersSnapshot,
+  initUsers,
+  prepareUsersSnapshot,
+  publicUser,
+  verifyCredentials,
+} from "./lib/users.js";
 
 // tk-cdn n'est plus public : sans ADMIN_USER / ADMIN_PASSWORD, le serveur
 // refuse de démarrer au lieu de rester ouvert à tous.
@@ -263,7 +281,8 @@ function ownsJob(job, user) {
 }
 
 function imageOwner(image, jobsById) {
-  const match = SEGMENT_IMAGE_RE.exec(image.name || "");
+  const match =
+    SEGMENT_IMAGE_RE.exec(image.name || "") || COVER_IMAGE_RE.exec(image.name || "");
   if (!match) return config.admin.user;
   const job = jobsById.get(match[1].toLowerCase());
   return job ? job.owner || config.admin.user : config.admin.user;
@@ -553,21 +572,102 @@ function folderPathFor(folders, folderId) {
   return pathItems;
 }
 
-function mediaCoverVersion(entry, contentId) {
-  if (entry?.cover?.updatedAt) return entry.cover.updatedAt;
+function coverMatches(cover, image) {
+  if (!cover || !image) return false;
+  if (cover.imageName && image.name === cover.imageName) return true;
+  if (cover.webUri && image.webUri && cover.webUri === image.webUri) return true;
+  if (cover.fileId && image.fileId && String(cover.fileId) === String(image.fileId)) return true;
+  return false;
+}
+
+function coverTikTokFailure(action, err) {
+  const message =
+    err?.userMessage || err?.message || "TikTok n'a pas répondu.";
+  const wrapped = new Error(`TikTok a refusé de ${action} la couverture : ${message}`);
+  wrapped.userMessage = wrapped.message;
+  wrapped.statusCode = Number.isFinite(err?.statusCode) ? err.statusCode : 502;
+  return wrapped;
+}
+
+async function uploadCoverToTikTok(contentId, pngBuffer, source) {
+  const imageName = makeCoverImageName(contentId);
+  let webUri;
   try {
-    return Math.round(fs.statSync(coverFilePath(contentId)).mtimeMs);
-  } catch {
-    return 0;
+    webUri = await uploadPng(pngBuffer, imageName);
+  } catch (err) {
+    throw coverTikTokFailure("enregistrer", err);
   }
+  let fileId = null;
+  try {
+    const images = await listLibrary();
+    const found = images.find((image) => image.name === imageName || image.webUri === webUri);
+    if (found?.fileId) fileId = found.fileId;
+  } catch {
+    // file_id sera retrouvé plus tard via web_uri, l'envoi reste valide.
+  }
+  return {
+    imageName,
+    webUri,
+    ...(fileId ? { fileId } : {}),
+    source,
+  };
+}
+
+async function deleteCoverImageOnTikTok(cover) {
+  if (!cover || !config.tiktokConfigured) return { deleted: false, warning: null };
+  try {
+    const images = await listLibrary();
+    const found = images.find((image) => coverMatches(cover, image));
+    if (!found) return { deleted: false, warning: null };
+    const results = await deleteImages([found.fileId]);
+    if (results.some((result) => result.ok)) return { deleted: true, warning: null };
+    return {
+      deleted: false,
+      warning: `Ancienne couverture non supprimée de TikTok : ${results[0]?.error || "suppression refusée"}.`,
+    };
+  } catch (err) {
+    return {
+      deleted: false,
+      warning: `Ancienne couverture non supprimée de TikTok : ${err.message}`,
+    };
+  }
+}
+
+async function migrateLegacyCover(username, contentId, cover) {
+  if (cover?.webUri) return cover;
+  const legacyPath = legacyCoverFilePath(contentId);
+  let legacyBytes;
+  try {
+    legacyBytes = await fsp.readFile(legacyPath);
+  } catch {
+    return cover || null;
+  }
+  if (!legacyBytes.length) return cover || null;
+  if (!config.tiktokConfigured) {
+    const error = new Error(
+      "Cette ancienne couverture locale n'est pas encore sur TikTok. TikTok n'est pas configuré : renseigne TIKTOK_ORG_ID et TIKTOK_COOKIE, puis redémarre le serveur pour la migrer."
+    );
+    error.statusCode = 503;
+    throw error;
+  }
+  const pngBuffer = await prepareCoverPng(legacyBytes);
+  const meta = await uploadCoverToTikTok(contentId, pngBuffer, cover?.source || "upload");
+  setItemCover(username, contentId, meta);
+  removeLegacyCoverFile(contentId);
+  return getMediaState(username).items[contentId]?.cover || meta;
 }
 
 function enrichMediaItem(content, entry, folders, isAdmin) {
   const folderIds = new Set(folders.map((folder) => folder.id));
   const rawFolderId = entry?.folderId && folderIds.has(entry.folderId) ? entry.folderId : null;
-  const coverUrl = itemHasCover(content.id)
-    ? `/api/media/${content.id}/cover?v=${mediaCoverVersion(entry, content.id)}`
-    : null;
+  const cover =
+    entry?.cover && typeof entry.cover === "object" && !Array.isArray(entry.cover)
+      ? entry.cover
+      : null;
+  const coverUrl =
+    cover && (cover.webUri || cover.filename)
+      ? `/api/media/${content.id}/cover?v=${cover.updatedAt || 0}`
+      : null;
   const item = {
     ...content,
     name:
@@ -579,7 +679,9 @@ function enrichMediaItem(content, entry, folders, isAdmin) {
     folderPath: folderPathFor(folders, rawFolderId),
     trashedAt: Number.isFinite(entry?.trashedAt) ? entry.trashedAt : null,
     coverUrl,
-    coverUpdatedAt: entry?.cover?.updatedAt || null,
+    coverUpdatedAt: cover?.updatedAt || null,
+    coverMissing: Boolean(cover?.missing),
+    coverSource: cover?.source || null,
   };
   if (!isAdmin) delete item.m3u8Direct;
   return item;
@@ -723,17 +825,81 @@ app.post("/api/media/:id/restore", (req, res) => {
   }
 });
 
-app.get("/api/media/:id/cover", (req, res) => {
+// La couverture n'est plus lue sur le disque local : elle est résolue à la
+// demande depuis la bibliothèque TikTok (URL CDN signée fraîche), puis servie
+// par tk-cdn. Une ancienne couverture locale est migrée une seule fois.
+app.get("/api/media/:id/cover", async (req, res) => {
   const access = mediaAccess(req, req.params.id);
   if (access.error) return res.status(access.error[0]).json({ error: access.error[1] });
-  const coverPath = coverFilePath(req.params.id);
-  if (!fs.existsSync(coverPath)) return res.status(404).end("Introuvable");
-  res.setHeader("Content-Type", "image/jpeg");
-  res.setHeader("Cache-Control", "private, max-age=30");
-  res.sendFile(coverPath);
+  const { id } = req.params;
+  const state = getMediaState(req.user.username);
+  let cover = state.items[id]?.cover || null;
+  if (!cover) {
+    try {
+      const legacyStat = fs.statSync(legacyCoverFilePath(id));
+      if (legacyStat.isFile()) {
+        cover = { filename: "cover.jpg", updatedAt: Math.round(legacyStat.mtimeMs), source: "upload" };
+      }
+    } catch {
+      // aucune ancienne couverture locale
+    }
+  }
+  if (!cover) {
+    return res.status(404).type("text/plain").send("Aucune couverture enregistrée pour ce média.");
+  }
+
+  try {
+    if (!cover.webUri) {
+      cover = await migrateLegacyCover(req.user.username, id, cover);
+    }
+    if (!cover?.webUri) {
+      return res.status(404).type("text/plain").send("Couverture introuvable sur TikTok.");
+    }
+    let cdnUrl;
+    try {
+      const urls = await resolveImageUrls([cover.webUri]);
+      cdnUrl = urls.get(cover.webUri);
+      if (!cdnUrl) throw new Error("URL TikTok absente.");
+    } catch (err) {
+      throw new Error(`Couverture introuvable dans la bibliothèque TikTok (${err.message}).`);
+    }
+    const upstream = await fetch(cdnUrl, { signal: AbortSignal.timeout(30_000) }).catch((err) => {
+      throw new Error(`TikTok injoignable (${err.message}).`);
+    });
+    if (!upstream.ok) {
+      throw new Error(`TikTok a répondu HTTP ${upstream.status} pour la couverture.`);
+    }
+    const bytes = Buffer.from(await upstream.arrayBuffer());
+    if (!bytes.length || bytes.length > 15 * 1024 * 1024) {
+      throw new Error("Réponse TikTok invalide pour la couverture.");
+    }
+    res.setHeader("Content-Type", upstream.headers.get("content-type") || "image/png");
+    res.setHeader("Cache-Control", "private, max-age=30");
+    res.send(bytes);
+  } catch (err) {
+    console.warn(`[media cover ${id}]`, err.message);
+    res.setHeader("Cache-Control", "no-store");
+    res
+      .status(err.statusCode || 502)
+      .type("text/plain")
+      .send(err.message || "Couverture indisponible sur TikTok.");
+  }
 });
 
 app.post("/api/media/:id/cover", (req, res) => {
+  if (!config.tiktokConfigured) {
+    return res.status(503).json({
+      error:
+        "TikTok n'est pas configuré : impossible d'enregistrer la couverture sur TikTok. Renseigne TIKTOK_ORG_ID et TIKTOK_COOKIE, puis redémarre le serveur.",
+    });
+  }
+  const preAccess = mediaAccess(req, req.params.id);
+  if (preAccess.error) return res.status(preAccess.error[0]).json({ error: preAccess.error[1] });
+  if (!preAccess.job) {
+    return res.status(409).json({
+      error: "La couverture n'est disponible que pour un contenu présent sur ce serveur.",
+    });
+  }
   coverUpload.single("cover")(req, res, async (uploadErr) => {
     if (uploadErr) {
       const message =
@@ -744,21 +910,32 @@ app.post("/api/media/:id/cover", (req, res) => {
     }
     const access = mediaAccess(req, req.params.id);
     if (access.error) return res.status(access.error[0]).json({ error: access.error[1] });
-    if (!access.job) {
-      return res.status(409).json({
-        error: "La couverture n'est disponible que pour un contenu présent sur ce serveur.",
-      });
-    }
     if (!req.file?.buffer?.length) {
       return res.status(400).json({ error: "Aucune image reçue (champ « cover »)." });
     }
+    const { id } = req.params;
+    const oldCover = getMediaState(req.user.username).items[id]?.cover || null;
     try {
-      const result = await saveCoverFromImage(req.params.id, req.file.buffer, { source: "upload" });
-      setItemCover(req.user.username, req.params.id, { source: "upload" });
-      res.json({ ok: true, ...result });
+      const pngBuffer = await prepareCoverPng(req.file.buffer);
+      const meta = await uploadCoverToTikTok(id, pngBuffer, "upload");
+      let entry;
+      try {
+        entry = setItemCover(req.user.username, id, meta);
+      } catch (err) {
+        await deleteCoverImageOnTikTok(meta);
+        throw err;
+      }
+      removeLegacyCoverFile(id);
+      const warnings = [];
+      if (oldCover && oldCover.webUri !== meta.webUri) {
+        const cleanup = await deleteCoverImageOnTikTok(oldCover);
+        if (cleanup.warning) warnings.push(cleanup.warning);
+      }
+      res.json({ ok: true, cover: publicCover(entry.cover), warnings });
     } catch (err) {
       console.error("[media cover]", err.message);
-      res.status(err instanceof MediaError ? err.statusCode : 500).json({ error: err.message });
+      const status = err instanceof MediaError ? err.statusCode : err.statusCode || 502;
+      res.status(status).json({ error: err.message });
     }
   });
 });
@@ -771,7 +948,7 @@ app.post("/api/media/:id/cover/from-tiktok", express.json(), async (req, res) =>
   }
   if (!config.tiktokConfigured) {
     return res.status(503).json({
-      error: "TikTok n'est pas configuré : impossible de récupérer une image TikTok.",
+      error: "TikTok n'est pas configuré : impossible d'enregistrer la couverture sur TikTok.",
     });
   }
   const job = getJob(req.params.id);
@@ -787,6 +964,8 @@ app.post("/api/media/:id/cover/from-tiktok", express.json(), async (req, res) =>
     : segments[Math.max(0, Math.min(segments.length - 1, requestedIndex))];
   if (!segment) return res.status(404).json({ error: "Image TikTok introuvable pour ce contenu." });
 
+  const { id } = req.params;
+  const oldCover = getMediaState(req.user.username).items[id]?.cover || null;
   try {
     const urls = await resolveImageUrls([segment.webUri]);
     const cdnUrl = urls.get(segment.webUri);
@@ -799,42 +978,105 @@ app.post("/api/media/:id/cover/from-tiktok", express.json(), async (req, res) =>
     if (imageBytes.length > 30 * 1024 * 1024) {
       throw new Error("Image TikTok trop volumineuse pour une couverture.");
     }
-    const payload = await extractSegment(imageBytes);
-    const result = await saveCoverFromImage(req.params.id, payload, {
-      source: "tiktok",
-      segment: segment.segment || segment.name,
-    });
-    setItemCover(req.user.username, req.params.id, { source: "tiktok" });
-    res.json({ ok: true, ...result });
+    let payload = await extractSegment(imageBytes);
+    // Les segments HLS sont chiffrés AES-128-CBC (IV = numéro de séquence).
+    // On déchiffre le premier segment pour en extraire une vraie image fixe.
+    const isImage =
+      (payload[0] === 0xff && payload[1] === 0xd8) ||
+      (payload.length >= 8 && payload.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])));
+    if (!isImage) {
+      try {
+        const keyPath = path.join(config.outputsDir, id, "enc.key");
+        const key = await fsp.readFile(keyPath);
+        if (key.length === 16 && payload.length > 0 && payload.length % 16 === 0) {
+          const match = /seg_(\d+)\.ts$/i.exec(segment.segment || "");
+          const sequence = match ? Number(match[1]) : Math.max(0, requestedIndex);
+          const iv = Buffer.alloc(16);
+          iv.writeBigUInt64BE(BigInt(Number.isFinite(sequence) ? sequence : 0), 8);
+          const decipher = crypto.createDecipheriv("aes-128-cbc", key, iv);
+          payload = Buffer.concat([decipher.update(payload), decipher.final()]);
+        }
+      } catch {
+        // Payload déjà lisible ou clé absente : on tente la conversion directe.
+      }
+    }
+    let pngBuffer;
+    if (isImage) {
+      pngBuffer = await prepareCoverPng(payload);
+    } else {
+      const h264 = extractH264FromTs(payload);
+      if (!h264) {
+        throw new MediaError("Impossible d'extraire une image fixe depuis ce segment TikTok.", 400);
+      }
+      pngBuffer = await prepareCoverPngFromH264(h264);
+    }
+    const meta = await uploadCoverToTikTok(id, pngBuffer, "tiktok");
+    let entry;
+    try {
+      entry = setItemCover(req.user.username, id, meta);
+    } catch (err) {
+      await deleteCoverImageOnTikTok(meta);
+      throw err;
+    }
+    removeLegacyCoverFile(id);
+    const warnings = [];
+    if (oldCover && oldCover.webUri !== meta.webUri) {
+      const cleanup = await deleteCoverImageOnTikTok(oldCover);
+      if (cleanup.warning) warnings.push(cleanup.warning);
+    }
+    res.json({ ok: true, cover: publicCover(entry.cover), warnings });
   } catch (err) {
-    console.error(`[media cover tiktok ${req.params.id}]`, err.userMessage || err.message);
-    res.status(502).json({
+    console.error(`[media cover tiktok ${id}]`, err.userMessage || err.message);
+    const status = err instanceof MediaError ? err.statusCode : err.statusCode || 502;
+    res.status(status >= 400 && status < 600 ? status : 502).json({
       error:
         err.userMessage ||
         err.message ||
-        "Impossible d'extraire une image de couverture depuis TikTok.",
+        "Impossible d'extraire et d'enregistrer la couverture sur TikTok.",
     });
   }
 });
 
-app.delete("/api/media/:id/cover", (req, res) => {
+app.delete("/api/media/:id/cover", async (req, res) => {
   const access = mediaAccess(req, req.params.id);
   if (access.error) return res.status(access.error[0]).json({ error: access.error[1] });
+  const { id } = req.params;
   try {
-    removeCoverFile(req.params.id);
-    setItemCover(req.user.username, req.params.id, null);
-    res.json({ ok: true });
+    const oldCover = clearItemCover(req.user.username, id);
+    removeLegacyCoverFile(id);
+    const warnings = [];
+    if (oldCover?.webUri) {
+      const cleanup = await deleteCoverImageOnTikTok(oldCover);
+      if (cleanup.warning) warnings.push(cleanup.warning);
+    }
+    res.json({ ok: true, warnings });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    res.status(err instanceof MediaError ? err.statusCode : 500).json({ error: err.message });
   }
 });
+
+function publicCover(cover) {
+  if (!cover || typeof cover !== "object") return null;
+  return {
+    imageName: cover.imageName || null,
+    source: cover.source || null,
+    updatedAt: Number.isFinite(cover.updatedAt) ? cover.updatedAt : null,
+    missing: Boolean(cover.missing),
+  };
+}
 
 app.get("/api/contents", async (req, res) => {
   try {
     const { contents, warning, dropboxConfigured, dropboxBackupIntervalMinutes } =
       await collectContents(req.user);
     res.setHeader("Cache-Control", "no-store");
-    res.json({ contents, warning, dropboxConfigured, dropboxBackupIntervalMinutes });
+    res.json({
+      contents,
+      warning,
+      dropboxConfigured,
+      dropboxBackupIntervalMinutes,
+      user: publicUser(req.user),
+    });
   } catch (err) {
     console.error("[contents]", err);
     res.status(500).json({ error: err.message });
@@ -916,9 +1158,10 @@ app.post("/api/contents/:id/resume", requireTiktok, async (req, res) => {
   }
 });
 
-// Récupère depuis Dropbox les archives de /tk-cdn absentes localement et les
-// réimporte avec la même logique que « Importer une archive ». Une archive dont
-// les images TikTok ont disparu n'est pas créée : elle est signalée en erreur.
+// Récupère depuis Dropbox la sauvegarde d'état complète (comptes, dossiers,
+// fiches, corbeille, couvertures, jobs) et les archives de /tk-cdn absentes
+// localement. Réservé à l'administrateur : une seule restauration replace
+// l'état de tous les comptes.
 let dropboxRestorePromise = null;
 
 function restoreError(message, statusCode = 502) {
@@ -926,6 +1169,130 @@ function restoreError(message, statusCode = 502) {
   error.userMessage = message;
   error.statusCode = statusCode;
   return error;
+}
+
+function findLibraryImage(cover, library) {
+  if (!cover || !Array.isArray(library)) return null;
+  return (
+    library.find((image) => {
+      if (cover.imageName && image.name === cover.imageName) return true;
+      if (cover.webUri && image.webUri && image.webUri === cover.webUri) return true;
+      if (cover.fileId && image.fileId && String(cover.fileId) === String(image.fileId)) return true;
+      return false;
+    }) || null
+  );
+}
+
+async function restoreJobSnapshots(jobsMap) {
+  const restored = [];
+  const warnings = [];
+  for (const [jobId, snapshot] of jobsMap) {
+    if (getJob(jobId)) continue;
+    const jobDir = path.join(config.outputsDir, jobId);
+    if (fs.existsSync(path.join(jobDir, "job.json"))) continue;
+    const job = { ...snapshot, id: jobId };
+    if (!job.owner) job.owner = config.admin.user || null;
+    if (!["done", "error", "recovered"].includes(job.status)) {
+      job.status = "error";
+      job.stage = "error";
+      job.error = job.error || "Traitement interrompu avant la sauvegarde Dropbox.";
+      job.finishedAt = job.finishedAt || Date.now();
+    }
+    if (
+      job.status === "done" &&
+      (!fs.existsSync(path.join(jobDir, "master.m3u8")) ||
+        !fs.existsSync(path.join(jobDir, "enc.key")))
+    ) {
+      job.status = "error";
+      job.stage = "error";
+      job.playerUrl = null;
+      job.error =
+        "Archive vidéo absente de Dropbox : les données du contenu sont restaurées, mais la playlist et la clé manquent.";
+      warnings.push(
+        `Contenu « ${job.name || `Vidéo ${jobId.slice(0, 8)}`} » : archive vidéo absente de Dropbox, fiche restaurée en échec sans vidéo lisible.`
+      );
+    }
+    try {
+      await fsp.mkdir(jobDir, { recursive: true });
+      await fsp.writeFile(path.join(jobDir, "job.json"), JSON.stringify(job, null, 2), "utf8");
+      removeJob(jobId);
+      restored.push({ id: jobId, name: job.name || null, status: job.status });
+    } catch (err) {
+      warnings.push(
+        `Contenu « ${job.name || `Vidéo ${jobId.slice(0, 8)}`} » : données de job non restaurées (${err.message}).`
+      );
+    }
+  }
+  return { restored, warnings };
+}
+
+async function restoreCoversFromState(parsedState, library, warnings) {
+  const store = exportMediaStore();
+  let restored = 0;
+  let reuploaded = 0;
+  const missing = [];
+  for (const space of Object.values(store.users || {})) {
+    if (!space || typeof space !== "object") continue;
+    for (const [contentId, entry] of Object.entries(space.items || {})) {
+      if (!entry?.cover || typeof entry.cover !== "object") continue;
+      const cover = entry.cover;
+      const label = entry.title || getJob(contentId)?.name || `Vidéo ${contentId.slice(0, 8)}`;
+      const image = findLibraryImage(cover, library);
+      if (image) {
+        entry.cover = {
+          ...cover,
+          imageName: image.name || cover.imageName || null,
+          webUri: image.webUri || cover.webUri || null,
+          fileId: image.fileId || cover.fileId || null,
+          source: cover.source || "upload",
+        };
+        if (!entry.cover.imageName) delete entry.cover.imageName;
+        if (!entry.cover.webUri) delete entry.cover.webUri;
+        if (!entry.cover.fileId) delete entry.cover.fileId;
+        delete entry.cover.filename;
+        delete entry.cover.missing;
+        restored++;
+        continue;
+      }
+
+      const backupBytes = parsedState.covers.get(contentId);
+      if (backupBytes) {
+        try {
+          const pngBuffer = await prepareCoverPng(backupBytes);
+          const meta = await uploadCoverToTikTok(contentId, pngBuffer, cover.source || "upload");
+          entry.cover = {
+            ...meta,
+            updatedAt: Number.isFinite(cover.updatedAt) ? cover.updatedAt : Date.now(),
+          };
+          restored++;
+          reuploaded++;
+          warnings.push(
+            `Couverture de « ${label} » introuvable dans la bibliothèque TikTok : réenvoyée depuis la sauvegarde Dropbox.`
+          );
+          continue;
+        } catch (err) {
+          entry.cover = { ...cover, missing: true };
+          delete entry.cover.filename;
+          missing.push({ contentId, name: label, error: err.message });
+          warnings.push(
+            `Couverture de « ${label} » introuvable dans la bibliothèque TikTok et réenvoi impossible (${err.message}). Le reste du média est restauré.`
+          );
+          continue;
+        }
+      }
+
+      entry.cover = { ...cover, missing: true };
+      delete entry.cover.filename;
+      missing.push({ contentId, name: label, error: "Image absente de la bibliothèque TikTok" });
+      warnings.push(
+        `Couverture de « ${label} » introuvable dans la bibliothèque TikTok (image disparue) : couverture signalée indisponible, le reste du média est restauré.`
+      );
+    }
+  }
+  if (Object.keys(store.users || {}).length > 0) {
+    importMediaStore(store);
+  }
+  return { restored, reuploaded, missing };
 }
 
 async function recoverFromDropbox(owner) {
@@ -939,30 +1306,71 @@ async function recoverFromDropbox(owner) {
     );
   }
 
+  let parsedState = null;
+  try {
+    const stateBuffer = await downloadRemoteState();
+    if (stateBuffer) {
+      try {
+        parsedState = parseStateArchive(stateBuffer);
+      } catch (err) {
+        throw restoreError(
+          `Sauvegarde d'état Dropbox invalide : ${err.userMessage || err.message}`,
+          Number.isFinite(err?.statusCode) ? err.statusCode : 400
+        );
+      }
+    }
+  } catch (err) {
+    if (err?.userMessage) throw err;
+    throw restoreError(
+      err?.userMessage || err?.message || "Impossible de télécharger la sauvegarde d'état Dropbox.",
+      Number.isFinite(err?.statusCode) ? err.statusCode : 502
+    );
+  }
+
   const files = Array.isArray(listing.files) ? listing.files : [];
   const recovered = [];
   const skipped = [];
   const failed = [];
   const warnings = [];
-  if (files.length === 0) {
-    return {
-      recovered,
-      skipped,
-      failed,
-      warnings,
-      total: 0,
-      folderMissing: Boolean(listing.folderMissing),
-    };
-  }
 
-  let library;
+  // Bibliothèque TikTok chargée avant toute écriture : si elle est indisponible,
+  // aucun compte ni rangement n'est modifié.
+  let library = [];
   try {
     library = await listLibrary();
   } catch (err) {
-    throw restoreError(`Bibliothèque TikTok indisponible : ${err.message}`, 502);
+    throw restoreError(
+      `Bibliothèque TikTok indisponible : ${err.message}. Aucune donnée locale n'a été modifiée.`,
+      502
+    );
   }
   const byName = new Map(library.map((image) => [image.name, image]));
   const byFileId = new Map(library.map((image) => [String(image.fileId), image]));
+
+  let usersRestored = 0;
+  let mediaCounts = null;
+  if (parsedState) {
+    // Valide les comptes et le rangement avant toute écriture : une sauvegarde
+    // invalide ne doit jamais laisser le serveur à moitié restauré.
+    let preparedUsers;
+    let preparedMedia;
+    try {
+      preparedUsers = prepareUsersSnapshot(parsedState.users);
+    } catch (err) {
+      throw restoreError(`Comptes non restaurés : ${err.message}`, 400);
+    }
+    try {
+      preparedMedia = prepareMediaStore(parsedState.media);
+    } catch (err) {
+      throw restoreError(`Rangement des médias non restauré : ${err.message}`, 400);
+    }
+    usersRestored = applyUsersSnapshot(preparedUsers).users;
+    mediaCounts = applyMediaStore(preparedMedia);
+  } else if (files.length > 0) {
+    warnings.push(
+      "Sauvegarde d'état complète absente de Dropbox : seuls les contenus ont été restaurés (comptes, dossiers et fiches non restaurés)."
+    );
+  }
 
   for (const file of files) {
     const id = file.contentId;
@@ -988,19 +1396,40 @@ async function recoverFromDropbox(owner) {
     }
 
     try {
-      const result = await importBackupArchive(buffer, { byName, byFileId }, owner);
+      const result = await importBackupArchive(
+        buffer,
+        { byName, byFileId },
+        owner,
+        { allowOtherOwners: true }
+      );
       for (const item of result.imported) {
         const job = getJob(item.id);
         if (job) {
+          const savedDropbox = parsedState?.jobs?.get(item.id)?.dropbox;
+          const archived = savedDropbox && typeof savedDropbox === "object" ? savedDropbox : job.dropbox;
+          const uploadedAt = Number.isFinite(archived?.uploadedAt)
+            ? archived.uploadedAt
+            : file.uploadedAt || Date.now();
+          const pathValue =
+            typeof archived?.path === "string" && archived.path ? archived.path : file.path;
+          const filenameValue =
+            typeof archived?.filename === "string" && archived.filename
+              ? archived.filename
+              : file.name;
+          const sizeValue = Number.isFinite(archived?.size)
+            ? archived.size
+            : Number.isFinite(file.size)
+              ? file.size
+              : buffer.length;
           updateJob(item.id, {
             dropbox: {
               status: "sent",
-              automatic: true,
+              automatic: archived?.automatic !== undefined ? Boolean(archived.automatic) : true,
               restored: true,
-              path: file.path,
-              filename: file.name,
-              size: Number.isFinite(file.size) ? file.size : buffer.length,
-              uploadedAt: file.uploadedAt || Date.now(),
+              path: pathValue,
+              filename: filenameValue,
+              size: sizeValue,
+              uploadedAt,
               error: null,
               signature: backupSignature(job),
             },
@@ -1029,7 +1458,21 @@ async function recoverFromDropbox(owner) {
     }
   }
 
-  if (recovered.length > 0) void refreshStatusLibrary();
+  let jobsRestored = 0;
+  let coversRestored = 0;
+  let coversReuploaded = 0;
+  let coversMissing = [];
+  if (parsedState) {
+    const jobResult = await restoreJobSnapshots(parsedState.jobs);
+    jobsRestored = jobResult.restored.length;
+    warnings.push(...jobResult.warnings);
+    const coverResult = await restoreCoversFromState(parsedState, library, warnings);
+    coversRestored = coverResult.restored;
+    coversReuploaded = coverResult.reuploaded;
+    coversMissing = coverResult.missing;
+  }
+
+  if (recovered.length > 0 || parsedState) void refreshStatusLibrary();
   return {
     recovered,
     skipped,
@@ -1037,12 +1480,29 @@ async function recoverFromDropbox(owner) {
     warnings,
     total: files.length,
     folderMissing: Boolean(listing.folderMissing),
+    stateRestored: parsedState
+      ? {
+          users: usersRestored,
+          folders: mediaCounts?.folders || 0,
+          items: mediaCounts?.items || 0,
+          trashed: mediaCounts?.trashed || 0,
+          covers: coversRestored,
+          coversReuploaded,
+          coversMissing,
+          jobs: jobsRestored,
+        }
+      : null,
   };
 }
 
-// Liste les archives Dropbox (/tk-cdn), télécharge celles qui manquent
-// localement et les réimporte dans outputs/<id>/.
+// Liste les archives Dropbox (/tk-cdn), restaure d'abord l'état complet
+// (comptes, dossiers, fiches, corbeille, couvertures) puis les contenus.
 app.post("/api/contents/dropbox/restore", async (req, res) => {
+  if (!isAdminUser(req.user)) {
+    return res.status(403).json({
+      error: "La récupération depuis Dropbox est réservée à l'administrateur.",
+    });
+  }
   if (!config.dropboxConfigured) {
     return res.status(503).json({
       error:
@@ -1076,7 +1536,33 @@ app.post("/api/contents/dropbox/restore", async (req, res) => {
   }
 });
 
+// Sauvegarde manuelle de l'état complet sur Dropbox (admin uniquement).
+app.post("/api/dropbox/backup", async (req, res) => {
+  if (!isAdminUser(req.user)) {
+    return res.status(403).json({
+      error: "La sauvegarde complète sur Dropbox est réservée à l'administrateur.",
+    });
+  }
+  if (!config.dropboxConfigured) {
+    return res.status(503).json({
+      error:
+        "Dropbox n'est pas configuré : renseigne DROPBOX_APP_KEY, DROPBOX_APP_SECRET et DROPBOX_REFRESH_TOKEN dans les variables d'environnement, puis redémarre le serveur.",
+    });
+  }
+  try {
+    const state = await sendStateToDropbox({ automatic: false, force: true });
+    res.setHeader("Cache-Control", "no-store");
+    res.json({ ok: true, state });
+  } catch (err) {
+    console.error("[dropbox state backup]", err.userMessage || err.message);
+    res.status(Number.isFinite(err?.statusCode) ? err.statusCode : 502).json({
+      error: err.userMessage || err.message,
+    });
+  }
+});
+
 // Envoie l'archive d'un contenu prêt sur Dropbox (bouton « Envoyer sur Dropbox »).
+// Met aussi à jour la sauvegarde d'état complète (comptes, dossiers, médias).
 app.post("/api/contents/:id/dropbox", async (req, res) => {
   const { id } = req.params;
   if (!UUID_RE.test(id)) {
@@ -1088,8 +1574,26 @@ app.post("/api/contents/:id/dropbox", async (req, res) => {
   }
   try {
     const dropbox = await sendContentToDropbox(id, { automatic: false });
+    let state = null;
+    let stateWarning = null;
+    if (isAdminUser(req.user)) {
+      try {
+        state = await sendStateToDropbox({ automatic: false });
+        if (state?.warnings?.length) stateWarning = state.warnings.join(" ");
+      } catch (err) {
+        stateWarning = err.userMessage || err.message;
+      }
+    } else {
+      // Un non-admin ne doit jamais recevoir les avertissements globaux
+      // (ils contiennent les titres des médias des autres comptes).
+      try {
+        await sendStateToDropbox({ automatic: true });
+      } catch (err) {
+        console.warn("[dropbox state]", err.userMessage || err.message);
+      }
+    }
     res.setHeader("Cache-Control", "no-store");
-    res.json({ ok: true, dropbox });
+    res.json({ ok: true, dropbox, state, stateWarning });
   } catch (err) {
     console.error(`[dropbox ${id}]`, err.userMessage || err.message);
     res
@@ -1144,7 +1648,9 @@ app.post("/api/contents/import", requireTiktok, (req, res) => {
       return res.status(400).json({ error: "Aucune archive reçue (champ « archive »)." });
     }
     try {
-      const result = await importBackupArchive(file.buffer, null, req.user.username);
+      const result = await importBackupArchive(file.buffer, null, req.user.username, {
+        allowOtherOwners: isAdminUser(req.user),
+      });
       for (const item of result.imported) {
         forgetDeletedPrefix(`${item.id}-seg_`);
       }
