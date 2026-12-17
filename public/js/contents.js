@@ -178,10 +178,10 @@
     }
     if (canPlay) {
       actions.push(
-        `<a class="btn secondary btn-sm" href="${escapeHtml(item.playerUrl)}" target="_blank" rel="noopener">${ICON.play}<span>Lire</span></a>`
+        `<a class="btn secondary btn-sm" href="${escapeHtml(item.publicPlayerUrl || item.playerUrl)}" target="_blank" rel="noopener">${ICON.play}<span>Lire</span></a>`
       );
       actions.push(
-        `<button type="button" class="btn ghost btn-sm" data-action="copy">${ICON.link}<span>Copier le lien</span></button>`
+        `<button type="button" class="btn ghost btn-sm" data-action="copy">${ICON.link}<span>Copier le lien public</span></button>`
       );
       if (item.m3u8Direct) {
         actions.push(
@@ -404,11 +404,14 @@
   }
 
   async function copyLink(item) {
-    if (!item.playerUrl) return;
-    const url = new URL(item.playerUrl, window.location.origin).href;
+    if (!item.publicPlayerUrl) {
+      toast("Ce média n'a pas encore de lien public de lecture.", "error");
+      return;
+    }
+    const url = new URL(item.publicPlayerUrl, window.location.origin).href;
     try {
       await copyText(url);
-      toast("Lien copié dans le presse-papiers.", "ok");
+      toast("Lien public copié (lecture sans compte).", "ok");
     } catch {
       toast("Impossible de copier le lien.", "error");
     }

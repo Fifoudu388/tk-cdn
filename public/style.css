@@ -3458,6 +3458,48 @@ body.login-page {
   flex: 1 1 100%;
 }
 
+.media-public-link {
+  margin-top: 1rem;
+  padding: 0.7rem 0.75rem;
+  border-radius: 11px;
+  border: 1px solid var(--border);
+  background: rgba(255, 255, 255, 0.025);
+}
+
+.media-public-link > label {
+  display: block;
+  margin-bottom: 0.4rem;
+  font-size: 0.7rem;
+  font-weight: 600;
+  letter-spacing: 0.07em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+
+.media-public-link-row {
+  display: flex;
+  gap: 0.45rem;
+  align-items: center;
+}
+
+.media-public-link-row input {
+  flex: 1 1 auto;
+  min-width: 0;
+  border-radius: 9px;
+  border: 1px solid var(--border-strong);
+  background: rgba(255, 255, 255, 0.035);
+  color: var(--text);
+  font: inherit;
+  font-size: 0.8rem;
+  padding: 0.48rem 0.6rem;
+}
+
+.media-public-link .muted {
+  margin: 0.45rem 0 0;
+  font-size: 0.74rem;
+  line-height: 1.45;
+}
+
 .media-meta-folder strong {
   flex: 1 1 auto;
   min-width: 0;

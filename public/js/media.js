@@ -481,7 +481,7 @@
             isTrash
               ? `<button type="button" class="btn ghost btn-sm media-restore-btn" data-action="restore-item">${ICON.restore}<span>Restaurer</span></button>`
               : playable
-                ? `<button type="button" class="media-icon-btn media-share-btn" data-action="share-item" title="Copier le lien du player" aria-label="Copier le lien du player">${ICON.share}</button>`
+                ? `<button type="button" class="media-icon-btn media-share-btn" data-action="share-item" title="Copier le lien public de lecture" aria-label="Copier le lien public de lecture">${ICON.share}</button>`
                 : ""
           }
           <button type="button" class="media-kebab" data-action="item-menu" aria-label="Actions pour ${escapeHtml(item.name)}" title="Actions">${ICON.more}</button>
@@ -808,6 +808,18 @@
             <button type="button" class="btn ghost btn-sm" data-action="move">${ICON.move}<span>Déplacer</span></button>
           </div>
         </div>
+        ${
+          playable && item.publicPlayerUrl
+            ? `<div class="media-public-link">
+                 <label for="mediaPublicLinkInput">Lien public (lecture sans compte)</label>
+                 <div class="media-public-link-row">
+                   <input id="mediaPublicLinkInput" type="text" readonly value="${escapeHtml(item.publicPlayerUrl)}" aria-label="Lien public de lecture" />
+                   <button type="button" class="btn ghost btn-sm" data-action="copy-link">${ICON.link}<span>Copier</span></button>
+                 </div>
+                 <p class="muted">Toute personne avec ce lien peut regarder la vidéo. Le reste du site reste privé. Le lien reste le même après une restauration Dropbox.</p>
+               </div>`
+            : ""
+        }
         <div class="media-form-actions">
           <span class="muted">Les modifications sont visibles dans tous les onglets.</span>
           <button type="submit" class="btn primary btn-sm" id="mediaInfoSave">Enregistrer</button>
@@ -878,7 +890,7 @@
           }
           ${
             playable
-              ? `<button type="button" class="btn secondary btn-sm" data-action="copy-link">${ICON.link}<span>Copier le lien</span></button>`
+              ? `<button type="button" class="btn secondary btn-sm" data-action="copy-link">${ICON.link}<span>Copier le lien public</span></button>`
               : ""
           }
           ${
@@ -910,7 +922,7 @@
           ${
             playable
               ? `<div class="media-detail-links">
-                   <a class="btn ghost btn-sm" href="${escapeHtml(item.playerUrl)}" target="_blank" rel="noopener">${ICON.external}<span>Ouvrir dans un onglet</span></a>
+                   <a class="btn ghost btn-sm" href="${escapeHtml(item.publicPlayerUrl || item.playerUrl)}" target="_blank" rel="noopener">${ICON.external}<span>Ouvrir dans un onglet</span></a>
                    ${playing ? `<span class="muted">Lecture en cours dans le player.</span>` : `<span class="muted">Clique sur la vignette pour lire la vidéo.</span>`}
                  </div>`
               : ""
@@ -1015,14 +1027,14 @@
   }
 
   async function copyPlayerLink(item) {
-    if (!item?.playerUrl) {
-      toast("Ce média n'a pas encore de lien de lecture.", "error");
+    if (!item?.publicPlayerUrl) {
+      toast("Ce média n'a pas encore de lien public de lecture.", "error");
       return;
     }
-    const url = new URL(item.playerUrl, window.location.origin).href;
+    const url = new URL(item.publicPlayerUrl, window.location.origin).href;
     try {
       await copyText(url);
-      toast("Lien du player copié dans le presse-papiers.", "ok");
+      toast("Lien public copié (lecture sans compte).", "ok");
     } catch {
       toast("Impossible de copier le lien.", "error");
     }
@@ -1275,7 +1287,7 @@
         onClick: () => playItem(item),
       });
       entries.push({
-        label: "Copier le lien du player",
+        label: "Copier le lien public",
         icon: ICON.link,
         onClick: () => copyPlayerLink(item),
       });

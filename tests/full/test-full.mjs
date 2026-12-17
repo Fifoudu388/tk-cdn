@@ -165,7 +165,12 @@ function makeClient(base) {
       let data;
       if (contentType.includes("application/json")) {
         data = await res.json().catch(() => null);
-      } else if (contentType.startsWith("image/") || contentType.includes("application/zip")) {
+      } else if (
+        contentType.startsWith("image/") ||
+        contentType.includes("application/zip") ||
+        contentType.startsWith("video/mp2t") ||
+        contentType.startsWith("application/octet-stream")
+      ) {
         data = Buffer.from(await res.arrayBuffer());
       } else {
         data = await res.text();
@@ -259,6 +264,7 @@ function mediaSnapshot(payload) {
         trashedAt: item.trashedAt || null,
         status: item.status,
         playerUrl: item.playerUrl || null,
+        publicPlayerUrl: item.publicPlayerUrl || null,
         segmentsTotal: item.segmentsTotal || 0,
         coverUrl: item.coverUrl ? item.coverUrl.replace(/\?v=\d+/, "?v=*") : null,
         coverMissing: Boolean(item.coverMissing),
@@ -281,6 +287,7 @@ function contentsSnapshot(payload) {
       segmentsTotal: content.segmentsTotal || 0,
       segments: (content.segments || []).map((segment) => segment.name),
       playerUrl: content.playerUrl || null,
+      publicPlayerUrl: content.publicPlayerUrl || null,
       archivable: Boolean(content.archivable),
       dropbox: content.dropbox
         ? {
@@ -373,6 +380,118 @@ try {
   const serieFolder = mediaState.data.folders.find((folder) => folder.name === "Série");
   check(Boolean(filmFolder && serieFolder), "Dossiers par défaut Film et Série présents");
   eq(initialItems.find((item) => item.id === idA).coverUrl, null, "Aucune couverture initialement");
+  const initialItemA = initialItems.find((item) => item.id === idA);
+  const initialItemB = initialItems.find((item) => item.id === idB);
+  const publicLinkA = initialItemA?.publicPlayerUrl || "";
+  const publicLinkB = initialItemB?.publicPlayerUrl || "";
+  const tokenA = new URL(publicLinkA || "http://x/", "http://x").searchParams.get("t") || "";
+  const tokenB = new URL(publicLinkB || "http://x/", "http://x").searchParams.get("t") || "";
+  check(
+    publicLinkA.startsWith(`/player.html?job=${idA}&t=`) && /^[A-Za-z0-9_-]{24,64}$/.test(tokenA),
+    "Média A : lien public stable avec jeton non devinable"
+  );
+  check(
+    publicLinkB.startsWith(`/player.html?job=${idB}&t=`) && /^[A-Za-z0-9_-]{24,64}$/.test(tokenB) && tokenA !== tokenB,
+    "Média B : jeton public distinct de celui de A"
+  );
+  const contentsInitial = await admin1.request("GET", "/api/contents");
+  eq(
+    contentsInitial.data.contents.find((content) => content.id === idA)?.publicPlayerUrl,
+    publicLinkA,
+    "Onglet Contenus : même lien public que dans Médias"
+  );
+
+  console.log("2b. Lecteur public : accès sans compte limité au média partagé");
+  const publicPageA = await anon.request("GET", `/player.html?job=${idA}&t=${encodeURIComponent(tokenA)}`);
+  check(
+    publicPageA.status === 200 && String(publicPageA.data).includes("/js/player.js"),
+    "Page du player public accessible sans session (HTTP 200)"
+  );
+  eq((await anon.request("GET", "/js/player.js")).status, 200, "Script du player accessible sans session");
+  eq((await anon.request("GET", "/vendor/hls.min.js")).status, 200, "hls.js accessible sans session");
+  const publicPlaylistA = await anon.request(
+    "GET",
+    `/api/public/player/${idA}/master.m3u8?t=${encodeURIComponent(tokenA)}`
+  );
+  const publicPlaylistTextA = String(publicPlaylistA.data);
+  check(
+    publicPlaylistA.status === 200 &&
+      publicPlaylistTextA.includes(`/api/public/player/${idA}/key?t=${encodeURIComponent(tokenA)}`),
+    "Playlist publique A servie sans session avec clé publique"
+  );
+  const publicSegmentMatchA = /\/api\/public\/player\/[0-9a-f-]+\/seg_\d+\.ts\?t=[A-Za-z0-9_-]+/.exec(
+    publicPlaylistTextA
+  );
+  check(Boolean(publicSegmentMatchA), "Playlist publique A contient les URLs de segments via tk-cdn");
+  const publicSegmentA = publicSegmentMatchA
+    ? await anon.request("GET", publicSegmentMatchA[0])
+    : { status: 0 };
+  check(
+    publicSegmentA.status === 200 && Buffer.isBuffer(publicSegmentA.data) && publicSegmentA.data.length > 100,
+    "Segment public A servi sans session (extraction TS)"
+  );
+  const publicKeyA = await anon.request(
+    "GET",
+    `/api/public/player/${idA}/key?t=${encodeURIComponent(tokenA)}`
+  );
+  check(
+    publicKeyA.status === 200 && Buffer.isBuffer(publicKeyA.data) && publicKeyA.data.length === 16,
+    "Clé AES publique A servie sans session"
+  );
+  const publicPlaylistB = await anon.request(
+    "GET",
+    `/api/public/player/${idB}/master.m3u8?t=${encodeURIComponent(tokenB)}`
+  );
+  eq(publicPlaylistB.status, 200, "Playlist publique B servie sans session avec son jeton");
+  eq(
+    (await anon.request("GET", `/api/public/player/${idA}/master.m3u8`)).status,
+    401,
+    "Playlist publique sans jeton refusée (401)"
+  );
+  eq(
+    (await anon.request("GET", `/api/public/player/${idA}/key`)).status,
+    401,
+    "Clé publique sans jeton refusée (401)"
+  );
+  eq(
+    (await anon.request("GET", `/api/public/player/${idA}/master.m3u8?t=${encodeURIComponent(tokenA)}x`)).status,
+    403,
+    "Playlist publique avec jeton faux refusée (403)"
+  );
+  eq(
+    (await anon.request("GET", `/api/public/player/${idA}/master.m3u8?t=${encodeURIComponent(tokenB)}`)).status,
+    403,
+    "Playlist A avec le jeton de B refusée (403)"
+  );
+  eq(
+    (await anon.request("GET", `/api/public/player/${idB}/master.m3u8?t=${encodeURIComponent(tokenA)}`)).status,
+    403,
+    "Playlist B avec le jeton de A refusée (403)"
+  );
+  eq(
+    (await anon.request("GET", `/api/public/player/${idA}/key?t=${encodeURIComponent(tokenB)}`)).status,
+    403,
+    "Clé A avec le jeton de B refusée (403)"
+  );
+  const segmentPathA = publicSegmentMatchA ? publicSegmentMatchA[0].split("?")[0] : "/api/public/player/x/seg_00000.ts";
+  eq(
+    (await anon.request("GET", segmentPathA)).status,
+    401,
+    "Segment public sans jeton refusé (401)"
+  );
+  eq(
+    (await anon.request("GET", `${segmentPathA}?t=${encodeURIComponent(tokenB)}`)).status,
+    403,
+    "Segment A avec le jeton de B refusé (403)"
+  );
+  eq((await anon.request("GET", `/api/media?t=${encodeURIComponent(tokenA)}`)).status, 401, "Jeton public : /api/media reste privé (401)");
+  eq((await anon.request("GET", `/api/contents?t=${encodeURIComponent(tokenA)}`)).status, 401, "Jeton public : /api/contents reste privé (401)");
+  eq((await anon.request("GET", `/api/jobs/${idA}?t=${encodeURIComponent(tokenA)}`)).status, 401, "Jeton public : /api/jobs reste privé (401)");
+  eq((await anon.request("GET", `/api/status?t=${encodeURIComponent(tokenA)}`)).status, 401, "Jeton public : /api/status reste privé (401)");
+  eq((await anon.request("GET", `/api/library?t=${encodeURIComponent(tokenA)}`)).status, 401, "Jeton public : /api/library reste privé (401)");
+  eq((await anon.request("GET", `/hls/${idA}/master.m3u8`)).status, 401, "Playlist privée /hls sans session refusée (401)");
+  eq((await anon.request("GET", `/key/${idA}?k=${encodeURIComponent(tokenA)}`)).status, 401, "Clé privée /key sans session refusée (401)");
+  eq((await anon.request("GET", `/api/config?t=${encodeURIComponent(tokenA)}`)).status, 401, "Jeton public : /api/config reste privé (401)");
 
   console.log("3. Dossiers, sous-dossiers, renommage, déplacement, corbeille");
   let res = await admin1.request("POST", "/api/media/folders", { json: { name: "Placés", parentId: filmFolder.id } });
@@ -485,6 +604,21 @@ try {
   check(res.status === 200 && res.data.ok, "Couverture de B envoyée sur TikTok");
   res = await admin1.request("POST", `/api/media/${idB}/trash`);
   eq(res.status, 200, "B placée dans la corbeille");
+  eq(
+    (await anon.request("GET", `/api/public/player/${idB}/master.m3u8?t=${encodeURIComponent(tokenB)}`)).status,
+    404,
+    "Média B à la corbeille : playlist publique refusée (404)"
+  );
+  eq(
+    (await anon.request("GET", `/api/public/player/${idB}/key?t=${encodeURIComponent(tokenB)}`)).status,
+    404,
+    "Média B à la corbeille : clé publique refusée (404)"
+  );
+  eq(
+    (await anon.request("GET", `/api/public/player/${idA}/master.m3u8?t=${encodeURIComponent(tokenA)}`)).status,
+    200,
+    "Média A hors corbeille : lecture publique toujours disponible"
+  );
   const coverB = await admin1.request("GET", `/api/media/${idB}/cover`);
   check(coverB.status === 200 && coverB.data.length > 100, "Couverture de B toujours accessible dans la corbeille");
   const coverBBytes = coverB.data;
@@ -525,6 +659,16 @@ try {
   const coverBRaw = stateMedia.users[ADMIN_USER].items[idB].cover;
   check(typeof coverARaw?.webUri === "string" && coverARaw.webUri.length > 0, "Média A sauvegardé avec référence TikTok (web_uri)");
   check(typeof coverBRaw?.webUri === "string" && coverBRaw.webUri.length > 0, "Média B sauvegardée avec référence TikTok (web_uri)");
+  eq(
+    stateMedia.users[ADMIN_USER].items[idA]?.publicToken,
+    tokenA,
+    "Jeton public A inclus dans la sauvegarde d'état Dropbox"
+  );
+  eq(
+    stateMedia.users[ADMIN_USER].items[idB]?.publicToken,
+    tokenB,
+    "Jeton public B inclus dans la sauvegarde d'état Dropbox"
+  );
   const stateJobs = JSON.parse(zipMap.get(`jobs/${idA}.json`).toString("utf8"));
   check(stateJobs.dropbox?.status === "sent", "Données de job A sauvegardées avec état « déjà envoyé »");
   check(Boolean(stateUsers.users.find((u) => u.username === BOB_USER)?.passwordHash), "Hash de bob présent dans la sauvegarde");
@@ -626,6 +770,41 @@ try {
     Boolean(itemB2?.trashedAt) && itemB2?.folderPath?.some((folder) => folder.name === "À revoir"),
     "Média B restaurée dans la corbeille avec son dossier d'origine"
   );
+  eq(itemA2?.publicPlayerUrl, `/player.html?job=${idA}&t=${tokenA}`, "Lien public A identique après restauration Dropbox");
+  eq(itemB2?.publicPlayerUrl, `/player.html?job=${idB}&t=${tokenB}`, "Lien public B identique après restauration Dropbox");
+  const anon2 = makeClient(server2.base);
+  const restoredPublicPlaylist = await anon2.request(
+    "GET",
+    `/api/public/player/${idA}/master.m3u8?t=${encodeURIComponent(tokenA)}`
+  );
+  check(
+    restoredPublicPlaylist.status === 200 &&
+      String(restoredPublicPlaylist.data).includes(`/api/public/player/${idA}/`),
+    "Après restauration : playlist publique A fonctionne sans session"
+  );
+  const restoredPublicKey = await anon2.request(
+    "GET",
+    `/api/public/player/${idA}/key?t=${encodeURIComponent(tokenA)}`
+  );
+  check(
+    restoredPublicKey.status === 200 && Buffer.isBuffer(restoredPublicKey.data) && restoredPublicKey.data.length === 16,
+    "Après restauration : clé publique A fonctionne sans session"
+  );
+  const restoredSegmentMatch = /\/api\/public\/player\/[0-9a-f-]+\/seg_\d+\.ts\?t=[A-Za-z0-9_-]+/.exec(
+    String(restoredPublicPlaylist.data)
+  );
+  const restoredSegment = restoredSegmentMatch
+    ? await anon2.request("GET", restoredSegmentMatch[0])
+    : { status: 0 };
+  check(
+    restoredSegment.status === 200 && Buffer.isBuffer(restoredSegment.data) && restoredSegment.data.length > 100,
+    "Après restauration : segment public A fonctionne sans session"
+  );
+  eq(
+    (await anon2.request("GET", `/api/public/player/${idB}/master.m3u8?t=${encodeURIComponent(tokenB)}`)).status,
+    404,
+    "Après restauration : média B à la corbeille, lien public refusé (404)"
+  );
 
   const bob2Media = (await bob2.request("GET", "/api/media")).data;
   const bobSnap2 = mediaSnapshot(bob2Media);
@@ -686,6 +865,29 @@ try {
   check(coverAfterReupload.status === 200 && coverAfterReupload.data.length > 100, "Couverture A de nouveau disponible après réenvoi");
   const mediaAfterReupload = (await admin3.request("GET", "/api/media")).data;
   check(mediaAfterReupload.items.find((item) => item.id === idA)?.coverMissing === false, "Fiche A : couverture de nouveau marquée disponible");
+
+  console.log("7b. Suppression d'un média : son lien public ne sert plus");
+  const anon3 = makeClient(server3.base);
+  eq(
+    (await anon3.request("GET", `/api/public/player/${idA}/master.m3u8?t=${encodeURIComponent(tokenA)}`)).status,
+    200,
+    "Serveur 3 : playlist publique A fonctionne avant suppression"
+  );
+  res = await admin3.request("DELETE", `/api/contents/${idA}`);
+  check(res.status === 200 && res.data.ok, "Suppression de A réussie");
+  const deletedPlaylistA = await anon3.request(
+    "GET",
+    `/api/public/player/${idA}/master.m3u8?t=${encodeURIComponent(tokenA)}`
+  );
+  check(
+    [403, 404].includes(deletedPlaylistA.status),
+    "Média supprimé : playlist publique refusée"
+  );
+  const deletedKeyA = await anon3.request(
+    "GET",
+    `/api/public/player/${idA}/key?t=${encodeURIComponent(tokenA)}`
+  );
+  check([403, 404].includes(deletedKeyA.status), "Média supprimé : clé publique refusée");
 
   console.log("8. Vérification finale des journaux et du stockage local");
   const allLogs = [...mongooseLogs(mock.logs), ...serverLogs].join("\n");

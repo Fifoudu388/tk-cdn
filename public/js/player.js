@@ -38,31 +38,57 @@ async function ensureServiceWorker() {
 }
 
 async function main() {
-  const job = new URLSearchParams(window.location.search).get("job");
+  const params = new URLSearchParams(window.location.search);
+  const job = params.get("job");
+  const shareToken = params.get("t") || "";
   if (!job) return fail("Identifiant de vidéo manquant.");
 
-  try {
-    await ensureServiceWorker();
-  } catch (err) {
-    return fail(err.message);
+  const isPublic = Boolean(shareToken);
+  if (isPublic) {
+    // Lien de partage : pas de retour vers l'espace privé, pas de service worker
+    // nécessaire (les segments publics sont servis décodés par tk-cdn).
+    const backLink = document.querySelector(".back-link");
+    if (backLink) backLink.hidden = true;
+  } else {
+    try {
+      await ensureServiceWorker();
+    } catch (err) {
+      return fail(err.message);
+    }
   }
 
   if (!window.Hls || !Hls.isSupported()) {
     return fail("hls.js n'est pas disponible ou n'est pas supporté par ce navigateur.");
   }
 
-  // Vérifie la playlist avant hls.js pour afficher une erreur claire (cookie expiré, contenu supprimé).
+  const basePath = isPublic
+    ? `/api/public/player/${encodeURIComponent(job)}`
+    : `/hls/${encodeURIComponent(job)}`;
+  const query = isPublic ? `?t=${encodeURIComponent(shareToken)}` : "";
+  const manifestUrl = `${basePath}/master.m3u8${query}`;
+
+  // Vérifie la playlist avant hls.js pour afficher une erreur claire (lien
+  // public invalide, contenu en corbeille/supprimé, session expirée).
   try {
-    const response = await fetch(`/hls/${encodeURIComponent(job)}/master.m3u8`, {
-      cache: "no-store",
-    });
+    const response = await fetch(manifestUrl, { cache: "no-store" });
     if (!response.ok) {
       const text = await response.text().catch(() => "");
       if (response.status === 401) {
-        return fail("Session expirée ou connexion requise. Retourne à l'accueil pour te reconnecter.");
+        return fail(
+          isPublic
+            ? "Lien public incomplet : le jeton de partage est manquant."
+            : "Connexion requise, ou lien public incomplet (jeton de partage manquant). Retourne à l'accueil pour te connecter."
+        );
+      }
+      if (response.status === 403) {
+        return fail("Lien public invalide : ce jeton ne correspond pas à cette vidéo.");
       }
       if (response.status === 404) {
-        return fail("Vidéo introuvable : ce contenu a peut-être été supprimé.");
+        return fail(
+          isPublic
+            ? "Vidéo introuvable ou retirée (supprimée ou dans la corbeille)."
+            : "Vidéo introuvable : ce contenu a peut-être été supprimé."
+        );
       }
       return fail(
         text && text.length < 400
@@ -79,7 +105,9 @@ async function main() {
     if (!data.fatal) return;
     if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
       fail(
-        "Erreur réseau pendant la lecture : vérifie la connexion, ou que la session TikTok est encore valide."
+        isPublic
+          ? "Erreur réseau pendant la lecture : vérifie la connexion puis recharge la page."
+          : "Erreur réseau pendant la lecture : vérifie la connexion, ou que la session TikTok est encore valide."
       );
     } else if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
       fail("Lecture impossible : le navigateur ne peut pas décoder cette vidéo.");
@@ -89,7 +117,7 @@ async function main() {
   });
   hls.on(Hls.Events.MANIFEST_PARSED, () => hideOverlay());
 
-  hls.loadSource(`/hls/${encodeURIComponent(job)}/master.m3u8`);
+  hls.loadSource(manifestUrl);
   hls.attachMedia(video);
 }
 

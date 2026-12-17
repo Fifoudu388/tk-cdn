@@ -46,8 +46,10 @@ import {
   COVER_IMAGE_RE,
   createFolder,
   deleteFolder,
+  ensureItemPublicToken,
   ensureUserSpace,
   exportMediaStore,
+  findPublicMediaAccess,
   getMediaState,
   importMediaStore,
   legacyCoverFilePath,
@@ -232,13 +234,26 @@ app.post("/api/auth/register", (req, res) => {
 });
 
 // Tout le reste exige une session valide : pages, API, flux HLS et clé AES.
-const PUBLIC_STATIC_PATHS = new Set(["/login", "/style.css", "/sw.js", "/js/png-payload.js"]);
+// Seul le lecteur public (page + scripts nécessaires) et les routes
+// /api/public/player/... (protégées par le jeton de partage du média) sont
+// accessibles sans session.
+const PUBLIC_STATIC_PATHS = new Set([
+  "/login",
+  "/style.css",
+  "/sw.js",
+  "/js/png-payload.js",
+  "/player.html",
+  "/js/player.js",
+  "/vendor/hls.min.js",
+]);
 
 app.use((req, res, next) => {
   if (req.method === "GET" && PUBLIC_STATIC_PATHS.has(req.path)) return next();
   if (req.method === "GET" && req.path === "/login.html") return res.redirect(302, "/login");
   // Lien m3u8 direct : pas de cookie exigé, le jeton signé est vérifié par la route.
   if (req.method === "GET" && req.path.startsWith("/hls-direct/")) return next();
+  // Lecteur public : le jeton de partage est vérifié par chaque route.
+  if (req.method === "GET" && req.path.startsWith("/api/public/player/")) return next();
   const user = getSessionUser(req);
   if (user) {
     req.user = user;
@@ -429,6 +444,7 @@ function contentFromJob(job, libraryByJob = new Map()) {
       fs.existsSync(path.join(config.outputsDir, job.id, "enc.key")),
     resumable: isJobResumable(job),
     dropbox: publicDropboxState(job),
+    publicPlayerUrl: null,
   };
 }
 
@@ -479,6 +495,7 @@ function contentFromLibrary(id, images) {
     archivable: false,
     resumable: false,
     dropbox: null,
+    publicPlayerUrl: null,
   };
 }
 
@@ -522,6 +539,14 @@ async function collectContents(user) {
     const content = contentFromJob(job, libraryByJob);
     // Bouton « Copier le lien m3u8 » : admin uniquement, jamais envoyé aux users.
     if (isAdmin && content.archivable) content.m3u8Direct = true;
+    if (content.origin === "local" && content.status === "done" && content.playerUrl) {
+      try {
+        const token = ensureItemPublicToken(user.username, content.id);
+        content.publicPlayerUrl = `/player.html?job=${encodeURIComponent(content.id)}&t=${encodeURIComponent(token)}`;
+      } catch (err) {
+        console.warn(`[media ${content.id}] jeton public :`, err.message);
+      }
+    }
     return content;
   });
   for (const [id, images] of libraryByJob) {
@@ -2075,6 +2100,123 @@ app.get("/key/:jobId", (req, res) => {
   res.setHeader("Content-Type", "application/octet-stream");
   res.setHeader("Cache-Control", "no-store");
   res.sendFile(keyPath);
+});
+
+// ---------- Lecteur public (jeton de partage par média, sans cookie) ----------
+
+// Un jeton n'ouvre que CE média, jamais un autre. Sans jeton : 401 ; jeton
+// faux ou d'un autre média : 403 ; média retiré, supprimé ou à la corbeille :
+// 404. Aucun jeton n'est écrit dans les logs.
+function checkPublicPlayerAccess(req, res, rawJobId) {
+  const jobId = String(rawJobId || "").toLowerCase();
+  if (!UUID_RE.test(jobId)) {
+    res.status(404).type("text/plain").send("Média introuvable ou retiré.");
+    return null;
+  }
+  const token = typeof req.query.t === "string" ? req.query.t.trim() : "";
+  if (!token) {
+    res.status(401).type("text/plain").send("Lien public incomplet : jeton de partage manquant.");
+    return null;
+  }
+  const access = findPublicMediaAccess(jobId, token);
+  if (access.status === "trashed") {
+    res.status(404).type("text/plain").send("Ce média n'est plus disponible (corbeille).");
+    return null;
+  }
+  if (access.status !== "ok") {
+    res.status(403).type("text/plain").send("Lien public invalide ou média retiré.");
+    return null;
+  }
+  const job = getJob(jobId);
+  if (!job || !ownsJob(job, { username: access.username })) {
+    res.status(404).type("text/plain").send("Vidéo introuvable ou retirée.");
+    return null;
+  }
+  if (job.status !== "done" || !Array.isArray(job.segments) || job.segments.length === 0) {
+    res.status(404).type("text/plain").send("Cette vidéo n'est pas prête à être lue.");
+    return null;
+  }
+  return { job, jobId, token };
+}
+
+// Playlist publique : les segments et la clé pointent vers tk-cdn avec le
+// jeton du média (le visiteur n'a pas de session et ne peut rien ouvrir d'autre).
+app.get("/api/public/player/:jobId/master.m3u8", async (req, res) => {
+  const access = checkPublicPlayerAccess(req, res, req.params.jobId);
+  if (!access) return;
+  const { job, jobId, token } = access;
+  const jobDir = path.join(config.outputsDir, jobId);
+  const playlistPath = path.join(jobDir, "master.m3u8");
+  if (!fs.existsSync(playlistPath) || !fs.existsSync(path.join(jobDir, "enc.key"))) {
+    return res.status(404).type("text/plain").send("Vidéo introuvable ou retirée.");
+  }
+
+  try {
+    const query = encodeURIComponent(token);
+    let playlist = await fsp.readFile(playlistPath, "utf8");
+    for (const segment of job.segments) {
+      if (!segment?.segment) continue;
+      const segmentUrl = `/api/public/player/${jobId}/${encodeURIComponent(segment.segment)}?t=${query}`;
+      playlist = playlist.split(segment.segment).join(segmentUrl);
+    }
+    playlist = playlist.replace(
+      /(#EXT-X-KEY:[^\n]*URI=")[^"]*(")/,
+      (_, before, after) => `${before}/api/public/player/${jobId}/key?t=${query}${after}`
+    );
+    res.setHeader("Content-Type", "application/vnd.apple.mpegurl");
+    res.setHeader("Cache-Control", "no-store");
+    res.send(playlist);
+  } catch {
+    console.error(`[public player ${jobId}] playlist indisponible`);
+    res.status(502).type("text/plain").send("Impossible de préparer la playlist.");
+  }
+});
+
+// Clé AES publique : uniquement avec le jeton de partage de ce média.
+app.get("/api/public/player/:jobId/key", (req, res) => {
+  const access = checkPublicPlayerAccess(req, res, req.params.jobId);
+  if (!access) return;
+  if (!access.job.token) {
+    return res.status(404).type("text/plain").send("Vidéo introuvable ou retirée.");
+  }
+  const keyPath = path.join(config.outputsDir, access.jobId, "enc.key");
+  if (!fs.existsSync(keyPath)) {
+    return res.status(404).type("text/plain").send("Vidéo introuvable ou retirée.");
+  }
+  res.setHeader("Content-Type", "application/octet-stream");
+  res.setHeader("Cache-Control", "no-store");
+  res.sendFile(keyPath);
+});
+
+// Segments publics : récupère le PNG TikTok, extrait le .ts et le sert.
+app.get("/api/public/player/:jobId/:file", async (req, res) => {
+  const access = checkPublicPlayerAccess(req, res, req.params.jobId);
+  if (!access) return;
+  const { job, jobId } = access;
+  const { file } = req.params;
+  const entry = Array.isArray(job.segments)
+    ? job.segments.find((segment) => segment.segment === file)
+    : null;
+  if (!entry?.webUri) {
+    return res.status(404).type("text/plain").send("Segment introuvable.");
+  }
+
+  try {
+    const urls = await resolveImageUrls([entry.webUri]);
+    const cdnUrl = urls.get(entry.webUri);
+    if (!cdnUrl) return res.status(502).type("text/plain").send("Segment indisponible.");
+    const upstream = await fetch(cdnUrl, { signal: AbortSignal.timeout(30_000) });
+    if (!upstream.ok) return res.status(502).type("text/plain").send("Segment indisponible.");
+    const bytes = Buffer.from(await upstream.arrayBuffer());
+    const payload = await extractSegment(bytes);
+    res.setHeader("Content-Type", "video/mp2t");
+    res.setHeader("Content-Length", String(payload.length));
+    res.setHeader("Cache-Control", "no-store");
+    res.send(payload);
+  } catch {
+    console.error(`[public player ${jobId}] segment indisponible`);
+    res.status(502).type("text/plain").send("Segment indisponible.");
+  }
 });
 
 // Gestion des erreurs (dont celles de multer).
