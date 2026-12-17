@@ -39,11 +39,17 @@ async function ensureServiceWorker() {
 
 async function main() {
   const params = new URLSearchParams(window.location.search);
-  const job = params.get("job");
-  const shareToken = params.get("t") || "";
+  // Mode public : le serveur Injecte un jeton de lecture éphémère lié à l'IP
+  // du visiteur à chaque ouverture de la page (le jeton stable du lien de
+  // partage n'est jamais utilisé pour lire la playlist).
+  const publicPlay =
+    window.TK_PUBLIC_PLAY && typeof window.TK_PUBLIC_PLAY === "object"
+      ? window.TK_PUBLIC_PLAY
+      : null;
+  const isPublic = Boolean(publicPlay?.job && publicPlay?.token);
+  const job = isPublic ? String(publicPlay.job) : params.get("job");
   if (!job) return fail("Identifiant de vidéo manquant.");
 
-  const isPublic = Boolean(shareToken);
   if (isPublic) {
     // Lien de partage : pas de retour vers l'espace privé, pas de service worker
     // nécessaire (les segments publics sont servis décodés par tk-cdn).
@@ -64,7 +70,7 @@ async function main() {
   const basePath = isPublic
     ? `/api/public/player/${encodeURIComponent(job)}`
     : `/hls/${encodeURIComponent(job)}`;
-  const query = isPublic ? `?t=${encodeURIComponent(shareToken)}` : "";
+  const query = isPublic ? `?t=${encodeURIComponent(publicPlay.token)}` : "";
   const manifestUrl = `${basePath}/master.m3u8${query}`;
 
   // Vérifie la playlist avant hls.js pour afficher une erreur claire (lien
@@ -76,12 +82,23 @@ async function main() {
       if (response.status === 401) {
         return fail(
           isPublic
-            ? "Lien public incomplet : le jeton de partage est manquant."
+            ? "Jeton de lecture manquant : recharge la page du player."
             : "Connexion requise, ou lien public incomplet (jeton de partage manquant). Retourne à l'accueil pour te connecter."
         );
       }
       if (response.status === 403) {
-        return fail("Lien public invalide : ce jeton ne correspond pas à cette vidéo.");
+        return fail(
+          text && text.length < 400
+            ? text
+            : "Jeton de lecture refusé (autre appareil, autre connexion ou jeton invalide). Recharge le player."
+        );
+      }
+      if (response.status === 410) {
+        return fail(
+          text && text.length < 400
+            ? text
+            : "Jeton de lecture expiré (4 heures). Recharge le player pour en obtenir un nouveau."
+        );
       }
       if (response.status === 404) {
         return fail(

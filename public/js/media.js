@@ -815,8 +815,9 @@
                  <div class="media-public-link-row">
                    <input id="mediaPublicLinkInput" type="text" readonly value="${escapeHtml(item.publicPlayerUrl)}" aria-label="Lien public de lecture" />
                    <button type="button" class="btn ghost btn-sm" data-action="copy-link">${ICON.link}<span>Copier</span></button>
+                   <button type="button" class="btn ghost btn-sm" data-action="reset-public-link" title="Crée un nouveau lien et invalide l'ancien">${ICON.restore}<span>Réinitialiser</span></button>
                  </div>
-                 <p class="muted">Toute personne avec ce lien peut regarder la vidéo. Le reste du site reste privé. Le lien reste le même après une restauration Dropbox.</p>
+                 <p class="muted">Chaque ouverture du player crée une lecture temporaire liée à l'adresse IP du visiteur, valable 4 h. Le reste du site reste privé. Le lien de partage reste le même après une restauration Dropbox.</p>
                </div>`
             : ""
         }
@@ -1037,6 +1038,27 @@
       toast("Lien public copié (lecture sans compte).", "ok");
     } catch {
       toast("Impossible de copier le lien.", "error");
+    }
+  }
+
+  async function resetPublicLink(item) {
+    if (!item?.id) return;
+    const ok = window.confirm(
+      "Réinitialiser le lien public ? L'ancien lien et les lectures en cours ne fonctionneront plus."
+    );
+    if (!ok) return;
+    try {
+      const response = await fetch(
+        `/api/media/${encodeURIComponent(item.id)}/public-link/reset`,
+        { method: "POST" }
+      );
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(payload.error || `Erreur HTTP ${response.status}`);
+      await load({ silent: true });
+      window.TkContents?.refreshIfLoaded?.();
+      toast("Lien public réinitialisé : l'ancien lien ne fonctionne plus.", "ok");
+    } catch (err) {
+      toast(`Réinitialisation impossible : ${err.message}`, "error");
     }
   }
 
@@ -1290,6 +1312,12 @@
         label: "Copier le lien public",
         icon: ICON.link,
         onClick: () => copyPlayerLink(item),
+      });
+      entries.push({
+        label: "Réinitialiser le lien public",
+        icon: ICON.restore,
+        hint: "Crée un nouveau lien et invalide l'ancien",
+        onClick: () => resetPublicLink(item),
       });
     }
     if (item.m3u8Direct) {
@@ -1947,6 +1975,10 @@
     }
     if (action === "copy-link") {
       if (item) copyPlayerLink(item);
+      return;
+    }
+    if (action === "reset-public-link") {
+      if (item) resetPublicLink(item);
       return;
     }
     if (action === "copy-m3u8") {

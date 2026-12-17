@@ -45,13 +45,17 @@ import {
   clearItemCover,
   COVER_IMAGE_RE,
   createFolder,
+  createPublicPlayToken,
   deleteFolder,
   ensureItemPublicToken,
   ensureUserSpace,
   exportMediaStore,
+  findMediaEntryById,
   findPublicMediaAccess,
   getMediaState,
   importMediaStore,
+  normalizeClientIp,
+  purgeExpiredPublicPlayTokens,
   legacyCoverFilePath,
   makeCoverImageName,
   MediaError,
@@ -62,10 +66,13 @@ import {
   removeLegacyCoverFile,
   removeMediaItemEverywhere,
   renameFolder,
+  resetPublicShareToken,
   restoreItem,
+  revokePublicPlayTokens,
   setItemCover,
   trashItem,
   updateMediaItem,
+  verifyPublicPlayToken,
 } from "./lib/media.js";
 import { resumeJob, startJobFromStream } from "./lib/pipeline.js";
 import { deleteImages, listLibrary, resolveImageUrls, uploadPng } from "./lib/tiktok.js";
@@ -130,6 +137,12 @@ async function cleanStaleUploads() {
 void cleanStaleUploads();
 
 const app = express();
+
+// Railway place un proxy devant l'application. Ce proxy ajoute l'IP réelle du
+// visiteur à la fin de X-Forwarded-For : faire confiance à un seul saut (le
+// proxy Railway) permet de lire cette valeur ajoutée par Railway et d'ignorer
+// ce qu'un client aurait pu écrire lui-même dans l'en-tête.
+app.set("trust proxy", 1);
 
 // Envoi vidéo : le fichier part directement dans le pipeline (lu en flux par
 // FFmpeg), sans être écrit en entier sur disque. Le repli disque n'est fait
@@ -233,9 +246,19 @@ app.post("/api/auth/register", (req, res) => {
   res.status(403).json({ error: "L'inscription publique est désactivée pour le moment." });
 });
 
+// IP du visiteur pour les limites du player public : req.ip tient compte du
+// proxy Railway (un seul saut) et n'accepte pas une valeur forgée par le client.
+function clientIpFromRequest(req) {
+  return (
+    normalizeClientIp(req.ip) ||
+    normalizeClientIp(req.socket?.remoteAddress) ||
+    ""
+  );
+}
+
 // Tout le reste exige une session valide : pages, API, flux HLS et clé AES.
 // Seul le lecteur public (page + scripts nécessaires) et les routes
-// /api/public/player/... (protégées par le jeton de partage du média) sont
+// /api/public/player/... (jetons de lecture éphémères liés à l'IP) sont
 // accessibles sans session.
 const PUBLIC_STATIC_PATHS = new Set([
   "/login",
@@ -268,6 +291,102 @@ app.use((req, res, next) => {
   const wantsHtml = req.method === "GET" && String(req.headers.accept || "").includes("text/html");
   if (wantsHtml) return res.redirect(302, "/login");
   return res.status(401).end("Connexion requise.");
+});
+
+const playerPagePath = path.join(config.publicDir, "player.html");
+
+function escapeHtmlText(value) {
+  return String(value ?? "").replace(/[&<>"']/g, (c) =>
+    ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]
+  );
+}
+
+// Page d'erreur du player public : statut clair, sans cache, sans détail interne.
+function sendPublicPageError(res, status, message) {
+  res.status(status);
+  res.setHeader("Cache-Control", "no-store, max-age=0");
+  res.setHeader("Pragma", "no-cache");
+  res.type("html").send(`<!doctype html>
+<html lang="fr"><head><meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" /><title>Lecture — TK-CDN</title><link rel="stylesheet" href="/style.css" /></head>
+<body class="player-page"><div id="overlay" class="overlay is-error"><div class="overlay-inner"><p>${escapeHtmlText(message)}</p></div></div></body></html>`);
+}
+
+function sendPublicTextError(res, status, message) {
+  res.status(status);
+  res.setHeader("Cache-Control", "no-store, max-age=0");
+  res.setHeader("Pragma", "no-cache");
+  res.type("text/plain").send(message);
+}
+
+// Vérifie le lien de partage stable d'un média et que la vidéo est prête.
+function resolveShareLink(rawJobId, rawToken) {
+  const jobId = String(rawJobId || "").toLowerCase();
+  const token = typeof rawToken === "string" ? rawToken.trim() : "";
+  if (!token) {
+    return { status: 401, message: "Lien public incomplet : jeton de partage manquant." };
+  }
+  if (!UUID_RE.test(jobId)) {
+    return { status: 404, message: "Média introuvable ou retiré." };
+  }
+  const access = findPublicMediaAccess(jobId, token);
+  if (access.status === "trashed") {
+    return { status: 404, message: "Ce média n'est plus disponible (corbeille)." };
+  }
+  if (access.status !== "ok") {
+    return { status: 403, message: "Lien public invalide ou média retiré." };
+  }
+  const job = getJob(jobId);
+  if (!job || !ownsJob(job, { username: access.username })) {
+    return { status: 404, message: "Vidéo introuvable ou retirée." };
+  }
+  if (job.status !== "done" || !Array.isArray(job.segments) || job.segments.length === 0) {
+    return { status: 404, message: "Cette vidéo n'est pas prête à être lue." };
+  }
+  return { status: 200, job, jobId, username: access.username };
+}
+
+// Page du player. Avec le jeton stable du lien de partage, chaque visite crée
+// un nouveau jeton de lecture éphémère lié à l'IP du visiteur (valable 4 h) et
+// l'injecte dans la page. Le jeton stable n'est jamais utilisé pour la lecture.
+app.get("/player.html", async (req, res) => {
+  res.setHeader("Cache-Control", "no-store, max-age=0");
+  res.setHeader("Pragma", "no-cache");
+  const jobParam = typeof req.query.job === "string" ? req.query.job : "";
+  const tokenParam = typeof req.query.t === "string" ? req.query.t.trim() : "";
+  if (tokenParam) {
+    const link = resolveShareLink(jobParam, tokenParam);
+    if (link.status !== 200) return sendPublicPageError(res, link.status, link.message);
+    const ip = clientIpFromRequest(req);
+    const play = createPublicPlayToken(link.jobId, link.username, ip);
+    if (!play) {
+      return sendPublicPageError(res, 403, "Impossible de créer un jeton de lecture pour cette adresse IP.");
+    }
+    try {
+      const html = await fsp.readFile(playerPagePath, "utf8");
+      const playConfig = JSON.stringify({
+        job: link.jobId,
+        token: play.token,
+        expiresAt: play.expiresAt,
+        ttlSeconds: config.publicPlayTtlSeconds,
+      }).replace(/</g, "\\u003c");
+      const injected = html.replace(
+        "<!--TK_PLAY_CONFIG-->",
+        `<script>window.TK_PUBLIC_PLAY = ${playConfig};</script>`
+      );
+      return res.type("html").send(injected);
+    } catch {
+      console.error("[public player] page indisponible");
+      return sendPublicPageError(res, 500, "Impossible d'afficher le lecteur pour le moment.");
+    }
+  }
+  if (jobParam && !getSessionUser(req)) {
+    return sendPublicPageError(
+      res,
+      401,
+      "Connexion requise pour lire cette vidéo. Ouvre le lien public avec son jeton de partage."
+    );
+  }
+  return res.sendFile(playerPagePath);
 });
 
 app.use(express.static(config.publicDir));
@@ -846,6 +965,32 @@ app.post("/api/media/:id/restore", (req, res) => {
     restoreItem(req.user.username, req.params.id);
     res.json({ ok: true, id: req.params.id });
   } catch (err) {
+    res.status(err instanceof MediaError ? err.statusCode : 500).json({ error: err.message });
+  }
+});
+
+// Réinitialise le lien de partage public d'un média : nouveau jeton stable,
+// anciens jetons de lecture éphémères révoqués.
+app.post("/api/media/:id/public-link/reset", (req, res) => {
+  const access = mediaAccess(req, req.params.id);
+  if (access.error) return res.status(access.error[0]).json({ error: access.error[1] });
+  if (!access.job) {
+    return res.status(409).json({
+      error: "Ce contenu n'est pas lisible sur ce serveur : pas de lien public à réinitialiser.",
+    });
+  }
+  try {
+    const id = req.params.id.toLowerCase();
+    const token = resetPublicShareToken(req.user.username, id);
+    res.setHeader("Cache-Control", "no-store");
+    res.json({
+      ok: true,
+      id,
+      publicPlayerUrl: `/player.html?job=${encodeURIComponent(id)}&t=${encodeURIComponent(token)}`,
+      ttlSeconds: config.publicPlayTtlSeconds,
+    });
+  } catch (err) {
+    console.error(`[media ${req.params.id}] réinitialisation du lien public :`, err.message);
     res.status(err instanceof MediaError ? err.statusCode : 500).json({ error: err.message });
   }
 });
@@ -2102,53 +2247,72 @@ app.get("/key/:jobId", (req, res) => {
   res.sendFile(keyPath);
 });
 
-// ---------- Lecteur public (jeton de partage par média, sans cookie) ----------
+// ---------- Lecteur public : jetons de lecture éphémères liés à l'IP ----------
 
-// Un jeton n'ouvre que CE média, jamais un autre. Sans jeton : 401 ; jeton
-// faux ou d'un autre média : 403 ; média retiré, supprimé ou à la corbeille :
-// 404. Aucun jeton n'est écrit dans les logs.
-function checkPublicPlayerAccess(req, res, rawJobId) {
+// La playlist, la clé et les segments n'acceptent QUE les jetons éphémères
+// créés à l'ouverture du player. Le jeton stable du lien de partage n'est
+// jamais accepté ici. Sans jeton : 401 ; jeton faux, d'un autre média ou lié à
+// une autre IP : 403 ; jeton expiré (4 h) : 410 ; média retiré ou en corbeille :
+// 404. Aucun jeton n'est écrit dans les logs. Toutes les réponses sont sans cache.
+function checkPublicPlayback(req, res, rawJobId) {
   const jobId = String(rawJobId || "").toLowerCase();
   if (!UUID_RE.test(jobId)) {
-    res.status(404).type("text/plain").send("Média introuvable ou retiré.");
+    sendPublicTextError(res, 404, "Média introuvable ou retiré.");
     return null;
   }
   const token = typeof req.query.t === "string" ? req.query.t.trim() : "";
   if (!token) {
-    res.status(401).type("text/plain").send("Lien public incomplet : jeton de partage manquant.");
+    sendPublicTextError(res, 401, "Jeton de lecture manquant : ouvre le player public pour en obtenir un.");
     return null;
   }
-  const access = findPublicMediaAccess(jobId, token);
-  if (access.status === "trashed") {
-    res.status(404).type("text/plain").send("Ce média n'est plus disponible (corbeille).");
+  const access = verifyPublicPlayToken(jobId, token, clientIpFromRequest(req));
+  if (access.status === "expired") {
+    sendPublicTextError(
+      res,
+      410,
+      "Jeton de lecture expiré (4 heures). Recharge le player pour en obtenir un nouveau."
+    );
+    return null;
+  }
+  if (access.status === "ip-mismatch") {
+    sendPublicTextError(res, 403, "Jeton de lecture refusé : il est lié à une autre adresse IP.");
     return null;
   }
   if (access.status !== "ok") {
-    res.status(403).type("text/plain").send("Lien public invalide ou média retiré.");
+    sendPublicTextError(
+      res,
+      403,
+      "Jeton de lecture invalide ou expiré. Recharge le player pour en obtenir un nouveau."
+    );
+    return null;
+  }
+  const found = findMediaEntryById(jobId);
+  if (!found || Number.isFinite(found.entry?.trashedAt)) {
+    sendPublicTextError(res, 404, "Ce média n'est plus disponible (corbeille ou supprimé).");
     return null;
   }
   const job = getJob(jobId);
-  if (!job || !ownsJob(job, { username: access.username })) {
-    res.status(404).type("text/plain").send("Vidéo introuvable ou retirée.");
+  if (!job || !ownsJob(job, { username: found.username })) {
+    sendPublicTextError(res, 404, "Vidéo introuvable ou retirée.");
     return null;
   }
   if (job.status !== "done" || !Array.isArray(job.segments) || job.segments.length === 0) {
-    res.status(404).type("text/plain").send("Cette vidéo n'est pas prête à être lue.");
+    sendPublicTextError(res, 404, "Cette vidéo n'est pas prête à être lue.");
     return null;
   }
   return { job, jobId, token };
 }
 
-// Playlist publique : les segments et la clé pointent vers tk-cdn avec le
-// jeton du média (le visiteur n'a pas de session et ne peut rien ouvrir d'autre).
+// Playlist publique éphémère : segments et clé portent le jeton de lecture
+// éphémère (jamais le jeton stable du lien de partage).
 app.get("/api/public/player/:jobId/master.m3u8", async (req, res) => {
-  const access = checkPublicPlayerAccess(req, res, req.params.jobId);
+  const access = checkPublicPlayback(req, res, req.params.jobId);
   if (!access) return;
   const { job, jobId, token } = access;
   const jobDir = path.join(config.outputsDir, jobId);
   const playlistPath = path.join(jobDir, "master.m3u8");
   if (!fs.existsSync(playlistPath) || !fs.existsSync(path.join(jobDir, "enc.key"))) {
-    return res.status(404).type("text/plain").send("Vidéo introuvable ou retirée.");
+    return sendPublicTextError(res, 404, "Vidéo introuvable ou retirée.");
   }
 
   try {
@@ -2164,33 +2328,35 @@ app.get("/api/public/player/:jobId/master.m3u8", async (req, res) => {
       (_, before, after) => `${before}/api/public/player/${jobId}/key?t=${query}${after}`
     );
     res.setHeader("Content-Type", "application/vnd.apple.mpegurl");
-    res.setHeader("Cache-Control", "no-store");
+    res.setHeader("Cache-Control", "no-store, max-age=0");
+    res.setHeader("Pragma", "no-cache");
     res.send(playlist);
   } catch {
     console.error(`[public player ${jobId}] playlist indisponible`);
-    res.status(502).type("text/plain").send("Impossible de préparer la playlist.");
+    sendPublicTextError(res, 502, "Impossible de préparer la playlist.");
   }
 });
 
-// Clé AES publique : uniquement avec le jeton de partage de ce média.
+// Clé AES publique : uniquement avec un jeton de lecture éphémère valide.
 app.get("/api/public/player/:jobId/key", (req, res) => {
-  const access = checkPublicPlayerAccess(req, res, req.params.jobId);
+  const access = checkPublicPlayback(req, res, req.params.jobId);
   if (!access) return;
   if (!access.job.token) {
-    return res.status(404).type("text/plain").send("Vidéo introuvable ou retirée.");
+    return sendPublicTextError(res, 404, "Vidéo introuvable ou retirée.");
   }
   const keyPath = path.join(config.outputsDir, access.jobId, "enc.key");
   if (!fs.existsSync(keyPath)) {
-    return res.status(404).type("text/plain").send("Vidéo introuvable ou retirée.");
+    return sendPublicTextError(res, 404, "Vidéo introuvable ou retirée.");
   }
   res.setHeader("Content-Type", "application/octet-stream");
-  res.setHeader("Cache-Control", "no-store");
+  res.setHeader("Cache-Control", "no-store, max-age=0");
+  res.setHeader("Pragma", "no-cache");
   res.sendFile(keyPath);
 });
 
 // Segments publics : récupère le PNG TikTok, extrait le .ts et le sert.
 app.get("/api/public/player/:jobId/:file", async (req, res) => {
-  const access = checkPublicPlayerAccess(req, res, req.params.jobId);
+  const access = checkPublicPlayback(req, res, req.params.jobId);
   if (!access) return;
   const { job, jobId } = access;
   const { file } = req.params;
@@ -2198,24 +2364,25 @@ app.get("/api/public/player/:jobId/:file", async (req, res) => {
     ? job.segments.find((segment) => segment.segment === file)
     : null;
   if (!entry?.webUri) {
-    return res.status(404).type("text/plain").send("Segment introuvable.");
+    return sendPublicTextError(res, 404, "Segment introuvable.");
   }
 
   try {
     const urls = await resolveImageUrls([entry.webUri]);
     const cdnUrl = urls.get(entry.webUri);
-    if (!cdnUrl) return res.status(502).type("text/plain").send("Segment indisponible.");
+    if (!cdnUrl) return sendPublicTextError(res, 502, "Segment indisponible.");
     const upstream = await fetch(cdnUrl, { signal: AbortSignal.timeout(30_000) });
-    if (!upstream.ok) return res.status(502).type("text/plain").send("Segment indisponible.");
+    if (!upstream.ok) return sendPublicTextError(res, 502, "Segment indisponible.");
     const bytes = Buffer.from(await upstream.arrayBuffer());
     const payload = await extractSegment(bytes);
     res.setHeader("Content-Type", "video/mp2t");
     res.setHeader("Content-Length", String(payload.length));
-    res.setHeader("Cache-Control", "no-store");
+    res.setHeader("Cache-Control", "no-store, max-age=0");
+    res.setHeader("Pragma", "no-cache");
     res.send(payload);
   } catch {
     console.error(`[public player ${jobId}] segment indisponible`);
-    res.status(502).type("text/plain").send("Segment indisponible.");
+    sendPublicTextError(res, 502, "Segment indisponible.");
   }
 });
 
@@ -2251,6 +2418,11 @@ app.use((err, req, res, next) => {
   console.error(err);
   res.status(500).json({ error: "Erreur interne du serveur." });
 });
+
+// Purge périodique des jetons de lecture éphémères expirés.
+const playTokenPurgeTimer = setInterval(() => purgeExpiredPublicPlayTokens(), 10 * 60 * 1000);
+playTokenPurgeTimer.unref?.();
+purgeExpiredPublicPlayTokens();
 
 app.listen(config.port, config.host, () => {
   console.log(`Serveur démarré sur http://${config.host}:${config.port} (données : ${config.dataDir})`);
