@@ -39,9 +39,11 @@ async function ensureServiceWorker() {
 
 async function main() {
   const params = new URLSearchParams(window.location.search);
-  // Mode public : le serveur Injecte un jeton de lecture éphémère lié à l'IP
+  // Mode public : le serveur injecte un jeton de lecture éphémère lié à l'IP
   // du visiteur à chaque ouverture de la page (le jeton stable du lien de
-  // partage n'est jamais utilisé pour lire la playlist).
+  // partage n'est jamais utilisé pour lire la playlist). La playlist et la
+  // clé passent par tk-cdn ; les segments sont lus directement sur le CDN
+  // TikTok et décodés par le service worker.
   const publicPlay =
     window.TK_PUBLIC_PLAY && typeof window.TK_PUBLIC_PLAY === "object"
       ? window.TK_PUBLIC_PLAY
@@ -51,16 +53,20 @@ async function main() {
   if (!job) return fail("Identifiant de vidéo manquant.");
 
   if (isPublic) {
-    // Lien de partage : pas de retour vers l'espace privé, pas de service worker
-    // nécessaire (les segments publics sont servis décodés par tk-cdn).
+    // Lien de partage : pas de retour vers l'espace privé.
     const backLink = document.querySelector(".back-link");
     if (backLink) backLink.hidden = true;
-  } else {
-    try {
-      await ensureServiceWorker();
-    } catch (err) {
-      return fail(err.message);
-    }
+  }
+  try {
+    // Le service worker décode les PNG TikTok en segments .ts, pour le player
+    // privé comme pour le player public (les segments ne passent pas par tk-cdn).
+    await ensureServiceWorker();
+  } catch (err) {
+    return fail(
+      isPublic
+        ? "Ce navigateur ne peut pas lire les segments directement depuis le CDN TikTok : service worker indisponible."
+        : err.message
+    );
   }
 
   if (!window.Hls || !Hls.isSupported()) {
@@ -121,9 +127,10 @@ async function main() {
   hls.on(Hls.Events.ERROR, (event, data) => {
     if (!data.fatal) return;
     if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
+      const httpCode = data.response?.code;
       fail(
         isPublic
-          ? "Erreur réseau pendant la lecture : vérifie la connexion puis recharge la page."
+          ? `Erreur réseau pendant la lecture (CDN TikTok${httpCode ? `, HTTP ${httpCode}` : ""}) : vérifie la connexion puis recharge la page.`
           : "Erreur réseau pendant la lecture : vérifie la connexion, ou que la session TikTok est encore valide."
       );
     } else if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {

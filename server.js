@@ -2249,11 +2249,13 @@ app.get("/key/:jobId", (req, res) => {
 
 // ---------- Lecteur public : jetons de lecture éphémères liés à l'IP ----------
 
-// La playlist, la clé et les segments n'acceptent QUE les jetons éphémères
-// créés à l'ouverture du player. Le jeton stable du lien de partage n'est
-// jamais accepté ici. Sans jeton : 401 ; jeton faux, d'un autre média ou lié à
-// une autre IP : 403 ; jeton expiré (4 h) : 410 ; média retiré ou en corbeille :
+// La playlist et la clé n'acceptent QUE les jetons éphémères créés à
+// l'ouverture du player. Le jeton stable du lien de partage n'est jamais
+// accepté ici. Sans jeton : 401 ; jeton faux, d'un autre média ou lié à une
+// autre IP : 403 ; jeton expiré (4 h) : 410 ; média retiré ou en corbeille :
 // 404. Aucun jeton n'est écrit dans les logs. Toutes les réponses sont sans cache.
+// Les segments, eux, ne passent jamais par tk-cdn : la playlist pointe
+// directement sur le CDN TikTok (voir la route master.m3u8 ci-dessous).
 function checkPublicPlayback(req, res, rawJobId) {
   const jobId = String(rawJobId || "").toLowerCase();
   if (!UUID_RE.test(jobId)) {
@@ -2303,8 +2305,11 @@ function checkPublicPlayback(req, res, rawJobId) {
   return { job, jobId, token };
 }
 
-// Playlist publique éphémère : segments et clé portent le jeton de lecture
-// éphémère (jamais le jeton stable du lien de partage).
+// Playlist publique éphémère : la clé porte le jeton de lecture éphémère
+// (jamais le jeton stable du lien de partage). Les segments pointent
+// directement sur les URLs signées et fraîches du CDN TikTok, résolues à
+// chaque demande (les URLs TikTok expirent au bout d'environ 24 h). Aucun
+// octet vidéo ne transite par tk-cdn.
 app.get("/api/public/player/:jobId/master.m3u8", async (req, res) => {
   const access = checkPublicPlayback(req, res, req.params.jobId);
   if (!access) return;
@@ -2314,14 +2319,21 @@ app.get("/api/public/player/:jobId/master.m3u8", async (req, res) => {
   if (!fs.existsSync(playlistPath) || !fs.existsSync(path.join(jobDir, "enc.key"))) {
     return sendPublicTextError(res, 404, "Vidéo introuvable ou retirée.");
   }
+  const entries = Array.isArray(job.segments)
+    ? job.segments.filter((segment) => segment?.segment)
+    : [];
+  if (entries.length === 0 || entries.some((segment) => !segment.webUri)) {
+    return sendPublicTextError(res, 404, "Vidéo introuvable ou retirée.");
+  }
 
   try {
+    const urls = await resolveImageUrls(entries.map((segment) => segment.webUri));
     const query = encodeURIComponent(token);
     let playlist = await fsp.readFile(playlistPath, "utf8");
-    for (const segment of job.segments) {
-      if (!segment?.segment) continue;
-      const segmentUrl = `/api/public/player/${jobId}/${encodeURIComponent(segment.segment)}?t=${query}`;
-      playlist = playlist.split(segment.segment).join(segmentUrl);
+    for (const segment of entries) {
+      const cdnUrl = urls.get(segment.webUri);
+      if (!cdnUrl) return sendPublicTextError(res, 502, "Segment indisponible.");
+      playlist = playlist.split(segment.segment).join(cdnUrl);
     }
     playlist = playlist.replace(
       /(#EXT-X-KEY:[^\n]*URI=")[^"]*(")/,
@@ -2331,8 +2343,8 @@ app.get("/api/public/player/:jobId/master.m3u8", async (req, res) => {
     res.setHeader("Cache-Control", "no-store, max-age=0");
     res.setHeader("Pragma", "no-cache");
     res.send(playlist);
-  } catch {
-    console.error(`[public player ${jobId}] playlist indisponible`);
+  } catch (err) {
+    console.error(`[public player ${jobId}] playlist indisponible :`, err.message);
     sendPublicTextError(res, 502, "Impossible de préparer la playlist.");
   }
 });
@@ -2354,37 +2366,17 @@ app.get("/api/public/player/:jobId/key", (req, res) => {
   res.sendFile(keyPath);
 });
 
-// Segments publics : récupère le PNG TikTok, extrait le .ts et le sert.
-app.get("/api/public/player/:jobId/:file", async (req, res) => {
-  const access = checkPublicPlayback(req, res, req.params.jobId);
-  if (!access) return;
-  const { job, jobId } = access;
-  const { file } = req.params;
-  const entry = Array.isArray(job.segments)
-    ? job.segments.find((segment) => segment.segment === file)
-    : null;
-  if (!entry?.webUri) {
-    return sendPublicTextError(res, 404, "Segment introuvable.");
-  }
-
-  try {
-    const urls = await resolveImageUrls([entry.webUri]);
-    const cdnUrl = urls.get(entry.webUri);
-    if (!cdnUrl) return sendPublicTextError(res, 502, "Segment indisponible.");
-    const upstream = await fetch(cdnUrl, { signal: AbortSignal.timeout(30_000) });
-    if (!upstream.ok) return sendPublicTextError(res, 502, "Segment indisponible.");
-    const bytes = Buffer.from(await upstream.arrayBuffer());
-    const payload = await extractSegment(bytes);
-    res.setHeader("Content-Type", "video/mp2t");
-    res.setHeader("Content-Length", String(payload.length));
-    res.setHeader("Cache-Control", "no-store, max-age=0");
-    res.setHeader("Pragma", "no-cache");
-    res.send(payload);
-  } catch {
-    console.error(`[public player ${jobId}] segment indisponible`);
-    sendPublicTextError(res, 502, "Segment indisponible.");
-  }
-});
+// Les segments publics ne passent jamais par tk-cdn : la playlist pointe sur
+// les URLs du CDN TikTok, le navigateur décode le PNG dans son service worker
+// et déchiffre le segment avec la clé AES fournie par /key. Aucune route ne
+// sert de flux vidéo public ; les anciennes URLs de segments répondent 404.
+app.all("/api/public/player/:jobId/:file", (req, res) =>
+  sendPublicTextError(
+    res,
+    404,
+    "Les segments ne passent pas par tk-cdn : ils sont lus directement depuis le CDN TikTok."
+  )
+);
 
 // Gestion des erreurs (dont celles de multer).
 app.use((err, req, res, next) => {

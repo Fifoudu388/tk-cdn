@@ -7,6 +7,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 import { readZip } from "../../lib/archive.js";
+import { extractSegment } from "../../lib/png.js";
 
 const ROOT = process.cwd();
 const FULL_DIR = "/tmp/tkcdn-full";
@@ -203,6 +204,40 @@ async function openPublicPlayer(client, jobId, shareToken) {
     }
   }
   return { res, play, html: String(res.data || "") };
+}
+
+// URLs de segments d'une playlist publique (lignes hors commentaires).
+function cdnSegmentUrls(playlistText) {
+  return String(playlistText)
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line && !line.startsWith("#"));
+}
+
+// Lit le premier segment directement sur le CDN TikTok simulé, comme le ferait
+// le navigateur avec son service worker (PNG -> TS), sans passer par tk-cdn.
+async function readDirectSegment(playlistText) {
+  const urls = cdnSegmentUrls(playlistText);
+  const url = urls[0] || "";
+  if (!/^https:\/\/mockcdn\.tiktok\.test\//.test(url)) {
+    return { urls, url, status: 0, contentType: "", payload: null };
+  }
+  const res = await fetch(url.replace("https://mockcdn.tiktok.test", `${MOCK_BASE}/cdn`));
+  if (!res.ok) return { urls, url, status: res.status, contentType: "", payload: null };
+  const bytes = Buffer.from(await res.arrayBuffer());
+  let payload = null;
+  try {
+    payload = await extractSegment(bytes);
+  } catch {
+    payload = null;
+  }
+  return {
+    urls,
+    url,
+    status: res.status,
+    contentType: res.headers.get("content-type") || "",
+    payload,
+  };
 }
 
 async function mockCall(pathname, { method = "GET", json } = {}) {
@@ -460,6 +495,8 @@ try {
   const playA2 = visitA2.play;
   eq((await anon.request("GET", "/js/player.js")).status, 200, "Script du player accessible sans session");
   eq((await anon.request("GET", "/vendor/hls.min.js")).status, 200, "hls.js accessible sans session");
+  eq((await anon.request("GET", "/sw.js")).status, 200, "Service worker accessible sans session");
+  eq((await anon.request("GET", "/js/png-payload.js")).status, 200, "Décodeur PNG accessible sans session");
 
   const publicPlaylistA = await anon.request(
     "GET",
@@ -476,24 +513,32 @@ try {
       !publicPlaylistTextA.includes(tokenA),
     "Playlist publique A : clé avec jeton éphémère, jamais le jeton stable"
   );
-  const publicSegmentMatchA = /\/api\/public\/player\/[0-9a-f-]+\/seg_\d+\.ts\?t=[A-Za-z0-9_-]+/.exec(
-    publicPlaylistTextA
-  );
-  check(Boolean(publicSegmentMatchA), "Playlist publique A contient les URLs de segments via tk-cdn");
-  const publicSegmentUrl = publicSegmentMatchA
-    ? publicSegmentMatchA[0]
-    : `/api/public/player/${idA}/seg_00000.ts?t=${encodeURIComponent(playA1.token)}`;
+  const directSegmentA = await readDirectSegment(publicPlaylistTextA);
   check(
-    publicSegmentUrl.includes(encodeURIComponent(playA1.token)) && !publicSegmentUrl.includes(tokenA),
-    "URL de segment : jeton éphémère uniquement"
+    directSegmentA.urls.length > 0 &&
+      directSegmentA.urls.every(
+        (url) => url.startsWith("https://mockcdn.tiktok.test/") && url.includes("x-expires=")
+      ),
+    "Playlist publique A : segments pointent directement sur les URLs signées du CDN TikTok"
   );
-  const publicSegmentA = await anon.request("GET", publicSegmentUrl);
   check(
-    publicSegmentA.status === 200 &&
-      Buffer.isBuffer(publicSegmentA.data) &&
-      publicSegmentA.data.length > 100 &&
-      String(publicSegmentA.headers.get("cache-control") || "").includes("no-store"),
-    "Segment public A servi sans session et sans cache (extraction TS)"
+    !publicPlaylistTextA.includes(`/api/public/player/${idA}/seg_`) &&
+      !publicPlaylistTextA.includes(encodeURIComponent(tokenA)),
+    "Playlist publique A : aucune URL de segment tk-cdn et jamais le jeton stable"
+  );
+  check(
+    directSegmentA.status === 200 &&
+      directSegmentA.contentType === "image/png" &&
+      Buffer.isBuffer(directSegmentA.payload) &&
+      directSegmentA.payload.length > 100,
+    "Segment public A lu directement sur le CDN TikTok (PNG décodé en TS côté navigateur)"
+  );
+  const removedSegmentA = `/api/public/player/${idA}/seg_00000.ts?t=${encodeURIComponent(playA1.token)}`;
+  const removedSegmentRes = await anon.request("GET", removedSegmentA);
+  check(
+    removedSegmentRes.status === 404 &&
+      !String(removedSegmentRes.headers.get("content-type") || "").startsWith("video/"),
+    "Aucune route de segment public : le flux vidéo ne passe jamais par tk-cdn (404)"
   );
   const publicKeyA = await anon.request(
     "GET",
@@ -505,6 +550,23 @@ try {
       publicKeyA.data.length === 16 &&
       String(publicKeyA.headers.get("cache-control") || "").includes("no-store"),
     "Clé AES publique A servie sans session et sans cache"
+  );
+  check(
+    (() => {
+      if (!Buffer.isBuffer(publicKeyA.data) || !Buffer.isBuffer(directSegmentA.payload)) return false;
+      try {
+        const ivMatch = /#EXT-X-KEY:[^\n]*IV=0x([0-9a-fA-F]+)/.exec(publicPlaylistTextA);
+        const iv = ivMatch
+          ? Buffer.from(ivMatch[1].padStart(32, "0").slice(-32), "hex")
+          : Buffer.alloc(16);
+        const decipher = crypto.createDecipheriv("aes-128-cbc", publicKeyA.data, iv);
+        const ts = Buffer.concat([decipher.update(directSegmentA.payload), decipher.final()]);
+        return ts.length > 100 && ts[0] === 0x47;
+      } catch {
+        return false;
+      }
+    })(),
+    "Clé AES publique + segment CDN donnent un flux TS valide (déchiffrement côté navigateur)"
   );
   eq(
     (await anon.request("GET", `/api/public/player/${idA}/master.m3u8?t=${encodeURIComponent(playA2.token)}`)).status,
@@ -541,9 +603,9 @@ try {
     "Clé A depuis une autre IP refusée (403)"
   );
   eq(
-    (await anonOtherIp.request("GET", publicSegmentUrl)).status,
-    403,
-    "Segment A depuis une autre IP refusé (403)"
+    (await anonOtherIp.request("GET", removedSegmentA)).status,
+    404,
+    "Aucun segment servi par tk-cdn, même depuis une autre IP (404)"
   );
 
   // Une visite depuis une autre IP crée son propre jeton, lié à cette IP.
@@ -609,17 +671,15 @@ try {
     403,
     "Playlist publique avec jeton stable falsifié refusée (403)"
   );
-  const segmentPathA = publicSegmentUrl.split("?")[0];
-  eq((await anon.request("GET", segmentPathA)).status, 401, "Segment public sans jeton refusé (401)");
   eq(
-    (await anon.request("GET", `${segmentPathA}?t=${encodeURIComponent(tokenB)}`)).status,
-    403,
-    "Segment A avec le jeton stable de B refusé (403)"
+    (await anon.request("GET", `/api/public/player/${idA}/seg_00000.ts`)).status,
+    404,
+    "Route de segment public supprimée même sans jeton (404)"
   );
   eq(
-    (await anon.request("GET", `${segmentPathA}?t=${encodeURIComponent(visitB1.play.token)}`)).status,
-    403,
-    "Segment A avec le jeton éphémère de B refusé (403)"
+    (await anon.request("GET", `/api/public/player/${idA}/seg_00000.ts?t=${encodeURIComponent(visitB1.play.token)}`)).status,
+    404,
+    "Route de segment public supprimée même avec un jeton valide (404)"
   );
   eq(
     (await anon.request("GET", `/api/public/player/${idA}/master.m3u8?t=${encodeURIComponent(tokenB)}`)).status,
@@ -1009,8 +1069,12 @@ try {
   );
   check(
     restoredPublicPlaylist.status === 200 &&
-      String(restoredPublicPlaylist.data).includes(`/api/public/player/${idA}/`),
-    "Après restauration : playlist publique A fonctionne sans session"
+      String(restoredPublicPlaylist.data).includes(
+        `/api/public/player/${idA}/key?t=${encodeURIComponent(restoredVisitA.play.token)}`
+      ) &&
+      String(restoredPublicPlaylist.data).includes("mockcdn.tiktok.test") &&
+      !String(restoredPublicPlaylist.data).includes(`/api/public/player/${idA}/seg_`),
+    "Après restauration : playlist publique A pointe vers le CDN TikTok (clé avec jeton éphémère)"
   );
   const anon2Other = makeClient(server2.base, IP_B);
   eq(
@@ -1026,15 +1090,12 @@ try {
     restoredPublicKey.status === 200 && Buffer.isBuffer(restoredPublicKey.data) && restoredPublicKey.data.length === 16,
     "Après restauration : clé publique A fonctionne sans session"
   );
-  const restoredSegmentMatch = /\/api\/public\/player\/[0-9a-f-]+\/seg_\d+\.ts\?t=[A-Za-z0-9_-]+/.exec(
-    String(restoredPublicPlaylist.data)
-  );
-  const restoredSegment = restoredSegmentMatch
-    ? await anon2.request("GET", restoredSegmentMatch[0])
-    : { status: 0 };
+  const restoredDirectSegment = await readDirectSegment(String(restoredPublicPlaylist.data));
   check(
-    restoredSegment.status === 200 && Buffer.isBuffer(restoredSegment.data) && restoredSegment.data.length > 100,
-    "Après restauration : segment public A fonctionne sans session"
+    restoredDirectSegment.status === 200 &&
+      Buffer.isBuffer(restoredDirectSegment.payload) &&
+      restoredDirectSegment.payload.length > 100,
+    "Après restauration : segment public A lu directement sur le CDN TikTok"
   );
   eq(
     (await anon2.request("GET", `/player.html?job=${idB}&t=${encodeURIComponent(tokenB)}`)).status,
@@ -1120,10 +1181,13 @@ try {
     `/api/public/player/${idA}/master.m3u8?t=${encodeURIComponent(play4.token)}`
   );
   check(shortPlaylist.status === 200, "Jeton court : playlist accessible avant expiration");
-  const shortSegmentMatch = /\/api\/public\/player\/[0-9a-f-]+\/seg_\d+\.ts\?t=[A-Za-z0-9_-]+/.exec(
-    String(shortPlaylist.data)
+  const shortDirectSegment = await readDirectSegment(String(shortPlaylist.data));
+  check(
+    shortDirectSegment.status === 200 &&
+      Buffer.isBuffer(shortDirectSegment.payload) &&
+      shortDirectSegment.payload.length > 100,
+    "Jeton court : playlist avec segments directs CDN TikTok"
   );
-  const shortSegmentUrl = shortSegmentMatch ? shortSegmentMatch[0] : "";
   await sleep(2600);
   const expiredPlaylist = await anon4.request(
     "GET",
@@ -1141,12 +1205,13 @@ try {
     [403, 410].includes(expiredKey.status) && /expir|invalide/i.test(String(expiredKey.data)),
     "Jeton expiré : clé refusée (403/410, message clair)"
   );
-  const expiredSegment = shortSegmentUrl
-    ? await anon4.request("GET", shortSegmentUrl)
-    : { status: 0, data: "" };
+  const expiredSegmentRoute = await anon4.request(
+    "GET",
+    `/api/public/player/${idA}/seg_00000.ts?t=${encodeURIComponent(play4.token)}`
+  );
   check(
-    [403, 410].includes(expiredSegment.status) && /expir|invalide/i.test(String(expiredSegment.data)),
-    "Jeton expiré : segment refusé (403/410, message clair)"
+    expiredSegmentRoute.status === 404,
+    "Jeton expiré : aucune route de segment tk-cdn (404)"
   );
   const visit4b = await openPublicPlayer(anon4, idA, tokenA);
   check(
