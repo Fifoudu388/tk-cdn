@@ -50,6 +50,12 @@ let finished = false;
 let server = null;
 let timer = null;
 
+function escapeHtml(value) {
+  return String(value ?? "").replace(/[&<>"']/g, (c) =>
+    ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]
+  );
+}
+
 function finish(code) {
   if (finished) return;
   finished = true;
@@ -78,7 +84,7 @@ async function handleCallback(req, res) {
   if (error) {
     const message = `Autorisation refusée : ${error}${errorDescription ? ` (${errorDescription})` : ""}`;
     res.writeHead(400, { "Content-Type": "text/html; charset=utf-8" });
-    res.end(`<p>${message}</p>`);
+    res.end(`<p>${escapeHtml(message)}</p>`);
     console.error(`\n${message}`);
     finish(1);
     return;
@@ -169,7 +175,7 @@ server.on("error", (err) => {
   finish(1);
 });
 
-server.listen(port, () => {
+server.listen(port, "127.0.0.1", () => {
   console.log("\nAutorisation Dropbox : ouvre cette adresse dans ton navigateur.\n");
   console.log(authUrl.toString());
   console.log(

@@ -9,3 +9,6 @@ data
 .gitignore
 *.log
 README.md
+users.json
+users.json.*.tmp
+*.tmp

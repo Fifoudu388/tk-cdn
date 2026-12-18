@@ -58,7 +58,10 @@ async function main() {
       // Lecture depuis un dossier partagé : retour vers la page du dossier.
       // Sinon lien de partage d'un média : pas de retour vers l'espace privé.
       const backUrl =
-        typeof publicPlay.backUrl === "string" && publicPlay.backUrl.startsWith("/")
+        typeof publicPlay.backUrl === "string" &&
+        publicPlay.backUrl.startsWith("/") &&
+        !publicPlay.backUrl.startsWith("//") &&
+        !publicPlay.backUrl.includes("\\")
           ? publicPlay.backUrl
           : null;
       if (backUrl) {

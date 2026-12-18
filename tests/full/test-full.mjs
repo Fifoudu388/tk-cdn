@@ -6,8 +6,10 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { spawn, spawnSync } from "node:child_process";
-import { readZip } from "../../lib/archive.js";
+import { createZip, readZip } from "../../lib/archive.js";
+import { createPublicPlayToken } from "../../lib/media.js";
 import { extractSegment } from "../../lib/png.js";
+import { validateWorkerPlaylist } from "../../lib/workers.js";
 
 const ROOT = process.cwd();
 const FULL_DIR = "/tmp/tkcdn-full";
@@ -533,6 +535,73 @@ try {
   eq((await anon.request("POST", "/api/contents/dropbox/restore")).status, 401, "POST restauration sans session refusé (401)");
   eq((await anon.request("POST", "/api/dropbox/backup")).status, 401, "POST sauvegarde état sans session refusé (401)");
 
+  console.log("1b. Sécurité : en-têtes, révocation de session, frein de connexion");
+  const loginPageRes = await fetch(`${server1.base}/login`);
+  check(
+    loginPageRes.headers.get("x-content-type-options") === "nosniff" &&
+      loginPageRes.headers.get("x-frame-options") === "SAMEORIGIN" &&
+      loginPageRes.headers.get("referrer-policy") === "no-referrer" &&
+      String(loginPageRes.headers.get("content-security-policy") || "").includes("frame-ancestors 'self'") &&
+      !loginPageRes.headers.get("x-powered-by"),
+    "Page de connexion : en-têtes de sécurité présents et X-Powered-By absent"
+  );
+  const configHeaders = await admin1.request("GET", "/api/config");
+  check(
+    String(configHeaders.headers.get("cache-control") || "").includes("no-store") &&
+      configHeaders.headers.get("x-content-type-options") === "nosniff" &&
+      configHeaders.headers.get("x-frame-options") === "SAMEORIGIN" &&
+      configHeaders.headers.get("referrer-policy") === "no-referrer" &&
+      !configHeaders.headers.get("x-powered-by"),
+    "API privée : no-store, nosniff, anti-clickjacking et Referrer-Policy"
+  );
+  const libraryHeaders = await admin1.request("GET", "/api/library");
+  check(
+    String(libraryHeaders.headers.get("cache-control") || "").includes("no-store"),
+    "GET /api/library servi sans cache (no-store)"
+  );
+  const tempSession = makeClient(server1.base);
+  await tempSession.login(ADMIN_USER, ADMIN_PASS);
+  const copiedCookie = tempSession.cookie;
+  check(
+    Boolean(copiedCookie) &&
+      (await tempSession.request("GET", "/api/auth/me")).status === 200,
+    "Session temporaire valide avant déconnexion"
+  );
+  eq((await tempSession.request("POST", "/api/auth/logout")).status, 200, "Déconnexion de la session temporaire");
+  const reusedAfterLogout = await fetch(`${server1.base}/api/auth/me`, {
+    headers: { cookie: copiedCookie },
+  });
+  eq(reusedAfterLogout.status, 401, "Cookie copié avant logout refusé après déconnexion (401)");
+  eq((await admin1.request("GET", "/api/auth/me")).status, 200, "La déconnexion d'une session ne coupe pas les autres sessions");
+
+  const longUsernameRes = await fetch(`${server1.base}/api/auth/login`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-Forwarded-For": "192.0.2.60" },
+    body: JSON.stringify({ username: "a".repeat(200), password: "x" }),
+  });
+  eq(longUsernameRes.status, 400, "Identifiant trop long refusé avant calcul scrypt (400)");
+  let ipSprayLastStatus = 0;
+  for (let i = 0; i < 30; i++) {
+    const r = await fetch(`${server1.base}/api/auth/login`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Forwarded-For": "192.0.2.61" },
+      body: JSON.stringify({ username: `inconnu-${i}`, password: "mauvais" }),
+    });
+    ipSprayLastStatus = r.status;
+    await r.arrayBuffer().catch(() => {});
+  }
+  eq(ipSprayLastStatus, 401, "Trente essais sur des identifiants différents restent des 401");
+  const ipLockedRes = await fetch(`${server1.base}/api/auth/login`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-Forwarded-For": "192.0.2.61" },
+    body: JSON.stringify({ username: "encore-un-autre", password: "mauvais" }),
+  });
+  check(
+    ipLockedRes.status === 429 && Number(ipLockedRes.headers.get("retry-after")) > 0,
+    "Verrou global par IP : varier les identifiants ne contourne plus le frein (429)"
+  );
+  await ipLockedRes.arrayBuffer().catch(() => {});
+
   console.log("2. Upload réel de deux médias via le pipeline");
   const mediaA = await uploadMedia(admin1, server1.base, samplePath, "Film principal.mp4", 2);
   const mediaB = await uploadMedia(admin1, server1.base, samplePath, "Brouillon série.mp4", 2);
@@ -546,6 +615,15 @@ try {
   const serieFolder = mediaState.data.folders.find((folder) => folder.name === "Série");
   check(Boolean(filmFolder && serieFolder), "Dossiers par défaut Film et Série présents");
   eq(initialItems.find((item) => item.id === idA).coverUrl, null, "Aucune couverture initialement");
+  const keyFileA = path.join(DIR1, "outputs", idA, "enc.key");
+  const jobFileA = path.join(DIR1, "outputs", idA, "job.json");
+  const masterFileA = path.join(DIR1, "outputs", idA, "master.m3u8");
+  const jobDirA = path.join(DIR1, "outputs", idA);
+  check(
+    [keyFileA, jobFileA, masterFileA].every((file) => (fs.statSync(file).mode & 0o077) === 0) &&
+      (fs.statSync(jobDirA).mode & 0o077) === 0,
+    "Clé AES, playlist, job.json et dossier de contenu non accessibles aux autres utilisateurs"
+  );
   const initialItemA = initialItems.find((item) => item.id === idA);
   const initialItemB = initialItems.find((item) => item.id === idB);
   const publicLinkA = initialItemA?.publicPlayerUrl || "";
@@ -577,6 +655,12 @@ try {
   check(
     String(visitA1.res.headers.get("cache-control") || "").includes("no-store"),
     "Page du player public servie sans cache (Cache-Control: no-store)"
+  );
+  check(
+    visitA1.res.headers.get("referrer-policy") === "no-referrer" &&
+      visitA1.res.headers.get("x-content-type-options") === "nosniff" &&
+      String(visitA1.res.headers.get("x-robots-tag") || "").includes("noindex"),
+    "Player public média : Referrer-Policy no-referrer, nosniff et noindex"
   );
   const playA1 = visitA1.play;
   check(
@@ -1052,6 +1136,33 @@ try {
     (await anon.request("GET", `/partage/${encodeURIComponent("x".repeat(32))}`)).status,
     404,
     "Jeton de dossier inconnu refusé (404)"
+  );
+  eq(
+    (await anon.request("GET", `/partage/${encodeURIComponent(filmShareToken + " ")}`)).status,
+    404,
+    "Jeton de dossier suivi d'un espace refusé (404, pas de trim)"
+  );
+  eq(
+    (await anon.request("GET", `/partage/${encodeURIComponent(filmShareToken + " ")}/video/${idA}`)).status,
+    404,
+    "Lecture de vidéo avec jeton de dossier suivi d'un espace refusée (404)"
+  );
+  eq(
+    (await anon.request("GET", `/api/public/folder/${encodeURIComponent(filmShareToken + " ")}/cover/${idA}`)).status,
+    404,
+    "Couverture avec jeton de dossier suivi d'un espace refusée (404)"
+  );
+  eq(
+    (await openPublicPlayer(anon, idA, tokenA + " ")).res.status,
+    403,
+    "Lien public de média suivi d'un espace refusé (403)"
+  );
+  check(
+    createPublicPlayToken(idA, ADMIN_USER, IP_A, Date.now(), {
+      folderId: filmFolder.id,
+      folderToken: filmShareToken + " ",
+    }) === null,
+    "Aucun jeton de lecture sans portée n'est créé si la portée du dossier est invalide"
   );
   eq(
     (await anon.request("GET", `/api/public/player/${idA}/master.m3u8?t=${encodeURIComponent(filmShareToken)}`)).status,
@@ -1674,6 +1785,68 @@ try {
     200,
     "Après restauration : couverture publique du dossier servie sans session"
   );
+  // Archive falsifiée : un utilisateur ne doit pas pouvoir rattacher son
+  // contenu à l'image TikTok d'un contenu d'un autre compte, puis la supprimer.
+  const admin2Library = await admin2.request("GET", "/api/library");
+  const victimImage = (admin2Library.data?.images || []).find(
+    (image) => String(image.name || "").startsWith(`${idA}-seg_`)
+  );
+  check(Boolean(victimImage?.fileId && victimImage?.webUri), "Bibliothèque : image du contenu A disponible pour le test d'archive falsifiée");
+  const evilId = crypto.randomUUID();
+  const evilToken = crypto.randomBytes(16).toString("base64url");
+  const evilJob = {
+    id: evilId,
+    name: "Archive falsifiée",
+    owner: BOB_USER,
+    token: evilToken,
+    segments: [
+      {
+        segment: "seg_00000.ts",
+        name: victimImage.name,
+        webUri: victimImage.webUri,
+        fileId: victimImage.fileId,
+      },
+    ],
+  };
+  const evilZip = createZip([
+    {
+      name: "manifest.json",
+      data: JSON.stringify({ format: "tkcdn-backup", version: 1, contents: [{ id: evilId }] }),
+    },
+    { name: `${evilId}/job.json`, data: JSON.stringify(evilJob) },
+    {
+      name: `${evilId}/master.m3u8`,
+      data: `#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI="/key/${evilId}?k=${evilToken}"\n#EXTINF:2.000000,\nseg_00000.ts\n#EXT-X-ENDLIST\n`,
+    },
+    { name: `${evilId}/enc.key`, data: Buffer.alloc(16, 0x42) },
+  ]);
+  const evilForm = new FormData();
+  evilForm.append("archive", new Blob([evilZip], { type: "application/zip" }), "archive-falsifiee.zip");
+  const evilImport = await bob2.request("POST", "/api/contents/import", { form: evilForm });
+  check(
+    evilImport.status === 409 || evilImport.status === 400 || evilImport.status === 200,
+    "Archive falsifiée importée par bob : traitée sans erreur interne"
+  );
+  if (evilImport.status === 200) {
+    const evilDelete = await bob2.request("DELETE", `/api/contents/${evilId}`);
+    check(
+      evilDelete.status === 200 && Number(evilDelete.data?.deletedImages || 0) === 0,
+      "Suppression de l'archive falsifiée : aucune image d'un autre contenu n'est supprimée"
+    );
+  } else {
+    check(
+      evilImport.status === 409 && /Aucune image de ce contenu/i.test(evilImport.data?.error || ""),
+      "Import d'archive falsifiée refusé : image d'un autre contenu jamais rattachée"
+    );
+  }
+  const libraryAfterEvil = await admin2.request("GET", "/api/library");
+  check(
+    (libraryAfterEvil.data?.images || []).some(
+      (image) => String(image.fileId) === String(victimImage.fileId) && image.name === victimImage.name
+    ),
+    "L'image TikTok du contenu A est toujours présente après la tentative d'archive falsifiée"
+  );
+
   const logsShare2 = server2.logs.join("");
   check(
     !folderShareSecrets.some((token) => logsShare2.includes(token)),
@@ -2210,6 +2383,88 @@ try {
     res.data?.workers?.some((worker) => worker.source === "local" && worker.status === "idle") &&
       res.data?.queue?.queued === 0 && res.data?.queue?.active === 0,
     "File vide après conversion locale distribuée"
+  );
+
+  console.log("7f. Sécurité : playlist worker, bombe ZIP, transport worker, Docker");
+  const fakeWorkerJob = {
+    id: "11111111-2222-4333-8444-555555555555",
+    token: "abcdefghijklmnopqrstuv",
+    segments: [{ segment: "seg_00000.ts" }, { segment: "seg_00001.ts" }],
+  };
+  const validWorkerPlaylist = [
+    "#EXTM3U",
+    "#EXT-X-VERSION:6",
+    "#EXT-X-TARGETDURATION:2",
+    "#EXT-X-MEDIA-SEQUENCE:0",
+    "#EXT-X-PLAYLIST-TYPE:VOD",
+    "#EXT-X-INDEPENDENT-SEGMENTS",
+    `#EXT-X-KEY:METHOD=AES-128,URI="/key/${fakeWorkerJob.id}?k=${fakeWorkerJob.token}",IV=0x00000000000000000000000000000000`,
+    "#EXTINF:2.000000,",
+    "seg_00000.ts",
+    "#EXTINF:2.000000,",
+    "seg_00001.ts",
+    "#EXT-X-ENDLIST",
+    "",
+  ].join("\n");
+  check(validateWorkerPlaylist(validWorkerPlaylist, fakeWorkerJob) === null, "Playlist worker normale acceptée par le validateur strict");
+  check(
+    Boolean(validateWorkerPlaylist(validWorkerPlaylist.replace(
+      "#EXT-X-ENDLIST\n",
+      "#EXT-X-KEY:METHOD=AES-128,URI=\"https://evil.example/k\"\n#EXT-X-ENDLIST\n"
+    ), fakeWorkerJob)),
+    "Playlist worker : clé AES externe supplémentaire refusée"
+  );
+  check(
+    Boolean(validateWorkerPlaylist(validWorkerPlaylist.replace("seg_00000.ts", "https://evil.example/seg.ts"), fakeWorkerJob)),
+    "Playlist worker : URL de segment externe refusée"
+  );
+  check(
+    Boolean(validateWorkerPlaylist(validWorkerPlaylist.replace(fakeWorkerJob.token, "mauvaisjeton0123456789"), fakeWorkerJob)),
+    "Playlist worker : URI de clé avec un autre jeton refusée"
+  );
+  check(
+    Boolean(validateWorkerPlaylist(validWorkerPlaylist.replace("#EXT-X-ENDLIST\n", ""), fakeWorkerJob)),
+    "Playlist worker : playlist sans ENDLIST refusée"
+  );
+  check(
+    Boolean(validateWorkerPlaylist(validWorkerPlaylist.replace("#EXT-X-PLAYLIST-TYPE:VOD", "#EXT-X-STREAM-INF:BANDWIDTH=1"), fakeWorkerJob)),
+    "Playlist worker : balise HLS non autorisée refusée"
+  );
+  check(
+    Boolean(validateWorkerPlaylist(validWorkerPlaylist.replace(
+      "seg_00000.ts\n#EXTINF:2.000000,\nseg_00001.ts",
+      "seg_00001.ts\n#EXTINF:2.000000,\nseg_00000.ts"
+    ), fakeWorkerJob)),
+    "Playlist worker : segments dans le désordre ou hors job refusés"
+  );
+  let bombError = null;
+  try {
+    const bombZip = createZip([{ name: "bomb.bin", data: Buffer.alloc(21 * 1024 * 1024) }]);
+    readZip(bombZip, { maxEntries: 10, maxBytes: 20 * 1024 * 1024 });
+  } catch (err) {
+    bombError = err;
+  }
+  check(
+    Boolean(bombError) && /trop volumineuse/i.test(String(bombError.userMessage || bombError.message)),
+    "Bombe ZIP refusée avant décompression complète (limite 20 Mo)"
+  );
+  const insecureWorker = spawnSync(process.execPath, ["worker.js"], {
+    cwd: ROOT,
+    env: makeWorkerEnv(DIR5_WORKER, {
+      WORKER_SERVER_URL: "http://example.invalid",
+      WORKER_TOKEN: "x".repeat(32),
+    }),
+    encoding: "utf8",
+    timeout: 10_000,
+  });
+  check(
+    insecureWorker.status === 1 && /HTTPS/.test(`${insecureWorker.stdout || ""}${insecureWorker.stderr || ""}`),
+    "Worker externe : serveur distant en HTTP clair refusé au démarrage"
+  );
+  const dockerIgnoreLines = fs.readFileSync(path.join(ROOT, ".dockerignore"), "utf8").split(/\r?\n/);
+  check(
+    dockerIgnoreLines.includes("users.json") && dockerIgnoreLines.includes("*.tmp"),
+    ".dockerignore exclut users.json et les fichiers temporaires"
   );
 
   }

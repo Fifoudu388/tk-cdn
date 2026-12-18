@@ -8,13 +8,18 @@ import { buildBackupArchive, importBackupArchive, MAX_ARCHIVE_BYTES } from "./li
 import { parseStateArchive } from "./lib/state.js";
 import {
   clearLoginFailures,
+  clearLoginIpFailures,
   clearSessionCookie,
   createDirectLinkToken,
   DIRECT_LINK_TTL_MS,
   getSessionUser,
   loginAttemptKey,
+  loginIpRetrySeconds,
   loginRetrySeconds,
   recordLoginFailure,
+  recordLoginIpFailure,
+  revokeSessionFromRequest,
+  secureCookieRequired,
   setSessionCookie,
   SESSION_TTL_MS,
   verifyDirectLinkToken,
@@ -78,6 +83,7 @@ import {
   updateMediaItem,
   verifyPublicPlayToken,
 } from "./lib/media.js";
+import { rewritePlaylist, validateWorkerPlaylist } from "./lib/playlist.js";
 import { renderPublicFolderError, renderPublicFolderPage } from "./lib/public-folder.js";
 import {
   enqueueJobFromStream,
@@ -128,7 +134,7 @@ try {
 }
 
 for (const dir of [config.outputsDir, config.tmpDir]) {
-  fs.mkdirSync(dir, { recursive: true });
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
 }
 
 // Les contenus déjà existants (job.json sans propriétaire) sont rattachés à l'admin.
@@ -164,12 +170,31 @@ async function cleanStaleUploads() {
 void cleanStaleUploads();
 
 const app = express();
+app.disable("x-powered-by");
 
 // Railway place un proxy devant l'application. Ce proxy ajoute l'IP réelle du
 // visiteur à la fin de X-Forwarded-For : faire confiance à un seul saut (le
 // proxy Railway) permet de lire cette valeur ajoutée par Railway et d'ignorer
 // ce qu'un client aurait pu écrire lui-même dans l'en-tête.
 app.set("trust proxy", 1);
+
+// En-têtes de sécurité communs à toutes les réponses (pages, API, player,
+// partages publics). frame-ancestors 'self' autorise uniquement l'iframe du
+// player privé dans l'interface admin, jamais un site externe.
+app.use((req, res, next) => {
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  res.setHeader("X-Frame-Options", "SAMEORIGIN");
+  res.setHeader(
+    "Content-Security-Policy",
+    "frame-ancestors 'self'; base-uri 'self'; object-src 'none'"
+  );
+  res.setHeader("Referrer-Policy", "no-referrer");
+  res.setHeader("Permissions-Policy", "camera=(), microphone=(), geolocation=()");
+  if (secureCookieRequired(req)) {
+    res.setHeader("Strict-Transport-Security", "max-age=15552000");
+  }
+  next();
+});
 
 // Envoi vidéo : le fichier part directement dans le pipeline (lu en flux par
 // FFmpeg), sans être écrit en entier sur disque. Le repli disque n'est fait
@@ -222,14 +247,17 @@ app.get("/login", (req, res) => {
   res.sendFile(loginPagePath);
 });
 
-app.post("/api/auth/login", express.json(), async (req, res) => {
+app.post("/api/auth/login", express.json({ limit: "16kb" }), async (req, res) => {
   const username = typeof req.body?.username === "string" ? req.body.username.trim() : "";
   const password = typeof req.body?.password === "string" ? req.body.password : "";
   if (!username || !password) {
     return res.status(400).json({ error: "Renseigne ton identifiant et ton mot de passe." });
   }
+  if (username.length > 64 || password.length > 1024) {
+    return res.status(400).json({ error: "Identifiant ou mot de passe invalide." });
+  }
   const key = loginAttemptKey(req, username);
-  const retrySeconds = loginRetrySeconds(key);
+  const retrySeconds = Math.max(loginRetrySeconds(key), loginIpRetrySeconds(req));
   if (retrySeconds > 0) {
     res.setHeader("Retry-After", String(retrySeconds));
     return res.status(429).json({
@@ -240,9 +268,11 @@ app.post("/api/auth/login", express.json(), async (req, res) => {
     const user = await verifyCredentials(username, password);
     if (!user) {
       recordLoginFailure(key);
+      recordLoginIpFailure(req);
       return res.status(401).json({ error: "Identifiant ou mot de passe incorrect." });
     }
     clearLoginFailures(key);
+    clearLoginIpFailures(req);
     setSessionCookie(req, res, user.username);
     res.setHeader("Cache-Control", "no-store");
     res.json({
@@ -259,6 +289,9 @@ app.post("/api/auth/login", express.json(), async (req, res) => {
 });
 
 app.post("/api/auth/logout", (req, res) => {
+  // Révoque aussi le cookie côté serveur : un cookie copié avant la
+  // déconnexion reste refusé jusqu'à son expiration.
+  revokeSessionFromRequest(req);
   clearSessionCookie(req, res);
   res.setHeader("Cache-Control", "no-store");
   res.json({ ok: true });
@@ -288,12 +321,39 @@ function clientIpFromRequest(req) {
 
 // ---------- API des workers FFmpeg (authentification par jeton Bearer) ----------
 
+const workerAuthFailures = new Map();
+
 function requireWorkerAuth(req, res) {
+  const ip = clientIpFromRequest(req) || "inconnu";
+  const now = Date.now();
+  const blocked = workerAuthFailures.get(ip);
+  if (blocked?.lockedUntil && blocked.lockedUntil > now) {
+    res.status(429).json({ error: "Trop de tentatives d'authentification worker. Réessaie plus tard." });
+    return null;
+  }
   const auth = workerAuthFromRequest(req);
   if (!auth) {
+    const current =
+      blocked && now - blocked.firstAt <= 15 * 60_000
+        ? blocked
+        : { count: 0, firstAt: now, lockedUntil: 0 };
+    current.count += 1;
+    if (current.count >= 30) current.lockedUntil = now + 10 * 60_000;
+    workerAuthFailures.set(ip, current);
+    if (workerAuthFailures.size > 2000) {
+      for (const [key, value] of workerAuthFailures) {
+        if (!(value.lockedUntil > now) && now - value.firstAt > 15 * 60_000) {
+          workerAuthFailures.delete(key);
+        }
+      }
+      while (workerAuthFailures.size > 5000) {
+        workerAuthFailures.delete(workerAuthFailures.keys().next().value);
+      }
+    }
     res.status(401).json({ error: "Jeton worker invalide ou absent." });
     return null;
   }
+  workerAuthFailures.delete(ip);
   return auth;
 }
 
@@ -407,27 +467,10 @@ app.post("/api/workers/jobs/:id/complete", express.json({ limit: "2mb" }), async
     if (!check.ok) return sendWorkerResult(res, check);
     const job = check.job;
     const playlist = typeof body.playlist === "string" ? body.playlist : "";
-    if (
-      playlist.length < 20 ||
-      playlist.length > 1_000_000 ||
-      !playlist.startsWith("#EXTM3U") ||
-      !playlist.includes("#EXT-X-ENDLIST")
-    ) {
-      return res.status(400).json({ error: "Playlist invalide envoyée par le worker." });
-    }
-    if (!playlist.includes("#EXT-X-KEY") || !playlist.includes(`/key/${id}?k=`)) {
-      return res.status(400).json({ error: "La playlist ne contient pas la clé AES du contenu." });
-    }
-    const list = Array.isArray(job.segments) ? job.segments : [];
-    if (list.length === 0) {
-      return res.status(409).json({ error: "Aucun segment n'a été enregistré pour ce contenu." });
-    }
-    for (const segment of list) {
-      if (!segment?.segment || !playlist.includes(segment.segment)) {
-        return res.status(409).json({
-          error: `Segment absent de la playlist : ${segment?.segment || "inconnu"}.`,
-        });
-      }
+    const playlistError = validateWorkerPlaylist(playlist, job);
+    if (playlistError) {
+      const status = /Aucun segment/.test(playlistError) ? 409 : 400;
+      return res.status(status).json({ error: playlistError });
     }
     const jobDir = path.join(config.outputsDir, id);
     const playlistPath = path.join(jobDir, "master.m3u8");
@@ -509,6 +552,7 @@ function sendPublicPageError(res, status, message) {
   res.status(status);
   res.setHeader("Cache-Control", "no-store, max-age=0");
   res.setHeader("Pragma", "no-cache");
+  res.setHeader("X-Robots-Tag", "noindex, nofollow");
   res.type("html").send(`<!doctype html>
 <html lang="fr"><head><meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" /><title>Lecture — TK-CDN</title><link rel="stylesheet" href="/style.css" /></head>
 <body class="player-page"><div id="overlay" class="overlay is-error"><div class="overlay-inner"><p>${escapeHtmlText(message)}</p></div></div></body></html>`);
@@ -518,13 +562,14 @@ function sendPublicTextError(res, status, message) {
   res.status(status);
   res.setHeader("Cache-Control", "no-store, max-age=0");
   res.setHeader("Pragma", "no-cache");
+  res.setHeader("X-Robots-Tag", "noindex, nofollow");
   res.type("text/plain").send(message);
 }
 
 // Vérifie le lien de partage stable d'un média et que la vidéo est prête.
 function resolveShareLink(rawJobId, rawToken) {
   const jobId = String(rawJobId || "").toLowerCase();
-  const token = typeof rawToken === "string" ? rawToken.trim() : "";
+  const token = typeof rawToken === "string" ? rawToken : "";
   if (!token) {
     return { status: 401, message: "Lien public incomplet : jeton de partage manquant." };
   }
@@ -554,8 +599,9 @@ function resolveShareLink(rawJobId, rawToken) {
 app.get("/player.html", async (req, res) => {
   res.setHeader("Cache-Control", "no-store, max-age=0");
   res.setHeader("Pragma", "no-cache");
+  res.setHeader("X-Robots-Tag", "noindex, nofollow");
   const jobParam = typeof req.query.job === "string" ? req.query.job : "";
-  const tokenParam = typeof req.query.t === "string" ? req.query.t.trim() : "";
+  const tokenParam = typeof req.query.t === "string" ? req.query.t : "";
   if (tokenParam) {
     const link = resolveShareLink(jobParam, tokenParam);
     if (link.status !== 200) return sendPublicPageError(res, link.status, link.message);
@@ -592,7 +638,13 @@ app.get("/player.html", async (req, res) => {
   return res.sendFile(playerPagePath);
 });
 
-app.use(express.static(config.publicDir));
+app.use(
+  express.static(config.publicDir, {
+    setHeaders(res, filePath) {
+      if (String(filePath).endsWith(".html")) res.setHeader("Cache-Control", "no-store");
+    },
+  })
+);
 
 // hls.js servi localement (pas de dépendance à un CDN externe pour le lecteur).
 app.get("/vendor/hls.min.js", (req, res) => {
@@ -600,6 +652,7 @@ app.get("/vendor/hls.min.js", (req, res) => {
 });
 
 app.get("/api/config", (req, res) => {
+  res.setHeader("Cache-Control", "no-store");
   res.json({
     tiktokConfigured: config.tiktokConfigured,
     dropboxConfigured: config.dropboxConfigured,
@@ -2158,12 +2211,10 @@ app.delete("/api/contents/:id", requireTiktok, async (req, res) => {
     });
   }
 
-  // Images rattachées à CE contenu uniquement : file_id enregistrés + images
-  // dont le nom porte l'identifiant du contenu. Les autres sont ignorées.
+  // Images rattachées à CE contenu uniquement : seules les images dont le nom
+  // porte le préfixe <id>-seg_ sont supprimées. Un file_id arbitraire présent
+  // dans job.segments ne suffit jamais (archive falsifiée, import, etc.).
   const owned = new Set();
-  for (const segment of job?.segments || []) {
-    if (segment.fileId) owned.add(String(segment.fileId));
-  }
   const prefix = `${id}-seg_`;
   for (const image of library) {
     if (String(image.name || "").startsWith(prefix)) owned.add(String(image.fileId));
@@ -2354,6 +2405,7 @@ app.get("/api/status", async (req, res) => {
 app.get("/api/library", requireTiktok, async (req, res) => {
   try {
     const images = (await listLibrary()).filter((image) => !isRecentlyDeleted(image));
+    res.setHeader("Cache-Control", "no-store");
     res.json({ images: libraryImagesForUser(images, req.user) });
   } catch (err) {
     console.error("[library]", err);
@@ -2399,7 +2451,7 @@ app.delete("/api/library", requireTiktok, express.json(), async (req, res) => {
 app.get("/hls/:jobId/:file", async (req, res) => {
   const { jobId, file } = req.params;
   const job = getJob(jobId);
-  if (!job || !ownsJob(job, req.user) || file !== "master.m3u8" || !job?.segments?.length) {
+  if (!job || !ownsJob(job, req.user) || file !== "master.m3u8" || !job?.segments?.length || !job.token) {
     return res.status(404).end("Introuvable");
   }
   const playlistPath = path.join(config.outputsDir, jobId, "master.m3u8");
@@ -2407,12 +2459,20 @@ app.get("/hls/:jobId/:file", async (req, res) => {
 
   try {
     const urls = await resolveImageUrls(job.segments.map((segment) => segment.webUri));
-    let playlist = await fsp.readFile(playlistPath, "utf8");
+    const segmentUrls = {};
     for (const segment of job.segments) {
-      playlist = playlist.split(segment.segment).join(urls.get(segment.webUri));
+      const cdnUrl = urls.get(segment.webUri);
+      if (!cdnUrl) throw new Error("Segment indisponible.");
+      segmentUrls[segment.segment] = cdnUrl;
     }
+    const storedPlaylist = await fsp.readFile(playlistPath, "utf8");
+    const playlist = rewritePlaylist(storedPlaylist, job, {
+      keyUri: `/key/${jobId}?k=${encodeURIComponent(job.token)}`,
+      segmentUrls,
+    });
     res.setHeader("Content-Type", "application/vnd.apple.mpegurl");
-    res.setHeader("Cache-Control", "no-cache");
+    res.setHeader("Cache-Control", "no-store, max-age=0");
+    res.setHeader("Pragma", "no-cache");
     res.send(playlist);
   } catch (err) {
     console.error(`[hls ${jobId}]`, err);
@@ -2449,7 +2509,7 @@ app.get("/hls-direct/:jobId/master.m3u8", async (req, res) => {
   const access = checkDirectAccess(req, res, jobId);
   if (!access) return;
   const { job, token } = access;
-  if (job.status !== "done" || !Array.isArray(job.segments) || job.segments.length === 0) {
+  if (job.status !== "done" || !Array.isArray(job.segments) || job.segments.length === 0 || !job.token) {
     return res.status(404).end("Introuvable");
   }
   const playlistPath = path.join(config.outputsDir, jobId, "master.m3u8");
@@ -2457,15 +2517,15 @@ app.get("/hls-direct/:jobId/master.m3u8", async (req, res) => {
 
   try {
     const query = encodeURIComponent(token);
-    let playlist = await fsp.readFile(playlistPath, "utf8");
+    const segmentUrls = {};
     for (const segment of job.segments) {
-      const segmentUrl = `/hls-direct/${jobId}/${encodeURIComponent(segment.segment)}?t=${query}`;
-      playlist = playlist.split(segment.segment).join(segmentUrl);
+      segmentUrls[segment.segment] = `/hls-direct/${jobId}/${encodeURIComponent(segment.segment)}?t=${query}`;
     }
-    playlist = playlist.replace(
-      /(#EXT-X-KEY:[^\n]*URI=")[^"]*(")/,
-      (_, before, after) => `${before}/hls-direct/${jobId}/key?t=${query}${after}`
-    );
+    const storedPlaylist = await fsp.readFile(playlistPath, "utf8");
+    const playlist = rewritePlaylist(storedPlaylist, job, {
+      keyUri: `/hls-direct/${jobId}/key?t=${query}`,
+      segmentUrls,
+    });
     res.setHeader("Content-Type", "application/vnd.apple.mpegurl");
     res.setHeader("Cache-Control", "no-store");
     res.send(playlist);
@@ -2554,7 +2614,7 @@ function checkPublicPlayback(req, res, rawJobId) {
     sendPublicTextError(res, 404, "Média introuvable ou retiré.");
     return null;
   }
-  const token = typeof req.query.t === "string" ? req.query.t.trim() : "";
+  const token = typeof req.query.t === "string" ? req.query.t : "";
   if (!token) {
     sendPublicTextError(res, 401, "Jeton de lecture manquant : ouvre le player public pour en obtenir un.");
     return null;
@@ -2621,16 +2681,17 @@ app.get("/api/public/player/:jobId/master.m3u8", async (req, res) => {
   try {
     const urls = await resolveImageUrls(entries.map((segment) => segment.webUri));
     const query = encodeURIComponent(token);
-    let playlist = await fsp.readFile(playlistPath, "utf8");
+    const segmentUrls = {};
     for (const segment of entries) {
       const cdnUrl = urls.get(segment.webUri);
       if (!cdnUrl) return sendPublicTextError(res, 502, "Segment indisponible.");
-      playlist = playlist.split(segment.segment).join(cdnUrl);
+      segmentUrls[segment.segment] = cdnUrl;
     }
-    playlist = playlist.replace(
-      /(#EXT-X-KEY:[^\n]*URI=")[^"]*(")/,
-      (_, before, after) => `${before}/api/public/player/${jobId}/key?t=${query}${after}`
-    );
+    const storedPlaylist = await fsp.readFile(playlistPath, "utf8");
+    const playlist = rewritePlaylist(storedPlaylist, job, {
+      keyUri: `/api/public/player/${jobId}/key?t=${query}`,
+      segmentUrls,
+    });
     res.setHeader("Content-Type", "application/vnd.apple.mpegurl");
     res.setHeader("Cache-Control", "no-store, max-age=0");
     res.setHeader("Pragma", "no-cache");
@@ -2960,6 +3021,11 @@ app.listen(config.port, config.host, () => {
   if (!config.tiktokConfigured) {
     console.warn(
       "Attention : TikTok n'est pas configuré (TIKTOK_ORG_ID / TIKTOK_COOKIE). L'envoi de vidéos est désactivé."
+    );
+  }
+  if (config.workers.token && config.workers.token.length < 24) {
+    console.warn(
+      "Attention : WORKER_TOKEN est court (moins de 24 caractères). Utilise un jeton long et aléatoire, ou les jetons dédiés créés dans l'onglet Workers."
     );
   }
   if (!config.dropboxConfigured) {
