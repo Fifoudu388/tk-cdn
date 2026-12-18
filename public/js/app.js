@@ -24,7 +24,9 @@ const panels = {
   media: document.getElementById("panel-media"),
   contents: document.getElementById("panel-contents"),
   library: document.getElementById("panel-library"),
+  workers: document.getElementById("panel-workers"),
 };
+const workerTab = document.getElementById("tab-workers");
 
 const userNameEl = document.getElementById("userName");
 const logoutBtn = document.getElementById("logoutBtn");
@@ -83,6 +85,8 @@ function activateTab(name, updateHash = true) {
   if (name === "library") window.TkLibrary?.activate();
   if (name === "media") window.TkMedia?.activate();
   if (name === "contents") window.TkContents?.activate();
+  if (name === "workers") window.TkWorkers?.activate();
+  else window.TkWorkers?.deactivate();
 }
 
 function tabFromHash() {
@@ -106,6 +110,10 @@ fetch("/api/config")
     if (cfg.user && userNameEl) {
       userNameEl.textContent = cfg.user.username;
       userNameEl.title = cfg.user.role === "admin" ? "Compte administrateur" : "Compte utilisateur";
+    }
+    if (workerTab && cfg.user?.role === "admin") {
+      workerTab.hidden = false;
+      window.TkWorkers?.init();
     }
     configured = Boolean(cfg.tiktokConfigured);
     if (!configured) {
@@ -390,12 +398,17 @@ function renderJob(job) {
   });
 
   if (stage === "queued") {
-    progressDetail.textContent = "Préparation de la conversion…";
+    progressDetail.textContent =
+      job.queue === "distributed"
+        ? job.workerName
+          ? `Traité par ${job.workerName}…`
+          : "En attente d'un worker FFmpeg…"
+        : "Préparation de la conversion…";
     if (percent != null) setProgress(percent);
     return;
   }
   if (stage === "converting") {
-    const parts = ["Conversion FFmpeg"];
+    const parts = [job.workerName ? `Conversion FFmpeg (${job.workerName})` : "Conversion FFmpeg"];
     parts.push(percent != null ? `${percent} %` : "calcul…");
     if (Number.isFinite(job.speed) && job.speed > 0) {
       parts.push(`vitesse ${job.speed.toFixed(1).replace(".", ",")}×`);

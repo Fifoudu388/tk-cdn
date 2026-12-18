@@ -246,6 +246,9 @@
       percent != null ? `${percent} %` : item.status === "error" ? "—" : "…";
     const tone = item.status === "error" ? " is-error" : item.status === "done" ? " is-done" : "";
     const metaParts = [statusTag(item), `<span>${escapeHtml(formatDate(item.createdAt))}</span>`];
+    if (item.workerName) {
+      metaParts.push(`<span>Worker : ${escapeHtml(item.workerName)}</span>`);
+    }
     if (item.duration) metaParts.push(`<span>${escapeHtml(formatDuration(item.duration))}</span>`);
     if (item.size && !item.localUpload) metaParts.push(`<span>${escapeHtml(formatSize(item.size))}</span>`);
 
@@ -295,6 +298,7 @@
       item.status,
       item.stage,
       item.stageLabel,
+      item.workerName || null,
       item.stageHint,
       item.percent,
       item.segmentsUploaded,

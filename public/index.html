@@ -89,6 +89,20 @@
             <span>Bibliothèque</span>
             <span class="tab-badge" id="libraryBadge" hidden>0</span>
           </button>
+          <button
+            type="button"
+            class="tab"
+            id="tab-workers"
+            role="tab"
+            aria-selected="false"
+            aria-controls="panel-workers"
+            data-tab="workers"
+            hidden
+          >
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="7" rx="2" /><rect x="3" y="13" width="18" height="7" rx="2" /><path d="M7 7.5h.01M7 16.5h.01M11 7.5h6M11 16.5h6" /></svg>
+            <span>Workers</span>
+            <span class="tab-badge" id="workersBadge" hidden>0</span>
+          </button>
         </nav>
 
         <div class="topbar-user">
@@ -464,6 +478,68 @@
           <p class="muted">Envoie une vidéo depuis l'onglet Convertir : ses segments apparaîtront ici.</p>
         </div>
       </section>
+
+      <!-- Onglet Workers (administrateur uniquement) -->
+      <section class="panel" id="panel-workers" role="tabpanel" aria-labelledby="tab-workers" hidden>
+        <div class="hero compact">
+          <p class="eyebrow">Workers FFmpeg <span>·</span> File distribuée</p>
+          <h1>Délègue les conversions à des <em>workers</em>.</h1>
+          <p class="lead">
+            Le serveur garde les comptes, les médias, l'état et Dropbox. Les workers exécutent
+            FFmpeg et envoient les segments à TikTok, en parallèle, pour réduire la file d'attente.
+          </p>
+        </div>
+
+        <div id="workersSummary" class="workers-summary"></div>
+
+        <section class="card workers-create">
+          <div class="card-head">
+            <div>
+              <h2>Ajouter un worker</h2>
+              <p class="muted">
+                Génère un jeton pour un autre serveur ou une machine. Le worker reçoit la
+                configuration TikTok du serveur et n'a pas besoin de Dropbox.
+              </p>
+            </div>
+          </div>
+          <form id="workerForm" class="worker-form">
+            <label class="field">
+              <span class="field-label">Nom du worker</span>
+              <span class="field-input">
+                <input id="workerNameInput" type="text" maxlength="60" placeholder="Worker 2" required autocomplete="off" />
+              </span>
+            </label>
+            <label class="field">
+              <span class="field-label">Jobs simultanés</span>
+              <span class="field-input">
+                <input id="workerConcurrencyInput" type="number" min="1" max="8" step="1" value="1" required />
+                <span class="field-unit">max</span>
+              </span>
+            </label>
+            <button type="submit" id="workerCreateBtn" class="btn primary">
+              <span>Générer le jeton</span>
+            </button>
+          </form>
+          <p id="workerMessage" class="callout error" hidden></p>
+          <p class="hint">
+            Le jeton n'est affiché qu'une seule fois. Pour un worker défini par variable
+            d'environnement, utilise <code>WORKER_TOKEN</code> sur le serveur.
+          </p>
+        </section>
+
+        <div class="section-head">
+          <h2>Workers connectés</h2>
+          <div class="workers-head-actions">
+            <span class="muted" id="workersCount"></span>
+            <button type="button" id="workersRefresh" class="btn ghost icon-btn" title="Actualiser" aria-label="Actualiser les workers">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2.3 5.7M20 5v6h-6" /></svg>
+            </button>
+          </div>
+        </div>
+
+        <div id="workersList" class="workers-list"></div>
+        <div id="workersSkeleton" class="workers-list" hidden></div>
+      </section>
     </main>
 
     <footer class="foot">Démo éducative · les images sont stockées sur ton compte TikTok Business.</footer>
@@ -600,6 +676,42 @@
       </div>
     </dialog>
 
+    <dialog id="workerTokenDialog" class="dialog worker-token-dialog" aria-labelledby="workerTokenTitle">
+      <div class="dialog-body">
+        <div class="dialog-icon rename-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="7" rx="2" /><rect x="3" y="13" width="18" height="7" rx="2" /><path d="M7 7.5h.01M7 16.5h.01M11 7.5h6M11 16.5h6" /></svg>
+        </div>
+        <h2 id="workerTokenTitle">Worker ajouté</h2>
+        <p class="muted" id="workerTokenIntro"></p>
+        <pre id="workerTokenConfig" class="worker-token-code" tabindex="0"></pre>
+        <p class="dialog-warn">
+          Copie ce jeton maintenant : il n'est plus affiché ensuite. Ne le partage pas et ne le
+          mets pas dans Git.
+        </p>
+        <div class="dialog-actions">
+          <button type="button" class="btn secondary" id="workerTokenCopy">Copier la configuration</button>
+          <button type="button" class="btn primary" id="workerTokenClose">Fermer</button>
+        </div>
+      </div>
+    </dialog>
+
+    <dialog id="workerDeleteDialog" class="dialog" aria-labelledby="workerDeleteTitle">
+      <div class="dialog-body">
+        <div class="dialog-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h16M9 7V5a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2m-8 0 1 12a2 2 0 0 0 2 2h4a2 2 0 0 0 2-2l1-12M10 11v6M14 11v6" /></svg>
+        </div>
+        <h2 id="workerDeleteTitle">Révoquer ce worker ?</h2>
+        <p class="muted" id="workerDeleteText"></p>
+        <p class="dialog-warn">
+          Son jeton devient invalide et ses jobs en cours sont remis en file pour un autre worker.
+        </p>
+        <div class="dialog-actions">
+          <button type="button" class="btn ghost" id="workerDeleteCancel">Annuler</button>
+          <button type="button" class="btn danger" id="workerDeleteOk">Révoquer le worker</button>
+        </div>
+      </div>
+    </dialog>
+
     <dialog id="mediaCoverDialog" class="dialog" aria-labelledby="mediaCoverTitle">
       <div class="dialog-body">
         <div class="dialog-icon rename-icon" aria-hidden="true">
@@ -626,6 +738,7 @@
     <script src="/js/media.js"></script>
     <script src="/js/contents.js"></script>
     <script src="/js/status.js"></script>
+    <script src="/js/workers.js"></script>
     <script src="/js/app.js"></script>
   </body>
 </html>

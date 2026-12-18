@@ -74,7 +74,29 @@ import {
   updateMediaItem,
   verifyPublicPlayToken,
 } from "./lib/media.js";
-import { resumeJob, startJobFromStream } from "./lib/pipeline.js";
+import {
+  enqueueJobFromStream,
+  finalizeWorkerJob,
+  resumeJob,
+  runQueuedLocalJob,
+  startJobFromStream,
+} from "./lib/pipeline.js";
+import {
+  addWorkerSegment,
+  claimWorkerJob,
+  createManagedWorker,
+  deleteManagedWorker,
+  failWorkerJob,
+  heartbeatWorker,
+  isDistributedMode,
+  listWorkersView,
+  progressWorkerJob,
+  progressWorkerSegmentSource,
+  startWorkerManager,
+  validateWorkerLease,
+  WorkerError,
+  workerAuthFromRequest,
+} from "./lib/workers.js";
 import { deleteImages, listLibrary, resolveImageUrls, uploadPng } from "./lib/tiktok.js";
 import {
   applyUsersSnapshot,
@@ -159,7 +181,10 @@ const upload = multer({
         size: Number.isFinite(contentLength) && contentLength > 0 ? contentLength : null,
         owner: req.user?.username || null,
       };
-      startJobFromStream(file.stream, seg, meta, requestedId)
+      const startPipeline = isDistributedMode()
+        ? enqueueJobFromStream
+        : startJobFromStream;
+      startPipeline(file.stream, seg, meta, requestedId)
         .then(({ job, uploadDone }) => {
           req.streamJob = job;
           uploadDone.then(
@@ -255,6 +280,176 @@ function clientIpFromRequest(req) {
     ""
   );
 }
+
+// ---------- API des workers FFmpeg (authentification par jeton Bearer) ----------
+
+function requireWorkerAuth(req, res) {
+  const auth = workerAuthFromRequest(req);
+  if (!auth) {
+    res.status(401).json({ error: "Jeton worker invalide ou absent." });
+    return null;
+  }
+  return auth;
+}
+
+function sendWorkerResult(res, result, okStatus = 200) {
+  res.setHeader("Cache-Control", "no-store");
+  if (result?.ok === false) {
+    return res.status(result.status || 400).json({ error: result.error || "Requête refusée." });
+  }
+  res.status(okStatus).json(result);
+}
+
+app.post("/api/workers/heartbeat", express.json(), async (req, res) => {
+  const auth = requireWorkerAuth(req, res);
+  if (!auth) return;
+  try {
+    const result = await heartbeatWorker(auth, req.body || {});
+    sendWorkerResult(res, result);
+  } catch (err) {
+    console.error("[workers heartbeat]", err.message);
+    res.status(500).json({ error: "Erreur interne du serveur." });
+  }
+});
+
+app.post("/api/workers/claim", express.json(), async (req, res) => {
+  const auth = requireWorkerAuth(req, res);
+  if (!auth) return;
+  try {
+    const result = await claimWorkerJob(auth, req.body || {});
+    sendWorkerResult(res, result);
+  } catch (err) {
+    console.error("[workers claim]", err.message);
+    res.status(500).json({ error: "Erreur interne du serveur." });
+  }
+});
+
+app.get("/api/workers/jobs/:id/source", async (req, res) => {
+  const auth = requireWorkerAuth(req, res);
+  if (!auth) return;
+  const leaseId = typeof req.headers["x-worker-lease"] === "string"
+    ? req.headers["x-worker-lease"]
+    : "";
+  try {
+    const check = await progressWorkerSegmentSource(auth.workerId, req.params.id, leaseId);
+    if (!check.ok) {
+      return res.status(check.status || 409).json({ error: check.error || "Accès refusé." });
+    }
+    res.setHeader("Content-Type", "application/octet-stream");
+    res.setHeader("Content-Length", String(check.size));
+    res.setHeader("Content-Disposition", "attachment; filename=\"source\"");
+    res.setHeader("Cache-Control", "no-store");
+    const stream = fs.createReadStream(check.path);
+    stream.on("error", (err) => {
+      console.error(`[workers source ${req.params.id}]`, err.message);
+      if (!res.headersSent) res.status(500).json({ error: "Lecture de la vidéo source impossible." });
+      else res.destroy();
+    });
+    res.on("close", () => stream.destroy());
+    stream.pipe(res);
+  } catch (err) {
+    console.error(`[workers source ${req.params.id}]`, err.message);
+    if (!res.headersSent) res.status(500).json({ error: "Erreur interne du serveur." });
+  }
+});
+
+app.post("/api/workers/jobs/:id/progress", express.json(), async (req, res) => {
+  const auth = requireWorkerAuth(req, res);
+  if (!auth) return;
+  try {
+    const body = req.body && typeof req.body === "object" ? req.body : {};
+    const result = await progressWorkerJob(auth.workerId, req.params.id, body.leaseId, body);
+    sendWorkerResult(res, result);
+  } catch (err) {
+    console.error(`[workers progress ${req.params.id}]`, err.message);
+    res.status(500).json({ error: "Erreur interne du serveur." });
+  }
+});
+
+app.post("/api/workers/jobs/:id/segment", express.json(), async (req, res) => {
+  const auth = requireWorkerAuth(req, res);
+  if (!auth) return;
+  try {
+    const body = req.body && typeof req.body === "object" ? req.body : {};
+    const result = await addWorkerSegment(auth.workerId, req.params.id, body.leaseId, body);
+    sendWorkerResult(res, result);
+  } catch (err) {
+    console.error(`[workers segment ${req.params.id}]`, err.message);
+    res.status(500).json({ error: "Erreur interne du serveur." });
+  }
+});
+
+app.post("/api/workers/jobs/:id/fail", express.json(), async (req, res) => {
+  const auth = requireWorkerAuth(req, res);
+  if (!auth) return;
+  try {
+    const body = req.body && typeof req.body === "object" ? req.body : {};
+    const result = await failWorkerJob(auth.workerId, req.params.id, body.leaseId, body);
+    sendWorkerResult(res, result);
+  } catch (err) {
+    console.error(`[workers fail ${req.params.id}]`, err.message);
+    res.status(500).json({ error: "Erreur interne du serveur." });
+  }
+});
+
+app.post("/api/workers/jobs/:id/complete", express.json({ limit: "2mb" }), async (req, res) => {
+  const auth = requireWorkerAuth(req, res);
+  if (!auth) return;
+  const { id } = req.params;
+  const body = req.body && typeof req.body === "object" ? req.body : {};
+  try {
+    const check = validateWorkerLease(auth.workerId, id, body.leaseId);
+    if (!check.ok) return sendWorkerResult(res, check);
+    const job = check.job;
+    const playlist = typeof body.playlist === "string" ? body.playlist : "";
+    if (
+      playlist.length < 20 ||
+      playlist.length > 1_000_000 ||
+      !playlist.startsWith("#EXTM3U") ||
+      !playlist.includes("#EXT-X-ENDLIST")
+    ) {
+      return res.status(400).json({ error: "Playlist invalide envoyée par le worker." });
+    }
+    if (!playlist.includes("#EXT-X-KEY") || !playlist.includes(`/key/${id}?k=`)) {
+      return res.status(400).json({ error: "La playlist ne contient pas la clé AES du contenu." });
+    }
+    const list = Array.isArray(job.segments) ? job.segments : [];
+    if (list.length === 0) {
+      return res.status(409).json({ error: "Aucun segment n'a été enregistré pour ce contenu." });
+    }
+    for (const segment of list) {
+      if (!segment?.segment || !playlist.includes(segment.segment)) {
+        return res.status(409).json({
+          error: `Segment absent de la playlist : ${segment?.segment || "inconnu"}.`,
+        });
+      }
+    }
+    const jobDir = path.join(config.outputsDir, id);
+    const playlistPath = path.join(jobDir, "master.m3u8");
+    const tmpPath = path.join(
+      jobDir,
+      `.master.m3u8.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`
+    );
+    const rawDuration = Number(body.duration);
+    const duration = Number.isFinite(rawDuration) && rawDuration > 0 ? rawDuration : null;
+    // Verrou de finalisation posé de façon synchrone : une requête /fail ou
+    // /progress concurrente est refusée (409) et le bail n'expire plus.
+    updateJob(id, { completing: true });
+    try {
+      await fsp.writeFile(tmpPath, playlist, { encoding: "utf8", mode: 0o600 });
+      await fsp.rename(tmpPath, playlistPath);
+      await finalizeWorkerJob(job, { duration });
+      res.setHeader("Cache-Control", "no-store");
+      res.json({ ok: true, id, status: "done" });
+    } catch (err) {
+      updateJob(id, { completing: false });
+      throw err;
+    }
+  } catch (err) {
+    console.error(`[workers complete ${id}]`, err.message);
+    res.status(500).json({ error: err.userMessage || err.message || "Finalisation impossible." });
+  }
+});
 
 // Tout le reste exige une session valide : pages, API, flux HLS et clé AES.
 // Seul le lecteur public (page + scripts nécessaires) et les routes
@@ -1325,6 +1520,63 @@ app.post("/api/contents/:id/resume", requireTiktok, async (req, res) => {
   } catch (err) {
     console.error(`[resume ${id}]`, err.message);
     res.status(err.statusCode || 500).json({ error: err.userMessage || err.message });
+  }
+});
+
+// ---------- Workers FFmpeg : gestion réservée à l'administrateur ----------
+
+app.get("/api/workers", (req, res) => {
+  res.setHeader("Cache-Control", "no-store");
+  if (!isAdminUser(req.user)) {
+    return res.status(403).json({ error: "La gestion des workers est réservée à l'administrateur." });
+  }
+  try {
+    res.json(listWorkersView());
+  } catch (err) {
+    console.error("[workers]", err.message);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post("/api/workers", express.json(), async (req, res) => {
+  res.setHeader("Cache-Control", "no-store");
+  if (!isAdminUser(req.user)) {
+    return res.status(403).json({ error: "La gestion des workers est réservée à l'administrateur." });
+  }
+  try {
+    const { worker, token } = await createManagedWorker({
+      name: req.body?.name,
+      concurrency: req.body?.concurrency,
+    });
+    res.status(201).json({
+      ok: true,
+      worker,
+      token,
+      serverUrl: `${req.protocol}://${req.get("host")}`,
+    });
+  } catch (err) {
+    if (err instanceof WorkerError) {
+      return res.status(err.statusCode).json({ error: err.userMessage || err.message });
+    }
+    console.error("[workers create]", err.message);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.delete("/api/workers/:id", async (req, res) => {
+  res.setHeader("Cache-Control", "no-store");
+  if (!isAdminUser(req.user)) {
+    return res.status(403).json({ error: "La gestion des workers est réservée à l'administrateur." });
+  }
+  try {
+    const result = await deleteManagedWorker(req.params.id);
+    res.json(result);
+  } catch (err) {
+    if (err instanceof WorkerError) {
+      return res.status(err.statusCode).json({ error: err.userMessage || err.message });
+    }
+    console.error("[workers delete]", err.message);
+    res.status(500).json({ error: err.message });
   }
 });
 
@@ -2416,8 +2668,19 @@ const playTokenPurgeTimer = setInterval(() => purgeExpiredPublicPlayTokens(), 10
 playTokenPurgeTimer.unref?.();
 purgeExpiredPublicPlayTokens();
 
+// Démarre la file distribuée : reprise des jobs interrompus, surveillance des
+// baux des workers et worker local intégré (si WORKER_LOCAL n'est pas désactivé).
+await startWorkerManager({ runLocalJob: runQueuedLocalJob }).catch((err) => {
+  console.warn("Gestionnaire de workers indisponible :", err.message);
+});
+
 app.listen(config.port, config.host, () => {
   console.log(`Serveur démarré sur http://${config.host}:${config.port} (données : ${config.dataDir})`);
+  if (config.workers.distributedSetting === "on") {
+    console.log(
+      `File distribuée active (WORKER_DISTRIBUTED=on), worker local ${config.workers.localEnabled ? "activé" : "désactivé"}.`
+    );
+  }
   if (!config.tiktokConfigured) {
     console.warn(
       "Attention : TikTok n'est pas configuré (TIKTOK_ORG_ID / TIKTOK_COOKIE). L'envoi de vidéos est désactivé."

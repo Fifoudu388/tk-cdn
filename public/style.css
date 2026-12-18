@@ -3971,3 +3971,306 @@ body.login-page {
     font-size: 0.78rem;
   }
 }
+
+/* ---------- Onglet Workers (administrateur) ---------- */
+
+.workers-summary {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+  margin-bottom: 1.25rem;
+}
+
+.workers-mode {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+  flex-wrap: wrap;
+  padding: 1rem 1.15rem;
+  border-radius: 16px;
+  border: 1px solid var(--border);
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.055), rgba(255, 255, 255, 0.025));
+}
+
+.workers-mode.is-distributed {
+  border-color: rgba(61, 219, 180, 0.35);
+  background: linear-gradient(180deg, rgba(61, 219, 180, 0.08), rgba(255, 255, 255, 0.02));
+}
+
+.workers-mode-title {
+  margin: 0 0 0.25rem;
+  font-family: var(--font-display);
+  font-weight: 600;
+  font-size: 1.02rem;
+}
+
+.workers-mode .muted {
+  margin: 0;
+  font-size: 0.85rem;
+  max-width: 52ch;
+}
+
+.workers-queue {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 0.5rem;
+  min-width: 260px;
+  flex: 1 1 280px;
+}
+
+.workers-queue .stat {
+  padding: 0.55rem 0.65rem;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: rgba(255, 255, 255, 0.035);
+}
+
+.workers-queue .stat-label {
+  display: block;
+  font-size: 0.68rem;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+
+.workers-queue .stat-value {
+  display: block;
+  margin-top: 0.15rem;
+  font-family: var(--font-display);
+  font-weight: 600;
+  font-size: 0.98rem;
+  color: var(--text);
+}
+
+.workers-note {
+  margin: 0;
+  color: var(--faint);
+  font-size: 0.82rem;
+  line-height: 1.5;
+}
+
+.workers-note code,
+.worker-hint-inline code,
+.workers-create code {
+  font-family: var(--mono);
+  font-size: 0.85em;
+  color: var(--muted);
+}
+
+.workers-create {
+  margin-bottom: 1.4rem;
+}
+
+.worker-form {
+  display: flex;
+  align-items: flex-end;
+  flex-wrap: wrap;
+  gap: 0.75rem;
+  margin-top: 0.9rem;
+}
+
+.worker-form .field {
+  flex: 1 1 190px;
+}
+
+.worker-form .btn {
+  flex: 0 0 auto;
+}
+
+.workers-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+}
+
+.workers-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.85rem;
+}
+
+.worker-card {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+  min-width: 0;
+  padding: 1.2rem 1.3rem;
+  border-radius: 16px;
+  border: 1px solid var(--border);
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.055), rgba(255, 255, 255, 0.025));
+  box-shadow: 0 18px 40px -32px rgba(0, 0, 0, 0.9);
+  animation: rise 0.3s ease both;
+}
+
+.worker-card.is-busy {
+  border-color: rgba(139, 124, 255, 0.35);
+}
+
+.worker-card.is-offline {
+  opacity: 0.78;
+}
+
+.worker-card.skeleton {
+  animation: none;
+}
+
+.worker-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 0.75rem;
+  flex-wrap: wrap;
+}
+
+.worker-title-wrap {
+  flex: 1 1 220px;
+  min-width: 0;
+}
+
+.worker-name-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+
+.worker-name {
+  margin: 0;
+  font-family: var(--font-display);
+  font-size: 1.02rem;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  overflow-wrap: anywhere;
+}
+
+.worker-source {
+  font-size: 0.72rem;
+  color: var(--muted);
+  padding: 0.15rem 0.5rem;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: rgba(255, 255, 255, 0.03);
+}
+
+.worker-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.35rem 0.65rem;
+  margin-top: 0.4rem;
+  color: var(--muted);
+  font-size: 0.8rem;
+}
+
+.worker-actions {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.worker-hint-inline {
+  color: var(--faint);
+  font-size: 0.78rem;
+}
+
+.worker-idle {
+  margin: 0;
+  color: var(--faint);
+  font-size: 0.82rem;
+}
+
+.worker-jobs {
+  display: flex;
+  flex-direction: column;
+  gap: 0.6rem;
+}
+
+.worker-job {
+  padding: 0.65rem 0.75rem;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: rgba(255, 255, 255, 0.03);
+}
+
+.worker-job-top {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0.75rem;
+}
+
+.worker-job-name {
+  font-weight: 600;
+  font-size: 0.88rem;
+  overflow-wrap: anywhere;
+}
+
+.worker-job-percent {
+  font-family: var(--font-display);
+  font-weight: 600;
+  color: var(--accent-soft);
+  font-variant-numeric: tabular-nums;
+}
+
+.worker-job-detail {
+  margin: 0.15rem 0 0.45rem;
+  color: var(--faint);
+  font-size: 0.78rem;
+}
+
+.worker-token-dialog {
+  max-width: 560px;
+}
+
+.worker-token-code {
+  margin: 0.35rem 0 0;
+  padding: 0.85rem 0.95rem;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: rgba(0, 0, 0, 0.32);
+  color: var(--text);
+  font-family: var(--mono);
+  font-size: 0.78rem;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 260px;
+  overflow: auto;
+}
+
+@media (max-width: 720px) {
+  .workers-queue {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    min-width: 0;
+    width: 100%;
+  }
+
+  .worker-form .btn,
+  .worker-actions .btn {
+    width: 100%;
+    justify-content: center;
+  }
+
+  .worker-actions {
+    width: 100%;
+  }
+}
+
+@media (max-width: 900px) {
+  .topbar-inner {
+    flex-wrap: wrap;
+  }
+
+  .tabs {
+    flex-wrap: wrap;
+    justify-content: center;
+  }
+}
+
+@media (max-width: 720px) {
+  .tabs {
+    width: 100%;
+  }
+}

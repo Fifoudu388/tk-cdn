@@ -1,0 +1,372 @@
+// Onglet Workers (administrateur) : liste les workers FFmpeg connectés, la
+// file d'attente et permet de créer ou révoquer un worker avec son jeton.
+(() => {
+  const $ = (id) => document.getElementById(id);
+
+  const summaryEl = $("workersSummary");
+  const listEl = $("workersList");
+  const skeletonEl = $("workersSkeleton");
+  const countEl = $("workersCount");
+  const badgeEl = $("workersBadge");
+  const refreshBtn = $("workersRefresh");
+  const messageEl = $("workerMessage");
+  const form = $("workerForm");
+  const nameInput = $("workerNameInput");
+  const concurrencyInput = $("workerConcurrencyInput");
+  const createBtn = $("workerCreateBtn");
+
+  const tokenDialog = $("workerTokenDialog");
+  const tokenIntro = $("workerTokenIntro");
+  const tokenConfig = $("workerTokenConfig");
+  const tokenCopy = $("workerTokenCopy");
+  const tokenClose = $("workerTokenClose");
+
+  const deleteDialog = $("workerDeleteDialog");
+  const deleteText = $("workerDeleteText");
+  const deleteCancel = $("workerDeleteCancel");
+  const deleteOk = $("workerDeleteOk");
+
+  const state = {
+    activeTab: false,
+    loaded: false,
+    loading: false,
+    data: null,
+    pendingDelete: null,
+    deleting: false,
+  };
+
+  const timeFmt = new Intl.DateTimeFormat("fr-FR", {
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+  });
+
+  function escapeHtml(value) {
+    return String(value).replace(/[&<>"']/g, (c) => ({
+      "&": "&amp;",
+      "<": "&lt;",
+      ">": "&gt;",
+      '"': "&quot;",
+      "'": "&#39;",
+    })[c]);
+  }
+
+  function toast(text, kind = "ok") {
+    if (window.TkToast) return window.TkToast(text, kind);
+    const el = $("toast");
+    if (!el) return;
+    el.textContent = text;
+    el.dataset.kind = kind;
+    el.hidden = false;
+    setTimeout(() => {
+      el.hidden = true;
+    }, 4500);
+  }
+
+  function showMessage(text) {
+    messageEl.textContent = text || "";
+    messageEl.hidden = !text;
+  }
+
+  function pluralJobs(n) {
+    return n > 1 ? `${n} jobs simultanés` : "1 job simultané";
+  }
+
+  function formatDate(ms) {
+    if (!ms) return "jamais";
+    const d = new Date(ms);
+    return Number.isNaN(d.getTime()) ? "jamais" : timeFmt.format(d);
+  }
+
+  function statusInfo(worker) {
+    if (worker.status === "busy") {
+      return { label: "En cours", className: "live" };
+    }
+    if (worker.status === "idle") {
+      return { label: "Disponible", className: "ok" };
+    }
+    if (worker.status === "disabled") {
+      return { label: "Désactivé", className: "warn" };
+    }
+    return { label: "Hors ligne", className: "warn" };
+  }
+
+  function sourceLabel(worker) {
+    if (worker.source === "local") return "Ce serveur";
+    if (worker.source === "env") return "Jeton partagé";
+    return "Jeton dédié";
+  }
+
+  function renderSummary(data) {
+    const distributed = data.mode === "distributed";
+    const modeText = distributed
+      ? "File distribuée active : les nouvelles vidéos sont mises en attente et prises par un worker disponible."
+      : data.distributedSetting === "off"
+        ? "File distribuée désactivée (WORKER_DISTRIBUTED=off) : le serveur convertit directement en flux."
+        : "Mode direct : le serveur convertit en flux tant qu'aucun worker externe n'est connecté.";
+    const queue = data.queue || { queued: 0, active: 0 };
+    const envNote = data.envTokenConfigured
+      ? " Un jeton partagé WORKER_TOKEN est aussi accepté sur le serveur."
+      : "";
+    summaryEl.innerHTML = `
+      <div class="workers-mode ${distributed ? "is-distributed" : ""}">
+        <div>
+          <p class="workers-mode-title">${distributed ? "File distribuée" : "Conversion directe"}</p>
+          <p class="muted">${escapeHtml(modeText)}</p>
+        </div>
+        <div class="workers-queue">
+          <div class="stat"><span class="stat-label">En attente</span><span class="stat-value">${Number(queue.queued) || 0}</span></div>
+          <div class="stat"><span class="stat-label">En cours</span><span class="stat-value">${Number(queue.active) || 0}</span></div>
+          <div class="stat"><span class="stat-label">Délai worker</span><span class="stat-value">${escapeHtml(String(data.leaseSeconds || 30))} s</span></div>
+          <div class="stat"><span class="stat-label">Essais max</span><span class="stat-value">${escapeHtml(String(data.maxAttempts || 3))}</span></div>
+        </div>
+      </div>
+      <p class="workers-note">
+        Le serveur principal garde les comptes, les médias, les clés et Dropbox. Un worker a besoin
+        de <code>WORKER_SERVER_URL</code>, <code>WORKER_TOKEN</code> et de FFmpeg ; il reçoit la
+        configuration TikTok du serveur.${escapeHtml(envNote)}
+      </p>`;
+  }
+
+  function workerCardHtml(worker) {
+    const info = statusInfo(worker);
+    const activeJobs = Array.isArray(worker.activeJobs) ? worker.activeJobs : [];
+    const jobsHtml =
+      activeJobs.length > 0
+        ? `<div class="worker-jobs">${activeJobs
+            .map((job) => {
+              const percent = Number.isFinite(job.percent) ? job.percent : null;
+              return `<div class="worker-job">
+                <div class="worker-job-top">
+                  <span class="worker-job-name">${escapeHtml(job.name || job.id)}</span>
+                  <span class="worker-job-percent">${percent != null ? `${percent} %` : "…"}</span>
+                </div>
+                <div class="worker-job-detail">${escapeHtml(job.stageLabel || job.stage || "Traitement")}</div>
+                <div class="progress-track"><div class="progress-fill" style="width:${percent != null ? percent : 0}%"></div></div>
+              </div>`;
+            })
+            .join("")}</div>`
+        : `<p class="worker-idle">${worker.online ? "Aucun job en cours." : "Aucun contact récent avec le serveur."}</p>`;
+
+    const actions = worker.managed
+      ? `<button type="button" class="btn danger btn-sm" data-action="delete" data-id="${escapeHtml(worker.id)}">Révoquer</button>`
+      : worker.source === "env"
+        ? `<span class="worker-hint-inline">Défini par <code>WORKER_TOKEN</code></span>`
+        : "";
+
+    return `
+      <article class="worker-card${worker.status === "busy" ? " is-busy" : ""}${worker.online ? "" : " is-offline"}">
+        <div class="worker-head">
+          <div class="worker-title-wrap">
+            <div class="worker-name-row">
+              <h3 class="worker-name">${escapeHtml(worker.name)}</h3>
+              <span class="status-tag ${info.className}">${escapeHtml(info.label)}</span>
+              <span class="worker-source">${escapeHtml(sourceLabel(worker))}</span>
+            </div>
+            <div class="worker-meta">
+              <span>${Number(worker.activeJobs?.length) || 0} / ${Number(worker.concurrency) || 1} ${Number(worker.concurrency) > 1 ? "jobs simultanés" : "job simultané"}</span>
+              ${worker.online ? `<span>Dernier contact : ${escapeHtml(formatDate(worker.lastSeen))}</span>` : ""}
+            </div>
+          </div>
+          <div class="worker-actions">${actions}</div>
+        </div>
+        ${jobsHtml}
+      </article>`;
+  }
+
+  function render() {
+    const data = state.data;
+    if (!data) return;
+    renderSummary(data);
+    const workers = Array.isArray(data.workers) ? data.workers : [];
+    const online = workers.filter((worker) => worker.online && worker.status !== "disabled").length;
+    countEl.textContent = `${workers.length} ${workers.length > 1 ? "workers" : "worker"} · ${online} en ligne`;
+    if (badgeEl) {
+      const busy = workers.filter((worker) => worker.status === "busy").length;
+      badgeEl.hidden = busy === 0;
+      badgeEl.textContent = String(busy);
+    }
+    listEl.innerHTML = workers.map(workerCardHtml).join("");
+  }
+
+  function renderSkeleton() {
+    if (skeletonEl.childElementCount > 0) return;
+    skeletonEl.innerHTML = Array.from(
+      { length: 2 },
+      () => `<div class="worker-card skeleton" aria-hidden="true"><div class="sk-line"></div><div class="sk-line short"></div><div class="sk-line tiny"></div></div>`
+    ).join("");
+  }
+
+  async function load({ silent = false } = {}) {
+    if (state.loading) return;
+    state.loading = true;
+    if (!silent) {
+      listEl.innerHTML = "";
+      skeletonEl.hidden = false;
+      renderSkeleton();
+    }
+    if (refreshBtn) refreshBtn.disabled = true;
+    try {
+      const response = await fetch("/api/workers", { cache: "no-store" });
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(payload.error || `Erreur HTTP ${response.status}`);
+      state.data = payload;
+      state.loaded = true;
+      showMessage("");
+      render();
+    } catch (err) {
+      if (!silent) showMessage(`Impossible de charger les workers : ${err.message}`);
+    } finally {
+      state.loading = false;
+      skeletonEl.hidden = true;
+      if (refreshBtn) refreshBtn.disabled = false;
+    }
+  }
+
+  async function createWorker() {
+    if (createBtn.disabled) return;
+    const name = nameInput.value.trim();
+    const concurrency = Math.max(1, Math.min(8, Math.round(Number(concurrencyInput.value) || 1)));
+    if (!name) {
+      showMessage("Donne un nom au worker.");
+      nameInput.focus();
+      return;
+    }
+    showMessage("");
+    createBtn.disabled = true;
+    const span = createBtn.querySelector("span");
+    const previousLabel = span?.textContent;
+    if (span) span.textContent = "Création…";
+    try {
+      const response = await fetch("/api/workers", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name, concurrency }),
+      });
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(payload.error || `Erreur HTTP ${response.status}`);
+      const serverUrl = window.location.origin || payload.serverUrl;
+      const configText = [
+        `WORKER_SERVER_URL=${serverUrl}`,
+        `WORKER_TOKEN=${payload.token}`,
+        `WORKER_NAME=${JSON.stringify(name)}`,
+        `WORKER_CONCURRENCY=${concurrency}`,
+      ].join("\n");
+      tokenIntro.textContent = `Worker « ${name} » créé (${pluralJobs(concurrency)}). Commande de démarrage : node worker.js. Variables à copier sur le worker :`;
+      tokenConfig.textContent = configText;
+      tokenDialog.showModal();
+      form.reset();
+      concurrencyInput.value = "1";
+      await load({ silent: true });
+    } catch (err) {
+      showMessage(`Création impossible : ${err.message}`);
+    } finally {
+      createBtn.disabled = false;
+      if (span && previousLabel) span.textContent = previousLabel;
+    }
+  }
+
+  async function revokeWorker() {
+    const worker = state.pendingDelete;
+    if (!worker || state.deleting) return;
+    state.deleting = true;
+    deleteOk.disabled = true;
+    deleteOk.textContent = "Révocation…";
+    try {
+      const response = await fetch(`/api/workers/${encodeURIComponent(worker.id)}`, {
+        method: "DELETE",
+      });
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(payload.error || `Erreur HTTP ${response.status}`);
+      deleteDialog.close();
+      state.pendingDelete = null;
+      toast(`Worker « ${worker.name} » révoqué.`, "ok");
+      await load({ silent: true });
+    } catch (err) {
+      deleteDialog.close();
+      showMessage(`Révocation impossible : ${err.message}`);
+      toast(`Révocation impossible : ${err.message}`, "error");
+    } finally {
+      state.deleting = false;
+      deleteOk.disabled = false;
+      deleteOk.textContent = "Révoquer le worker";
+    }
+  }
+
+  let pollTimer = null;
+  function schedule() {
+    if (pollTimer) clearTimeout(pollTimer);
+    if (!state.activeTab) return;
+    pollTimer = setTimeout(() => {
+      load({ silent: true }).finally(schedule);
+    }, document.hidden ? 8000 : 3000);
+  }
+
+  form?.addEventListener("submit", (event) => {
+    event.preventDefault();
+    createWorker();
+  });
+  refreshBtn?.addEventListener("click", () => load());
+  listEl?.addEventListener("click", (event) => {
+    const button = event.target.closest("[data-action='delete']");
+    if (!button) return;
+    const workers = Array.isArray(state.data?.workers) ? state.data.workers : [];
+    const worker = workers.find((entry) => entry.id === button.dataset.id);
+    if (!worker) return;
+    state.pendingDelete = worker;
+    deleteText.textContent = `Le worker « ${worker.name} » ne pourra plus se connecter avec son jeton. Ses jobs en cours sont remis en file (ou en échec après le nombre maximal d'essais).`;
+    deleteDialog.showModal();
+  });
+  deleteCancel?.addEventListener("click", () => deleteDialog.close());
+  deleteDialog?.addEventListener("click", (event) => {
+    if (event.target === deleteDialog) deleteDialog.close();
+  });
+  deleteOk?.addEventListener("click", () => revokeWorker());
+
+  tokenClose?.addEventListener("click", () => tokenDialog.close());
+  tokenDialog?.addEventListener("click", (event) => {
+    if (event.target === tokenDialog) tokenDialog.close();
+  });
+  tokenCopy?.addEventListener("click", async () => {
+    const text = tokenConfig.textContent || "";
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(text);
+      } else {
+        const area = document.createElement("textarea");
+        area.value = text;
+        document.body.appendChild(area);
+        area.select();
+        document.execCommand("copy");
+        area.remove();
+      }
+      toast("Configuration du worker copiée.", "ok");
+    } catch {
+      toast("Impossible de copier : sélectionne le texte manuellement.", "error");
+    }
+  });
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden && state.activeTab) load({ silent: true }).finally(schedule);
+  });
+
+  window.TkWorkers = {
+    init() {
+      if (state.activeTab && !state.loaded) load();
+    },
+    activate() {
+      if (state.activeTab) return;
+      state.activeTab = true;
+      load();
+      schedule();
+    },
+    deactivate() {
+      if (!state.activeTab) return;
+      state.activeTab = false;
+      if (pollTimer) clearTimeout(pollTimer);
+      pollTimer = null;
+    },
+    refresh() {
+      if (state.activeTab) load({ silent: true });
+    },
+  };
+})();

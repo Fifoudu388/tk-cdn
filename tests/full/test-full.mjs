@@ -17,6 +17,9 @@ const DIR1 = path.join(FULL_DIR, "run1");
 const DIR2 = path.join(FULL_DIR, "run2");
 const DIR3 = path.join(FULL_DIR, "run3");
 const DIR4 = path.join(FULL_DIR, "run4");
+const DIR5 = path.join(FULL_DIR, "run5");
+const DIR6 = path.join(FULL_DIR, "run6");
+const DIR5_WORKER = path.join(FULL_DIR, "worker5");
 const IP_A = "203.0.113.10";
 const IP_B = "198.51.100.20";
 const FFMPEG = path.join(ROOT, "node_modules", "ffmpeg-static", "ffmpeg");
@@ -50,6 +53,8 @@ function canonical(value) {
 }
 const canon = (value) => JSON.stringify(canonical(value));
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const UUID_RE_TEST = (value) =>
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(String(value || ""));
 
 function makeServerEnv(dir, port, extra = {}) {
   return {
@@ -297,6 +302,73 @@ async function uploadMedia(client, base, samplePath, name, seg = 2) {
   return { id, job };
 }
 
+// Envoie une vidéo sans attendre la fin : en mode distribuée, le job reste
+// en file jusqu'à ce qu'un worker le réclame.
+async function uploadOnly(client, base, samplePath, name, seg = 2) {
+  const id = crypto.randomUUID();
+  const form = new FormData();
+  form.append("seg", String(seg));
+  form.append("video", new Blob([fs.readFileSync(samplePath)], { type: "video/mp4" }), name);
+  const res = await fetch(`${base}/upload?id=${encodeURIComponent(id)}&seg=${seg}`, {
+    method: "POST",
+    headers: client.cookie ? { cookie: client.cookie } : {},
+    body: form,
+  });
+  const data = await res.json().catch(() => ({}));
+  return { id, status: res.status, data };
+}
+
+function makeWorkerEnv(dir, extra = {}) {
+  return {
+    ...process.env,
+    DATA_DIR: dir,
+    MOCK_BASE,
+    TIKTOK_ORG_ID: "",
+    TIKTOK_COOKIE: "",
+    TIKTOK_CSRF_TOKEN: "",
+    ...extra,
+  };
+}
+
+async function startWorkerProcess(dir, extra = {}) {
+  const child = spawn(
+    process.execPath,
+    ["--import", path.join(ROOT, "tests/full/hook.mjs"), "worker.js"],
+    { cwd: ROOT, env: makeWorkerEnv(dir, extra), stdio: ["ignore", "pipe", "pipe"] }
+  );
+  const logs = [];
+  child.stdout.on("data", (d) => logs.push(d.toString()));
+  child.stderr.on("data", (d) => logs.push(d.toString()));
+  try {
+    await waitFor(
+      async () => {
+        if (child.exitCode !== null) return false;
+        return logs.join("").includes("prêt");
+      },
+      15_000,
+      "démarrage du worker FFmpeg"
+    );
+  } catch (err) {
+    throw new Error(`${err.message} — code=${child.exitCode} logs=${logs.join("").slice(-1500)}`);
+  }
+  return { child, logs };
+}
+
+async function stopProcess(child) {
+  if (!child || child.exitCode !== null) return;
+  child.kill("SIGTERM");
+  await new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      child.kill("SIGKILL");
+      resolve();
+    }, 4000);
+    child.once("exit", () => {
+      clearTimeout(timer);
+      resolve();
+    });
+  });
+}
+
 async function uploadCover(client, contentId, buffer, filename = "cover.png", type = "image/png") {
   const form = new FormData();
   form.append("cover", new Blob([buffer], { type }), filename);
@@ -368,6 +440,10 @@ let server1 = null;
 let server2 = null;
 let server3 = null;
 let server4 = null;
+let server5 = null;
+let server6 = null;
+let worker5 = null;
+let workerLogs = [];
 let serverLogs = [];
 try {
   await waitFor(async () => (await mockState())?.images, 10_000, "démarrage du mock");
@@ -379,6 +455,9 @@ try {
   fs.mkdirSync(DIR2, { recursive: true });
   fs.mkdirSync(DIR3, { recursive: true });
   fs.mkdirSync(DIR4, { recursive: true });
+  fs.mkdirSync(DIR5, { recursive: true });
+  fs.mkdirSync(DIR6, { recursive: true });
+  fs.mkdirSync(DIR5_WORKER, { recursive: true });
   const samplePath = path.join(FULL_DIR, "sample.mp4");
   const cover1Path = path.join(FULL_DIR, "cover1.png");
   const cover2Path = path.join(FULL_DIR, "cover2.png");
@@ -1263,6 +1342,374 @@ try {
     "Média supprimé : lien public refusé (403/404)"
   );
 
+  {
+  console.log("7d. Workers FFmpeg : file distribuée, worker externe, bail et interface admin");
+  const ENV_WORKER_TOKEN = "env-worker-token-test-0123456789";
+  server5 = await startServer(DIR5, 3315, {
+    WORKER_LOCAL: "0",
+    WORKER_DISTRIBUTED: "on",
+    WORKER_LEASE_SECONDS: "2",
+    WORKER_MAX_ATTEMPTS: "2",
+    WORKER_TOKEN: ENV_WORKER_TOKEN,
+  });
+  createUserInDir(DIR5, BOB_USER, BOB_PASS);
+  const admin5 = makeClient(server5.base);
+  const bob5 = makeClient(server5.base);
+  eq((await admin5.login(ADMIN_USER, ADMIN_PASS)).status, 200, "Connexion admin sur le serveur 5 (workers)");
+  eq((await bob5.login(BOB_USER, BOB_PASS)).status, 200, "Connexion de bob sur le serveur 5 (workers)");
+  const anon5 = makeClient(server5.base);
+  eq((await anon5.request("GET", "/api/workers")).status, 401, "GET /api/workers sans session refusé (401)");
+  let res = await bob5.request("GET", "/api/workers");
+  eq(res.status, 403, "GET /api/workers refusé à un compte non-admin (403)");
+  res = await bob5.request("POST", "/api/workers", { json: { name: "Interdit", concurrency: 1 } });
+  eq(res.status, 403, "POST /api/workers refusé à un compte non-admin (403)");
+
+  res = await admin5.request("GET", "/api/workers");
+  check(
+    res.status === 200 && res.data?.mode === "distributed" && res.data?.distributedSetting === "on",
+    "Interface admin : mode file distribuée actif (WORKER_DISTRIBUTED=on)"
+  );
+  check(
+    Array.isArray(res.data?.workers) &&
+      res.data.workers.some((worker) => worker.source === "local" && worker.status === "disabled"),
+    "Worker local listé comme désactivé (WORKER_LOCAL=0)"
+  );
+  eq(res.data?.queue?.queued, 0, "File d'attente vide au départ");
+  res = await admin4.request("GET", "/api/workers");
+  check(
+    res.status === 200 && res.data?.mode === "direct" &&
+      res.data.workers.some((worker) => worker.source === "local" && worker.online && worker.status === "idle"),
+    "Serveur 4 en mode direct : worker local disponible, aucun worker externe"
+  );
+
+  res = await admin5.request("POST", "/api/workers", { json: { name: "", concurrency: 1 } });
+  eq(res.status, 400, "Création d'un worker sans nom refusée (400)");
+  res = await admin5.request("POST", "/api/workers", { json: { name: "Worker test", concurrency: 2 } });
+  const workerToken = res.data?.token || "";
+  const workerId = res.data?.worker?.id || "";
+  check(
+    res.status === 201 && res.data?.ok && res.data.worker?.name === "Worker test" &&
+      res.data.worker?.concurrency === 2 && /^[A-Za-z0-9_-]{32,}$/.test(workerToken) && UUID_RE_TEST(workerId),
+    "Création d'un worker avec jeton dédié et 2 jobs simultanés"
+  );
+  res = await admin5.request("POST", "/api/workers", { json: { name: "Worker test", concurrency: 1 } });
+  eq(res.status, 409, "Nom de worker déjà utilisé refusé (409)");
+  const workersStoreRaw = fs.readFileSync(path.join(DIR5, "data", "workers.json"), "utf8");
+  check(
+    !workersStoreRaw.includes(workerToken) && workersStoreRaw.includes("tokenHash"),
+    "Jeton worker stocké sous forme de hash uniquement"
+  );
+  res = await admin5.request("GET", "/api/workers");
+  check(
+    !JSON.stringify(res.data).includes(workerToken) && !JSON.stringify(res.data).includes("tokenHash"),
+    "GET /api/workers ne renvoie jamais le jeton ni son hash"
+  );
+  check(
+    res.data.workers.some((worker) => worker.id === workerId && worker.status === "offline"),
+    "Worker créé visible hors ligne avant sa connexion"
+  );
+
+  const workerApi = async (authToken, pathname, { method = "POST", body, headers = {} } = {}) => {
+    const h = { ...headers };
+    if (authToken) h.Authorization = `Bearer ${authToken}`;
+    if (body !== undefined) h["Content-Type"] = "application/json";
+    const response = await fetch(`${server5.base}${pathname}`, {
+      method,
+      headers: h,
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+    });
+    const data = await response.json().catch(() => null);
+    return { status: response.status, data, headers: response.headers };
+  };
+  let workerRes = await workerApi("", "/api/workers/heartbeat", { body: { name: "Sans jeton", concurrency: 1 } });
+  eq(workerRes.status, 401, "Heartbeat worker sans jeton refusé (401)");
+  workerRes = await workerApi("jeton-invalide", "/api/workers/heartbeat", { body: { name: "Faux", concurrency: 1 } });
+  eq(workerRes.status, 401, "Heartbeat worker avec mauvais jeton refusé (401)");
+  workerRes = await workerApi(ENV_WORKER_TOKEN, "/api/workers/heartbeat", {
+    body: { name: "Worker env", concurrency: 1, hasTikTok: true },
+    headers: { "X-Worker-Name": "Worker env" },
+  });
+  check(
+    workerRes.status === 200 && workerRes.data?.ok && workerRes.data.worker?.name === "Worker env" &&
+      workerRes.data.tiktok?.orgId === "org_test_integration" && workerRes.data.tiktok?.cookie?.includes("test-session"),
+    "Jeton partagé WORKER_TOKEN accepté et configuration TikTok transmise"
+  );
+  await workerApi(ENV_WORKER_TOKEN, "/api/workers/heartbeat", {
+    body: { name: "Worker env 2", concurrency: 2, hasTikTok: true },
+    headers: { "X-Worker-Name": "Worker env 2" },
+  });
+  res = await admin5.request("GET", "/api/workers");
+  const envWorkers = res.data.workers.filter((worker) => worker.source === "env");
+  check(
+    envWorkers.length >= 2 &&
+      envWorkers.some((worker) => worker.name === "Worker env" && worker.online && worker.status === "idle") &&
+      envWorkers.some((worker) => worker.name === "Worker env 2" && worker.concurrency === 2),
+    "Deux workers avec le jeton partagé gardent des identités et capacités distinctes"
+  );
+
+  const up5a = await uploadOnly(admin5, server5.base, samplePath, "Via worker externe.mp4", 2);
+  const id5 = up5a.id;
+  check(up5a.status === 202 && up5a.data?.jobId === id5, "Upload accepté en mode file distribuée (HTTP 202)");
+  res = await admin5.request("GET", `/api/jobs/${id5}`);
+  check(
+    res.status === 200 && res.data?.status === "queued" && res.data?.workerName === null &&
+      /worker/i.test(res.data?.stageLabel || "") && res.data?.active === true,
+    "Job en attente d'un worker : statut queued et message clair dans Status"
+  );
+  check(
+    fs.existsSync(path.join(DIR5, "outputs", id5, "source")) &&
+      fs.existsSync(path.join(DIR5, "outputs", id5, "enc.key")),
+    "Vidéo source et clé AES conservées sur le serveur en attente de worker"
+  );
+  res = await admin5.request("GET", "/api/workers");
+  check(res.data?.queue?.queued >= 1, "Job en attente compté dans la file de l'interface admin");
+
+  workerRes = await workerApi(workerToken, "/api/workers/claim", {
+    body: { name: "Worker test", concurrency: 2, hasTikTok: false },
+  });
+  const claimJob = workerRes.data?.job;
+  const leaseId = claimJob?.leaseId || "";
+  check(
+    workerRes.status === 200 && claimJob?.id === id5 && /^[A-Za-z0-9_-]{16,}$/.test(leaseId) &&
+      /^[0-9a-f]{32}$/i.test(claimJob?.keyHex || "") &&
+      claimJob?.keyUri?.startsWith(`/key/${id5}?k=`),
+    "Claim : job réservé avec bail, clé AES et référence de clé"
+  );
+  check(
+    claimJob?.tiktok?.orgId === "org_test_integration" && claimJob?.tiktok?.cookie?.includes("test-session"),
+    "Claim : configuration TikTok du serveur transmise au worker"
+  );
+  workerRes = await workerApi(workerToken, "/api/workers/claim", {
+    body: { name: "Worker test", concurrency: 2, hasTikTok: false },
+  });
+  check(workerRes.status === 200 && workerRes.data?.job === null, "Un job déjà réservé n'est jamais réclamé deux fois");
+  res = await admin5.request("GET", `/api/jobs/${id5}`);
+  check(res.data?.status === "converting" && res.data?.workerName === "Worker test", "Job réservé attribué au worker dans Status");
+  res = await admin5.request("GET", "/api/workers");
+  let workerView = res.data?.workers?.find((worker) => worker.id === workerId);
+  check(
+    workerView?.status === "busy" && workerView?.online &&
+      workerView.activeJobs?.some((job) => job.id === id5),
+    "Interface admin : worker occupé et job en cours affiché"
+  );
+
+  workerRes = await workerApi(workerToken, `/api/workers/jobs/${id5}/progress`, {
+    body: { leaseId: "faux-bail", convertOutTime: 1 },
+  });
+  eq(workerRes.status, 409, "Progression avec un mauvais bail refusée (409)");
+  workerRes = await workerApi(workerToken, `/api/workers/jobs/${id5}/progress`, {
+    body: { leaseId, convertDuration: 10, convertOutTime: 4, convertSpeed: 1.2, status: "converting", stage: "converting" },
+  });
+  eq(workerRes.status, 200, "Progression valide du worker acceptée");
+  res = await admin5.request("GET", `/api/jobs/${id5}`);
+  check(
+    res.data?.percent > 10 && res.data?.percent < 50 && res.data?.workerName === "Worker test",
+    "Progression du worker visible en direct dans Status"
+  );
+  const sourceBadRes = await fetch(`${server5.base}/api/workers/jobs/${id5}/source`, {
+    headers: { Authorization: `Bearer ${workerToken}`, "X-Worker-Lease": "faux-bail" },
+  });
+  eq(sourceBadRes.status, 409, "Téléchargement de la source avec un mauvais bail refusé (409)");
+  const sourceOkRes = await fetch(`${server5.base}/api/workers/jobs/${id5}/source`, {
+    headers: { Authorization: `Bearer ${workerToken}`, "X-Worker-Lease": leaseId },
+  });
+  const sourceBytes = Buffer.from(await sourceOkRes.arrayBuffer());
+  check(
+    sourceOkRes.status === 200 && sourceBytes.length === fs.statSync(samplePath).size,
+    "Worker autorisé à télécharger la vidéo source avec son bail"
+  );
+
+  await waitFor(
+    async () => {
+      const response = await admin5.request("GET", `/api/jobs/${id5}`);
+      return response.data?.status === "queued";
+    },
+    10_000,
+    "remise en file après expiration du bail"
+  );
+  const jobDiskRetry = JSON.parse(fs.readFileSync(path.join(DIR5, "outputs", id5, "job.json"), "utf8"));
+  check(
+    jobDiskRetry.status === "queued" && jobDiskRetry.attempts === 1 &&
+      jobDiskRetry.leaseId === null && jobDiskRetry.workerId === null && jobDiskRetry.workerName === null,
+    "Bail expiré : job remis en file, verrou et worker libérés (essai 1)"
+  );
+  workerRes = await workerApi(workerToken, `/api/workers/jobs/${id5}/progress`, {
+    body: { leaseId, convertOutTime: 5 },
+  });
+  eq(workerRes.status, 409, "Ancien bail refusé après la remise en file (409)");
+
+  worker5 = await startWorkerProcess(DIR5_WORKER, {
+    WORKER_SERVER_URL: server5.base,
+    WORKER_TOKEN: workerToken,
+    WORKER_NAME: "Worker test",
+    WORKER_CONCURRENCY: "2",
+    WORKER_POLL_MS: "150",
+    WORKER_HEARTBEAT_MS: "400",
+  });
+  await waitFor(
+    async () => {
+      const response = await admin5.request("GET", "/api/workers");
+      const view = response.data?.workers?.find((worker) => worker.id === workerId);
+      return view && view.online;
+    },
+    10_000,
+    "connexion du worker externe"
+  );
+  let job5 = await waitJob(admin5, id5, 60_000);
+  eq(job5.status, "done", "Conversion terminée par le worker externe");
+  eq(job5.workerName, "Worker test", "Job terminé attribué au worker externe");
+  check(job5.segmentsTotal >= 1 && Number(job5.duration) > 0, `Segments et durée produits par le worker : ${job5.segmentsTotal}`);
+  check(
+    fs.existsSync(path.join(DIR5, "outputs", id5, "master.m3u8")) &&
+      fs.existsSync(path.join(DIR5, "outputs", id5, "enc.key")),
+    "Playlist master.m3u8 et clé AES présentes sur le serveur après le worker"
+  );
+  await waitFor(
+    async () => !fs.existsSync(path.join(DIR5, "outputs", id5, "source")),
+    5000,
+    "suppression de la source sur le serveur"
+  );
+  check(!fs.existsSync(path.join(DIR5, "outputs", id5, "source")), "Vidéo source supprimée du serveur après réussite");
+  await waitFor(
+    async () => !fs.existsSync(path.join(DIR5_WORKER, "outputs", id5)),
+    10_000,
+    "nettoyage du dossier de travail du worker"
+  );
+  check(!fs.existsSync(path.join(DIR5_WORKER, "outputs", id5)), "Dossier de travail nettoyé sur le worker");
+  let jobDiskDone = null;
+  await waitFor(
+    async () => {
+      try {
+        const disk = JSON.parse(fs.readFileSync(path.join(DIR5, "outputs", id5, "job.json"), "utf8"));
+        if (
+          Array.isArray(disk.segments) &&
+          disk.segments.length > 0 &&
+          disk.segments.every((segment) => segment.fileId)
+        ) {
+          jobDiskDone = disk;
+          return true;
+        }
+      } catch {
+        // job.json en cours d'écriture
+      }
+      return false;
+    },
+    5000,
+    "file_id TikTok enregistrés pour les segments du worker"
+  );
+  check(
+    Array.isArray(jobDiskDone?.segments) && jobDiskDone.segments.every((segment) => segment.fileId),
+    "Segments du worker associés à leur file_id TikTok sur le serveur"
+  );
+  const contents5 = await admin5.request("GET", "/api/contents");
+  const content5 = contents5.data?.contents?.find((content) => content.id === id5);
+  check(
+    content5?.status === "done" && content5?.playerUrl && content5?.publicPlayerUrl?.startsWith(`/player.html?job=${id5}&t=`),
+    "Contenu et lien public créés pour la vidéo traitée par le worker"
+  );
+  const playlist5 = await admin5.request("GET", `/hls/${id5}/master.m3u8`);
+  check(playlist5.status === 200, "Playlist du contenu worker relue depuis le serveur");
+  const direct5 = await readDirectSegment(String(playlist5.data));
+  check(
+    direct5.status === 200 && Buffer.isBuffer(direct5.payload) && direct5.payload.length > 100,
+    "Segment du worker lu directement sur le CDN TikTok simulé"
+  );
+  const key5 = await admin5.request("GET", `/key/${id5}?k=${encodeURIComponent(jobDiskDone.token)}`);
+  check(key5.status === 200 && Buffer.isBuffer(key5.data) && key5.data.length === 16, "Clé AES du contenu worker servie par le serveur");
+  await waitFor(
+    async () => {
+      const state = await mockState();
+      return (state?.files || []).some((file) => file.path === `/tk-cdn/${id5}.zip`);
+    },
+    15_000,
+    "archive Dropbox du contenu worker"
+  );
+  check(true, "Archive Dropbox envoyée automatiquement par le serveur après le worker");
+  res = await admin5.request("GET", "/api/workers");
+  workerView = res.data?.workers?.find((worker) => worker.id === workerId);
+  check(
+    workerView?.online && workerView?.status === "idle" && workerView.activeJobs?.length === 0 &&
+      res.data?.queue?.queued === 0,
+    "Interface admin : worker de nouveau disponible, file vide"
+  );
+
+  // Échec explicite d'un worker puis reprise manuelle du job distribué.
+  await stopProcess(worker5.child);
+  workerLogs.push(...worker5.logs);
+  worker5 = null;
+  const up5b = await uploadOnly(admin5, server5.base, samplePath, "Reprise worker.mp4", 2);
+  const id5b = up5b.id;
+  workerRes = await workerApi(workerToken, "/api/workers/claim", {
+    body: { name: "Worker test", concurrency: 2, hasTikTok: false },
+  });
+  const lease5b = workerRes.data?.job?.leaseId || "";
+  check(workerRes.data?.job?.id === id5b, "Deuxième job réclamé pour tester l'échec et la reprise");
+  workerRes = await workerApi(workerToken, `/api/workers/jobs/${id5b}/fail`, {
+    body: { leaseId: lease5b, error: "Panne simulée du worker.", retryable: false },
+  });
+  check(workerRes.status === 200 && workerRes.data?.requeued === false, "Échec non temporaire du worker enregistré sans remise en file");
+  res = await admin5.request("GET", `/api/jobs/${id5b}`);
+  check(res.data?.status === "error" && /Panne simulée du worker/.test(res.data?.error || ""), "Job en échec avec message clair du worker");
+  res = await admin5.request("POST", `/api/contents/${id5b}/resume`);
+  check(res.status === 202 && res.data?.mode === "queued" && res.data?.ok, "Reprise d'un job worker : remis en file pour un worker");
+  worker5 = await startWorkerProcess(DIR5_WORKER, {
+    WORKER_SERVER_URL: server5.base,
+    WORKER_TOKEN: workerToken,
+    WORKER_NAME: "Worker test",
+    WORKER_CONCURRENCY: "2",
+    WORKER_POLL_MS: "150",
+    WORKER_HEARTBEAT_MS: "400",
+  });
+  let job5b = await waitJob(admin5, id5b, 60_000);
+  eq(job5b.status, "done", "Job repris terminé par le worker après remise en file");
+  eq(job5b.workerName, "Worker test", "Job repris attribué au worker externe");
+
+  res = await admin5.request("DELETE", `/api/workers/${workerId}`);
+  check(res.status === 200 && res.data?.ok, "Révocation d'un worker par l'administrateur");
+  workerRes = await workerApi(workerToken, "/api/workers/heartbeat", {
+    body: { name: "Worker test", concurrency: 2, hasTikTok: false },
+  });
+  eq(workerRes.status, 401, "Jeton d'un worker révoqué refusé (401)");
+  res = await admin5.request("GET", "/api/workers");
+  check(!res.data?.workers?.some((worker) => worker.id === workerId), "Worker révoqué retiré de la liste");
+  await stopProcess(worker5.child);
+  workerLogs.push(...worker5.logs);
+  worker5 = null;
+  const workerLogText = [...(server5.logs || []), ...workerLogs].join("\n");
+  check(
+    !workerLogText.includes(workerToken) && !workerLogText.includes(ENV_WORKER_TOKEN),
+    "Aucun jeton worker en clair dans les journaux du serveur ni du worker"
+  );
+
+  console.log("7e. Le serveur lui-même comme worker FFmpeg (file distribuée locale)");
+  server6 = await startServer(DIR6, 3316, {
+    WORKER_DISTRIBUTED: "on",
+    WORKER_LEASE_SECONDS: "5",
+    WORKER_MAX_ATTEMPTS: "2",
+  });
+  const admin6 = makeClient(server6.base);
+  eq((await admin6.login(ADMIN_USER, ADMIN_PASS)).status, 200, "Connexion admin sur le serveur 6 (worker local)");
+  res = await admin6.request("GET", "/api/workers");
+  check(
+    res.status === 200 && res.data?.mode === "distributed" &&
+      res.data.workers.some((worker) => worker.source === "local" && worker.online && worker.status === "idle"),
+    "Mode distribué : worker local intégré connecté et disponible"
+  );
+  const localMedia = await uploadMedia(admin6, server6.base, samplePath, "Conversion locale distribuée.mp4", 2);
+  eq(localMedia.job.workerName, "Serveur principal", "Conversion prise en charge par le worker local du serveur");
+  check(localMedia.job.segmentsTotal >= 1, "Segments produits par le worker local");
+  check(!fs.existsSync(path.join(DIR6, "outputs", localMedia.id, "source")), "Vidéo source supprimée après traitement local distribué");
+  const playlist6 = await admin6.request("GET", `/hls/${localMedia.id}/master.m3u8`);
+  check(playlist6.status === 200, "Playlist du worker local relue depuis le serveur");
+  res = await admin6.request("GET", "/api/workers");
+  check(
+    res.data?.workers?.some((worker) => worker.source === "local" && worker.status === "idle") &&
+      res.data?.queue?.queued === 0 && res.data?.queue?.active === 0,
+    "File vide après conversion locale distribuée"
+  );
+
+  }
+
   console.log("8. Vérification finale des journaux et du stockage local");
   const allLogs = [...mongooseLogs(mock.logs), ...serverLogs].join("\n");
   check(!allLogs.includes(ADMIN_PASS) && !allLogs.includes(BOB_PASS), "Aucun mot de passe en clair dans les journaux");
@@ -1271,11 +1718,22 @@ try {
   failures.push(`Erreur inattendue : ${err.message}`);
   console.error("ERREUR TEST :", err);
 } finally {
-  serverLogs = [...(server1?.logs || []), ...(server2?.logs || []), ...(server3?.logs || []), ...(server4?.logs || [])];
+  workerLogs.push(...(worker5?.logs || []));
+  serverLogs = [
+    ...(server1?.logs || []),
+    ...(server2?.logs || []),
+    ...(server3?.logs || []),
+    ...(server4?.logs || []),
+    ...(server5?.logs || []),
+    ...(server6?.logs || []),
+  ];
+  await stopProcess(worker5?.child);
   await stopServer(server1);
   await stopServer(server2);
   await stopServer(server3);
   await stopServer(server4);
+  await stopServer(server5);
+  await stopServer(server6);
   try {
     mock.child.kill("SIGTERM");
   } catch {
