@@ -4,6 +4,8 @@ Convertit une vidéo en HLS chiffré AES-128, cache chaque segment dans les pixe
 
 > Projet de démonstration, à but éducatif uniquement.
 
+> **Workers FFmpeg** : pour la mise en place complète d'un worker (variables, création du jeton, Railway ou machine locale, FFmpeg, sécurité, vérifications et dépannage), suis le guide dédié **[WORKERS.md](WORKERS.md)**.
+
 ## Prérequis
 
 - Node.js 20 ou plus récent
@@ -82,6 +84,8 @@ La page publique d'un dossier permet de partager des vidéos avec des personnes 
 - Après une sauvegarde/restauration Dropbox (`Récupérer depuis Dropbox`), vérifier que le même lien de dossier fonctionne et que le badge **Partagé** est toujours présent.
 
 ## Workers FFmpeg (file distribuée)
+
+> **Guide complet de mise en place d'un worker : [WORKERS.md](WORKERS.md)** (schéma, toutes les variables, création du jeton, déploiement Railway et local Windows/Linux/macOS, FFmpeg, sécurité, vérifications, pannes et dépannage détaillé).
 
 La conversion peut être déléguée à plusieurs workers FFmpeg pour traiter plusieurs vidéos en parallèle et éviter une grosse file d'attente. Le serveur principal reste la source de vérité : comptes, médias, `job.json`, clé AES (`enc.key`), playlist finale, jeton public et envoi Dropbox restent chez lui. **Le mode à un seul serveur ne change pas** : sans worker externe et avec `WORKER_DISTRIBUTED=auto` (défaut), l'upload part toujours directement dans FFmpeg en flux.
 

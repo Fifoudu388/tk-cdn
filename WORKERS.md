@@ -1,0 +1,902 @@
+# Guide complet : mettre en place un worker FFmpeg pour tk-cdn
+
+Ce guide décrit exactement comment ajouter, configurer, sécuriser et dépanner un worker FFmpeg avec tk-cdn. Il suit le code du dépôt (branche `main`, dernier commit d'audit `37279ed`). Toutes les variables, messages et comportements cités viennent du code.
+
+> **À retenir** : le Dashboard tk-cdn reste le chef d'orchestre. Un worker est un processus séparé qui demande des jobs en HTTPS, télécharge la vidéo source, exécute FFmpeg, envoie les PNG à TikTok et renvoie sa progression et sa playlist. Il n'a besoin ni de tes identifiants TikTok, ni de Dropbox, ni d'un domaine public, ni d'un volume.
+
+## Sommaire
+
+1. [Le fonctionnement en un schéma](#1-le-fonctionnement-en-un-schéma)
+2. [Les deux modes de fonctionnement](#2-les-deux-modes-de-fonctionnement)
+3. [Toutes les variables d'environnement](#3-toutes-les-variables-denvironnement)
+4. [Créer un worker dans l'interface](#4-créer-un-worker-dans-linterface)
+5. [Déployer un worker sur Railway](#5-déployer-un-worker-sur-railway)
+6. [Déployer un worker sur une machine locale](#6-déployer-un-worker-sur-une-machine-locale)
+7. [FFmpeg : comment le worker le trouve](#7-ffmpeg--comment-le-worker-le-trouve)
+8. [Sécurité](#8-sécurité)
+9. [Vérifier que tout fonctionne](#9-vérifier-que-tout-fonctionne)
+10. [Que se passe-t-il si un élément s'arrête ?](#10-que-se-passe-t-il-si-un-élément-sarrête-)
+11. [Espace disque et fichiers](#11-espace-disque-et-fichiers)
+12. [Dépannage complet](#12-dépannage-complet)
+13. [Checklist finale](#13-checklist-finale)
+14. [Exemples complets prêts à copier](#14-exemples-complets-prêts-à-copier)
+
+---
+
+## 1. Le fonctionnement en un schéma
+
+```text
+   Navigateur (admin ou utilisateur)
+              │  upload vidéo
+              ▼
+   ┌────────────────────────────────────────────────────────────┐
+   │ Dashboard tk-cdn  (node server.js)                         │
+   │  • comptes, sessions, médias et dossiers                   │
+   │  • file de jobs et baux (workers)                          │
+   │  • clé AES enc.key, master.m3u8, job.json                  │
+   │  • vidéo source en attente : outputs/<id>/source           │
+   │  • sauvegarde Dropbox et restauration                      │
+   └───────────────▲───────────────────────────┬────────────────┘
+                   │ HTTPS                     │ HTTPS
+                   │ Bearer jeton worker        │ sortie des jobs,
+                   │ progression, segments,     │ téléchargement source
+                   │ playlist                   │
+   ┌───────────────┴───────────────────────────▼────────────────┐
+   │ Worker FFmpeg  (node worker.js)                             │
+   │  • télécharge outputs/<id>/source                           │
+   │  • lance FFmpeg : H.264 + AAC, HLS, chiffrement AES-128     │
+   │  • envoie chaque PNG sur TikTok Business                    │
+   │  • supprime son dossier de travail à la fin                 │
+   └───────────────────────────┬─────────────────────────────────┘
+                               │ envoi des images PNG
+                               ▼
+                     Bibliothèque TikTok Business
+```
+
+### Qui fait quoi
+
+| Tâche | Dashboard (`server.js`) | Worker externe (`worker.js`) |
+|---|---|---|
+| Connecter l'utilisateur, gérer les comptes | Oui | Non |
+| Gérer les médias, dossiers et partages | Oui | Non |
+| Conserver la clé AES (`enc.key`) | Oui (elle reste sur le Dashboard) | Non (il la reçoit pour le job en cours, dans son dossier temporaire) |
+| Recevoir l'upload et stocker la source en attente | Oui (`outputs/<id>/source`) | Non |
+| Décider du mode direct ou de la file d'attente | Oui (`WORKER_DISTRIBUTED`, `WORKER_LOCAL`) | Non |
+| Réclamer un job et poser un bail | Oui (serveur) | Demande le job |
+| Télécharger la source | Sert `/api/workers/jobs/<id>/source` | Oui |
+| Exécuter FFmpeg et chiffrer en AES-128 | Seulement pour le worker local intégré ou le mode direct | Oui |
+| Envoyer les PNG et les segments sur TikTok | Seulement en mode direct ou worker local | Oui |
+| Recevoir la progression et la playlist | Oui, avec validation stricte | Envoie |
+| Marquer le contenu prêt, créer le lien public | Oui | Non |
+| Envoyer l'archive sur Dropbox | Oui, toujours | Non |
+| Supprimer les fichiers temporaires du job | Oui après réussite | Oui à la fin du job |
+
+### Ce que le worker reçoit du Dashboard
+
+Quand un worker réclame un job (`POST /api/workers/claim`), le serveur lui transmet, sur la connexion HTTPS authentifiée par le jeton :
+
+- l'identifiant du job (`id`) et son nom ;
+- un `leaseId` unique (le bail qui réserve le job) ;
+- `sourceUrl` : `/api/workers/jobs/<id>/source` ;
+- `keyHex` : la clé AES du contenu, en hexadécimal (32 caractères) ;
+- `keyUri` : `/key/<id>?k=<jeton>` (référence de clé écrite dans la playlist) ;
+- la durée de segment (`segDuration`) et la taille connue (`size`) ;
+- le propriétaire du contenu (`owner`) ;
+- la configuration TikTok du serveur (`tiktok.orgId`, `tiktok.cookie`, `tiktok.csrfToken`) si le serveur est configuré et si le worker n'a pas sa propre configuration TikTok.
+
+Réponses d'authentification et de claim contiennent aussi `leaseSeconds`, `heartbeatMs`, `concurrency` et la configuration TikTok. Le worker ne reçoit jamais les comptes, les mots de passe, les autres médias, les jetons de partage, ni les identifiants Dropbox.
+
+### Ce dont le worker n'a pas besoin
+
+- **Aucun identifiant TikTok** : le Dashboard envoie sa configuration TikTok dans la réponse d'authentification et de claim. Un worker peut quand même définir ses propres `TIKTOK_ORG_ID` et `TIKTOK_COOKIE` ; dans ce cas, ils sont prioritaires sur ceux du serveur.
+- **Aucun identifiant Dropbox** : Dropbox est toujours géré par le Dashboard, après la finalisation du job.
+- **Aucun port ouvert, aucun domaine public** : le worker ne lance aucun serveur HTTP. Il ne fait que des requêtes sortantes vers le Dashboard.
+- **Aucun volume obligatoire** : son dossier de travail est temporaire et il le nettoie à la fin de chaque job. Un volume n'est utile que si l'espace disque temporaire du worker est trop petit.
+- **Aucun accès aux fichiers du Dashboard** : tout passe par l'API HTTPS du Dashboard.
+
+### Ce que le worker doit pouvoir joindre
+
+Le worker fait uniquement des requêtes **sortantes** en HTTPS vers :
+
+- l'adresse publique du Dashboard (`WORKER_SERVER_URL`) : `POST /api/workers/heartbeat`, `POST /api/workers/claim`, `GET /api/workers/jobs/:id/source`, `POST /api/workers/jobs/:id/progress`, `POST /api/workers/jobs/:id/segment`, `POST /api/workers/jobs/:id/fail`, `POST /api/workers/jobs/:id/complete` ;
+- les domaines TikTok Business nécessaires à l'envoi des images (`uploadPng`).
+
+Le Dashboard, lui, sert la vidéo source aux workers et doit donc être joignable publiquement en HTTPS.
+
+---
+
+## 2. Les deux modes de fonctionnement
+
+Le Dashboard choisit pour chaque **nouvel upload** entre deux chemins, avec `isDistributedMode()` dans `lib/workers.js` :
+
+- **mode direct** : `startJobFromStream` lit la vidéo en flux et lance FFmpeg directement dans le processus du serveur. La source n'est pas stockée, sauf pour un MP4 dont l'index (`moov`) est à la fin ;
+- **mode file distribuée** : `enqueueJobFromStream` écrit la vidéo source dans `outputs/<id>/source`, crée la clé AES, puis met le job en attente (`status: "queued"`). Un worker (local ou externe) le réclame ensuite.
+
+### Mode 1 — Serveur tout-en-un (par défaut)
+
+Configuration par défaut, sans rien ajouter :
+
+```env
+WORKER_DISTRIBUTED=auto
+WORKER_LOCAL=1
+```
+
+- Tant qu'aucun worker externe ne se connecte, le Dashboard convertit en direct, comme avant. Aucun changement pour un serveur seul.
+- Dès qu'un worker externe envoie un heartbeat et reste vu comme récent, les **nouveaux** uploads passent en file distribuée. Le worker local intégré (« Serveur principal ») peut aussi réclamer ces jobs s'il est activé.
+- Un job déjà lancé en direct continue en direct.
+
+C'est le mode recommandé si tu veux garder une solution de secours locale sur le serveur.
+
+### Mode 2 — Dashboard seul avec workers externes
+
+Pour que **tous les nouveaux jobs** soient réservés aux workers externes, mets sur le **Dashboard** :
+
+```env
+WORKER_DISTRIBUTED=on
+WORKER_LOCAL=0
+```
+
+Puis redéploie/redémarre le Dashboard pour que les variables soient prises en compte.
+
+- `WORKER_DISTRIBUTED=on` force la file distribuée pour tous les nouveaux uploads, même si aucun worker externe n'est connecté à cet instant.
+- `WORKER_LOCAL=0` désactive le worker local intégré : le serveur principal ne convertit plus lui-même les jobs de la file. Les jobs attendent donc un worker externe.
+- Conséquence importante : si tous les workers externes sont arrêtés, les uploads restent en file avec « En attente d'un worker ». Ils ne sont pas perdus : la source reste sur le Dashboard. Dès qu'un worker revient, il réclame les jobs en attente.
+- Si tu veux que le serveur principal serve de secours en attendant, laisse `WORKER_LOCAL=1` (et par exemple `WORKER_CONCURRENCY=1`). Dans ce cas, le worker local peut prendre un job si aucun worker externe n'est disponible.
+
+> **Piège à connaître** : avec `WORKER_DISTRIBUTED=auto` et `WORKER_LOCAL=0`, le code considère aussi qu'on est en mode distribué en permanence (`if (!localEnabled) return true`). Les nouveaux uploads vont donc en file même sans worker externe. Pour ce cas, écrire explicitement `WORKER_DISTRIBUTED=on` et `WORKER_LOCAL=0` est plus clair.
+
+### Tableau exact des modes
+
+| `WORKER_DISTRIBUTED` | `WORKER_LOCAL` | Comportement des nouveaux uploads | Worker local |
+|---|---|---|---|
+| `auto` (défaut) | `1` (défaut) | Direct tant qu'aucun worker externe n'est vu récemment ; file distribuée dès qu'un worker externe est connecté | Activé, réclame les jobs de la file |
+| `on` | `1` | Toujours en file, même sans worker externe | Activé, réclame les jobs |
+| `on` | `0` | Toujours en file ; seuls les workers externes réclament | Désactivé (affiché « Désactivé ») |
+| `off` | `1` ou `0` | Toujours en direct, la file n'est pas utilisée | Sans effet sur les nouveaux uploads |
+| `auto` | `0` | Toujours en file (car le worker local est désactivé) ; workers externes uniquement | Désactivé |
+| Valeur inconnue | — | Retombe sur `auto` | — |
+
+- `WORKER_DISTRIBUTED=off` : les workers externes peuvent toujours s'authentifier et envoyer des heartbeats (ils apparaissent dans l'interface), mais aucun nouveau job n'est mis en file ; ils n'ont donc rien à convertir.
+- Un worker externe n'est « vu récemment » que pendant une fenêtre de `max(3 s, min(20 s, 2 × WORKER_LEASE_SECONDS))`. Avec le bail par défaut de 30 s, cela fait **20 s** : un worker arrêté reste affiché « En ligne » jusqu'à environ 20 s avant de passer « Hors ligne ».
+
+---
+
+## 3. Toutes les variables d'environnement
+
+### 3.1 Variables du Dashboard (serveur)
+
+| Variable | Rôle | Défaut | Obligatoire | Exemple / remarques |
+|---|---|---|---|---|
+| `ADMIN_USER` | Identifiant du compte administrateur | — | **Oui** | `admin` — sans `ADMIN_USER` et `ADMIN_PASSWORD`, le serveur refuse de démarrer |
+| `ADMIN_PASSWORD` | Mot de passe administrateur | — | **Oui** | Mot de passe solide ; jamais sur un worker |
+| `SESSION_SECRET` | Signe le cookie de session | Vide → dérivé du mot de passe admin | Recommandé | `openssl rand -hex 32` |
+| `TIKTOK_ORG_ID` | Identifiant de l'organisation TikTok Business | — | **Oui** pour convertir | Le Dashboard envoie cette valeur aux workers. Le Dashboard doit aussi être configuré pour accepter les uploads (`requireTiktok`) ; une configuration TikTok propre au worker ne contourne pas ce contrôle |
+| `TIKTOK_COOKIE` | Cookie de session TikTok Business | — | **Oui** pour convertir | Secret ; envoyé aux workers via HTTPS |
+| `TIKTOK_CSRF_TOKEN` | Jeton CSRF TikTok | Vide → extrait du cookie `csrftoken` | Non | Utile si TikTok le demande séparément |
+| `PORT` | Port d'écoute HTTP du Dashboard | `3000` | Non | Railway le fournit ; ne pas le mettre sur un worker |
+| `HOST` | Adresse d'écoute du Dashboard | `0.0.0.0` | Non | Laisser par défaut en conteneur |
+| `DATA_DIR` | Dossier de toutes les données du Dashboard | Racine du projet (`/data` dans l'image Docker) | Non (fortement conseillé sur Railway) | `/data` avec volume monté |
+| `FFMPEG_PATH` | Chemin du binaire FFmpeg | Vide → binaire `ffmpeg-static` | Non | Dans l'image Docker : `/usr/bin/ffmpeg` (déjà défini dans le `Dockerfile`) |
+| `DROPBOX_APP_KEY` | Clé d'application Dropbox | — | Non | Laisser sur le Dashboard uniquement |
+| `DROPBOX_APP_SECRET` | Secret d'application Dropbox | — | Non | Ne jamais mettre sur un worker |
+| `DROPBOX_REFRESH_TOKEN` | Jeton Dropbox | — | Non | Ne jamais mettre sur un worker |
+| `DROPBOX_BACKUP_INTERVAL_MINUTES` | Intervalle du planificateur Dropbox | `30` | Non | En minutes ; valeur invalide → 30 |
+| `PUBLIC_PLAY_TTL_SECONDS` | Durée des jetons de lecture éphémères | `14400` (4 h) | Non | Borné entre 1 et 86400 |
+| `WORKER_DISTRIBUTED` | Mode de la file : `auto`, `on`, `off` | `auto` | Non | Voir le tableau des modes |
+| `WORKER_LOCAL` | Active le worker local intégré | `1` (activé) | Non | `0`, `false`, `off`, `no`, `non` désactivent |
+| `WORKER_NAME` | Nom affiché du worker local (côté serveur) | `Serveur principal` | Non | Sur le worker externe, cette variable a un autre rôle : son nom d'instance |
+| `WORKER_CONCURRENCY` | Jobs simultanés du worker local | `1` | Non | Borné entre 1 et 8 |
+| `WORKER_TOKEN` | Jeton **partagé** accepté pour des workers externes | Vide (aucun jeton partagé) | Non | Alternative aux jetons dédiés ; voir Sécurité |
+| `WORKER_LEASE_SECONDS` | Durée du bail avant remise en file | `30` | Non | Borné entre 2 et 600 secondes |
+| `WORKER_MAX_ATTEMPTS` | Nombre maximal d'essais d'un job | `3` | Non | Borné entre 1 et 10 |
+
+### 3.2 Variables du worker externe (`node worker.js`)
+
+| Variable | Rôle | Défaut | Obligatoire | Exemple / remarques |
+|---|---|---|---|---|
+| `WORKER_SERVER_URL` | URL HTTPS publique du Dashboard | — | **Oui** | `https://tk-cdn-production.up.railway.app` — doit commencer par `https://` (sauf `http://localhost`, `http://127.0.0.1`, `http://[::1]`) |
+| `WORKER_TOKEN` | Jeton du worker (dédié créé dans Workers, ou jeton partagé du serveur) | — | **Oui** | À stocker dans les variables Railway ou un gestionnaire de secrets |
+| `WORKER_NAME` | Nom de l'instance, envoyé dans l'en-tête `X-Worker-Name` et utilisé dans les journaux | Nom d'hôte de la machine (`os.hostname()`), sinon `Worker FFmpeg` | Non | Avec un jeton dédié, le nom affiché dans l'interface reste celui du worker créé. Avec un jeton partagé, ce nom **identifie** le worker : doit être unique |
+| `WORKER_CONCURRENCY` | Nombre de jobs simultanés demandés | `1` | Non | Borné entre 1 et 8, puis plafonné par la capacité du worker enregistré (jeton dédié) |
+| `WORKER_POLL_MS` | Intervalle entre deux demandes de job (`claim`) | `1200` ms | Non | Borné entre 100 et 60000 ms |
+| `WORKER_HEARTBEAT_MS` | Intervalle entre deux heartbeats | `5000` ms | Non | Borné entre 200 et 60000 ms. Si non défini, le serveur impose `min(5000, max(200, bail/3))` |
+| `DATA_DIR` | Dossier de travail du worker | `os.tmpdir()/tkcdn-worker` en local ; `/data` dans l'image Docker | Non | Exemple local : `D:\tkcdn-worker` ou `/var/tmp/tkcdn-worker` ; doit avoir de la place pour source + segments |
+| `FFMPEG_PATH` | Chemin du binaire FFmpeg | Vide → `ffmpeg-static` | Non | Dans l'image Docker : `/usr/bin/ffmpeg` (déjà défini) |
+| `TIKTOK_ORG_ID` | Identifiant TikTok propre au worker | Vide → reçu du serveur | Non | S'il est défini avec `TIKTOK_COOKIE`, il est prioritaire sur celui du serveur |
+| `TIKTOK_COOKIE` | Cookie TikTok propre au worker | Vide → reçu du serveur | Non | Ne le mets sur le worker que si tu veux un compte TikTok distinct |
+| `TIKTOK_CSRF_TOKEN` | Jeton CSRF propre au worker | Vide → extrait du cookie ou reçu du serveur | Non | Facultatif |
+
+### 3.3 Variables à ne pas mettre sur un worker
+
+Inutiles ou à éviter sur le service worker : `ADMIN_USER`, `ADMIN_PASSWORD`, `SESSION_SECRET`, `DROPBOX_APP_KEY`, `DROPBOX_APP_SECRET`, `DROPBOX_REFRESH_TOKEN`, `DROPBOX_BACKUP_INTERVAL_MINUTES`, `PUBLIC_PLAY_TTL_SECONDS`, `PORT`, `HOST`, `WORKER_DISTRIBUTED`, `WORKER_LOCAL`, `WORKER_LEASE_SECONDS`, `WORKER_MAX_ATTEMPTS`.
+
+- `WORKER_DISTRIBUTED`, `WORKER_LOCAL`, `WORKER_LEASE_SECONDS` et `WORKER_MAX_ATTEMPTS` sont lus côté **Dashboard**. Le worker reçoit le bail, l'intervalle de heartbeat et sa concurrence effective depuis le serveur.
+- `PORT` et `HOST` ne servent à rien au worker : il n'écoute aucun port. L'image Docker définit `PORT=3000` pour le Dashboard, mais `worker.js` ne l'utilise pas.
+- Ne recopie pas les secrets Dropbox ou admin sur le worker : il n'en a pas besoin.
+
+### 3.4 Notes exactes sur les variables
+
+- Le code charge automatiquement un fichier `.env` à la racine du projet s'il existe (fonction native de Node). Les variables déjà définies dans l'environnement (Railway, shell) restent prioritaires. `.env` est ignoré par Git.
+- Les valeurs sont nettoyées des espaces en début et fin (`trim`) côté serveur et pour `WORKER_SERVER_URL` / `WORKER_TOKEN` côté worker.
+- Un `WORKER_SERVER_URL` avec un slash final est accepté : le slash est retiré automatiquement.
+- Si tu utilises un jeton **partagé** `WORKER_TOKEN` de moins de 24 caractères, le Dashboard affiche cet avertissement au démarrage :
+  `Attention : WORKER_TOKEN est court (moins de 24 caractères). Utilise un jeton long et aléatoire, ou les jetons dédiés créés dans l'onglet Workers.`
+- Un jeton dédié créé dans l'interface fait 43 caractères aléatoires (32 octets encodés en base64url).
+- Attention aux guillemets : la configuration copiée depuis l'interface est au format `.env` (`WORKER_NAME="Mon worker"`). Sur Railway, saisis la **valeur seule** dans le champ (par exemple `Mon worker`, sans guillemets). En PowerShell, les guillemets font partie de la syntaxe (`$env:WORKER_NAME = "Mon worker"`).
+
+---
+
+## 4. Créer un worker dans l'interface
+
+1. Connecte-toi avec le compte **administrateur**. L'onglet **Workers** n'apparaît que pour le rôle `admin` ; un compte `user` ne le voit pas et reçoit `403` sur `/api/workers`.
+2. Ouvre l'onglet **Workers**. Le bandeau indique le mode :
+   - **Conversion directe** : « Mode direct : le serveur convertit en flux tant qu'aucun worker externe n'est connecté. » (ou « File distribuée désactivée (WORKER_DISTRIBUTED=off)… ») ;
+   - **File distribuée** : « File distribuée active : les nouvelles vidéos sont mises en attente et prises par un worker disponible. »
+   Les compteurs affichent **En attente**, **En cours**, **Délai worker** et **Essais max**.
+3. Dans **Ajouter un worker** :
+   - **Nom du worker** : entre 1 et 60 caractères (les caractères de contrôle sont retirés). Le nom doit être unique, sans tenir compte de la casse.
+   - **Jobs simultanés** : entre 1 et 8.
+   - Clique sur **Générer le jeton**.
+4. Une fenêtre **Worker ajouté** s'ouvre. Elle affiche :
+   `Worker « <nom> » créé (<N> job(s) simultané(s)). Commande de démarrage : node worker.js. Variables à copier sur le worker :`
+   puis les quatre lignes :
+
+   ```env
+   WORKER_SERVER_URL=https://<ton-domaine>
+   WORKER_TOKEN=<jeton>
+   WORKER_NAME="<nom>"
+   WORKER_CONCURRENCY=<N>
+   ```
+
+   avec un bouton **Copier la configuration**.
+5. **Le jeton n'est affiché qu'une seule fois.** Le serveur ne garde que son empreinte SHA-256 dans `<DATA_DIR>/data/workers.json` (droits `600`, ignoré par Git). Si tu fermes la fenêtre sans copier le jeton, il n'est pas récupérable : révoque le worker et recrée-le.
+6. Le worker apparaît immédiatement dans **Workers connectés** avec le statut **Hors ligne** (avant sa première connexion), la mention **Jeton dédié** et `0 / N job simultané`. Il passera **Disponible** dès son premier heartbeat.
+
+Statuts affichés dans l'interface :
+
+- **Disponible** : en ligne, aucun job en cours ;
+- **En cours** : en ligne, au moins un job en cours (le nom du job et le pourcentage s'affichent sur sa carte) ;
+- **Hors ligne** : aucun contact récent avec le serveur ;
+- **Désactivé** : uniquement pour le worker local quand `WORKER_LOCAL=0`.
+
+Mentions de source :
+
+- **Ce serveur** : worker local intégré ;
+- **Jeton dédié** : jeton créé dans l'interface ;
+- **Jeton partagé** : jeton `WORKER_TOKEN` défini dans les variables du Dashboard.
+
+Le bouton **Révoquer** n'existe que pour les jetons dédiés. Pour un jeton partagé, change `WORKER_TOKEN` sur le Dashboard et redéploie le serveur.
+
+---
+
+## 5. Déployer un worker sur Railway
+
+Le worker peut tourner sur un **second service Railway issu du même dépôt GitHub**. Il peut être dans le même projet Railway que le Dashboard, ou dans un autre projet / un autre compte Railway : tout passe par l'adresse HTTPS publique du Dashboard.
+
+### Pourquoi un autre compte Railway est possible
+
+Le worker n'utilise aucune ressource interne Railway, aucun volume partagé et aucun réseau privé. Il fait uniquement des requêtes HTTPS vers `WORKER_SERVER_URL` avec `WORKER_TOKEN`. L'adresse publique du Dashboard est donc suffisante, quel que soit le compte Railway qui héberge le worker.
+
+> **Important** : n'utilise pas l'adresse privée Railway (`http://....railway.internal`). Le worker refuse HTTP en dehors de `localhost` / `127.0.0.1` / `[::1]`, car le jeton, la source et la clé AES ne doivent pas circuler en clair. Utilise l'URL publique `https://...`.
+
+### Étape par étape
+
+1. **Préparer le Dashboard** :
+   - il doit être déployé et accessible en HTTPS (Settings → Networking → **Generate Domain**) ;
+   - vérifie que la page `/login` répond ;
+   - applique les variables du mode choisi (voir la section 2) et redéploie ;
+   - crée le worker dans l'onglet **Workers** et copie les quatre variables.
+2. **Créer le service worker** : dans Railway, ajoute un service depuis le **même dépôt GitHub** (`tk-cdn`). Railway lit `railway.json` et construit la même image Docker (`Dockerfile` : Node 24 + FFmpeg).
+3. **Changer la commande de démarrage** : dans **Settings → Deploy** du service worker, remplace la commande par :
+   ```bash
+   node worker.js
+   ```
+   (`npm run worker` fait la même chose). Ne laisse pas la commande par défaut `node server.js` : le service lancerait un second Dashboard, pas un worker.
+4. **Désactiver le healthcheck HTTP sur le service worker** : le `railway.json` du dépôt définit `healthcheckPath: "/login"`, prévu pour le Dashboard. Un worker n'écoute aucun port HTTP et ne peut pas répondre à `/login`. Dans **Settings → Deploy** du service worker, retire/vide le champ **Healthcheck Path** (ou désactive le healthcheck) pour éviter que Railway considère le worker comme malade et le redémarre en boucle.
+5. **Ne pas créer de domaine et ne pas ajouter de volume** :
+   - aucun domaine public n'est nécessaire pour le worker ;
+   - aucun volume n'est obligatoire : l'image Docker définit `DATA_DIR=/data`, donc le worker écrit dans `/data` du conteneur, qui est éphémère sans volume. Avec un volume monté sur `/data`, les fichiers survivent à un redémarrage, mais ce n'est pas nécessaire au fonctionnement ;
+   - si le disque temporaire du worker est trop petit pour tes vidéos, tu peux ajouter un volume et vérifier que `DATA_DIR` pointe dessus.
+6. **Ajouter les variables du service worker** (onglet **Variables**) :
+
+   | Variable | Valeur |
+   |---|---|
+   | `WORKER_SERVER_URL` | URL HTTPS publique du Dashboard, par exemple `https://tk-cdn-production.up.railway.app` |
+   | `WORKER_TOKEN` | le jeton copié depuis l'interface Workers (ou le `WORKER_TOKEN` partagé du serveur) |
+   | `WORKER_NAME` | un nom lisible, par exemple `Worker Railway 1` (sans guillemets dans Railway) |
+   | `WORKER_CONCURRENCY` | nombre de jobs simultanés, par exemple `1` ou `2` |
+
+   Optionnel : `WORKER_POLL_MS`, `WORKER_HEARTBEAT_MS`, `DATA_DIR`, `FFMPEG_PATH`, ou tes propres `TIKTOK_ORG_ID` / `TIKTOK_COOKIE` / `TIKTOK_CSRF_TOKEN`.
+   **Ne mets pas** `ADMIN_USER`, `ADMIN_PASSWORD`, les variables Dropbox, `PORT`, ni les variables de file du Dashboard (`WORKER_DISTRIBUTED`, `WORKER_LOCAL`, `WORKER_LEASE_SECONDS`, `WORKER_MAX_ATTEMPTS`).
+7. **Déployer** et ouvre les **Logs** du service worker. Tu dois voir :
+   ```text
+   Worker FFmpeg « Worker Railway 1 » prêt : serveur https://..., 1 job(s) simultané(s).
+   ```
+   Puis, quand un job est pris :
+   ```text
+   [worker] job <uuid> pris en charge (« Mon contenu »)
+   [worker] job <uuid> terminé.
+   ```
+8. **Vérifier côté Dashboard** : dans **Workers**, le worker passe **Disponible** (ou **En cours** s'il travaille), avec **Dernier contact : HH:MM:SS**. S'il n'apparaît pas, voir la section Dépannage.
+
+### Plusieurs workers
+
+Tu peux créer autant de workers que tu veux dans **Workers**, puis lancer un service ou une machine par worker :
+
+- **Recommandé** : un worker créé dans l'interface par service, avec son propre jeton dédié, son propre `WORKER_NAME` et sa propre capacité (`WORKER_CONCURRENCY`). Tu peux révoquer l'un sans toucher aux autres.
+- Avec un **jeton partagé** `WORKER_TOKEN`, donne impérativement un `WORKER_NAME` **différent** à chaque worker. Le nom fait partie de l'identité du worker côté serveur.
+- Les workers peuvent avoir des capacités différentes : par exemple `1` job simultané sur un petit service et `2` sur un service plus puissant. La capacité effective d'un jeton dédié est le minimum entre ce que le worker demande (`WORKER_CONCURRENCY`) et la capacité enregistrée à la création.
+- Ne compte pas sur plusieurs **réplicas** Railway du même service avec un jeton dédié et le même `WORKER_NAME` : ils auraient la même identité côté serveur et se partageraient les mêmes créneaux. Crée un worker distinct (jeton et nom distincts) pour chaque instance.
+
+### Mise en garde sur les redéploiements
+
+Si le service worker est connecté au dépôt GitHub avec le déploiement automatique, chaque nouveau commit sur `main` redéploie aussi le worker. Un redéploiement en plein job l'interrompt : le Dashboard attend l'expiration du bail, puis remet le job en file. C'est prévu et automatique, mais évite de redéployer en pleine conversion si tu peux l'éviter.
+
+---
+
+## 6. Déployer un worker sur une machine locale
+
+Le worker fonctionne sur Windows, Linux et macOS avec Node.js 20 ou plus récent (l'image Docker utilise Node 24).
+
+### Prérequis
+
+- Node.js 20+ : `node --version` doit afficher `v20...` ou plus ;
+- le dépôt tk-cdn cloné (ou une copie du dossier) ;
+- FFmpeg : en général rien à installer séparément si `npm install` réussit, car `ffmpeg-static` fournit un binaire. Sinon, installe FFmpeg et définis `FFMPEG_PATH` (voir la section 7) ;
+- les quatre variables `WORKER_SERVER_URL`, `WORKER_TOKEN`, `WORKER_NAME`, `WORKER_CONCURRENCY`.
+
+Si le Dashboard tourne en local pour tes tests, `WORKER_SERVER_URL=http://localhost:3000` est accepté. Pour un Dashboard distant, il faut `https://`.
+
+### Installation
+
+Dans le dossier du projet :
+
+```bash
+npm install
+```
+
+Cela installe aussi `ffmpeg-static`. Tu peux vérifier la présence du binaire avec `ls node_modules/ffmpeg-static` (Linux/macOS) ou `dir node_modules\ffmpeg-static` (Windows).
+
+### Windows (PowerShell)
+
+```powershell
+Set-Location C:\chemin\vers\tk-cdn
+npm install
+
+# Facultatif : uniquement si ffmpeg-static n'est pas disponible et que FFmpeg est installé ailleurs
+# $env:FFMPEG_PATH = (Get-Command ffmpeg).Source
+
+$env:WORKER_SERVER_URL = "https://tk-cdn-production.up.railway.app"
+$env:WORKER_TOKEN = "colle_ici_le_jeton_du_worker"
+$env:WORKER_NAME = "Mon PC"
+$env:WORKER_CONCURRENCY = "1"
+
+npm run worker
+```
+
+- `npm run worker` lance `node worker.js`. Tu peux aussi lancer `node worker.js` directement.
+- Sans `DATA_DIR`, le dossier de travail est dans le dossier temporaire Windows : `%TEMP%\tkcdn-worker` (chemin exact donné par `os.tmpdir()`).
+- Pour choisir le dossier : `$env:DATA_DIR = "D:\tkcdn-worker"` avant `npm run worker`.
+- Pour tout retirer de la session PowerShell ensuite : `Remove-Item Env:WORKER_TOKEN` (les variables `$env:` ne sont que pour la session courante).
+- Arrêt : `Ctrl+C`. Le worker affiche `[worker] arrêt (SIGINT).` et le Dashboard remet le job en file après expiration du bail.
+
+### Linux et macOS (bash/zsh)
+
+```bash
+cd ~/tk-cdn
+npm install
+
+# Facultatif : uniquement si ffmpeg-static n'est pas disponible
+# export FFMPEG_PATH="$(command -v ffmpeg)"
+
+export WORKER_SERVER_URL="https://tk-cdn-production.up.railway.app"
+export WORKER_TOKEN="colle_ici_le_jeton_du_worker"
+export WORKER_NAME="Mon Mac"
+export WORKER_CONCURRENCY=1
+
+npm run worker
+```
+
+Ou en une seule commande :
+
+```bash
+WORKER_SERVER_URL="https://tk-cdn-production.up.railway.app" \
+WORKER_TOKEN="colle_ici_le_jeton_du_worker" \
+WORKER_NAME="Mon Mac" \
+WORKER_CONCURRENCY=1 \
+npm run worker
+```
+
+- Sans `DATA_DIR`, le dossier de travail est `os.tmpdir()/tkcdn-worker` (souvent `/tmp/tkcdn-worker` sous Linux, un dossier temporaire utilisateur sous macOS).
+- Pour choisir le dossier : `export DATA_DIR="$HOME/tkcdn-worker"` avant de lancer.
+- Arrêt : `Ctrl+C` (signal `SIGINT`).
+
+### Fichier `.env` local (facultatif)
+
+Le worker charge un fichier `.env` à la racine du projet s'il existe. Pour un worker local, tu peux donc mettre les variables dans `.env` (format `.env`, avec guillemets pour les valeurs contenant des espaces) :
+
+```env
+WORKER_SERVER_URL=https://tk-cdn-production.up.railway.app
+WORKER_TOKEN=colle_ici_le_jeton_du_worker
+WORKER_NAME="Mon PC"
+WORKER_CONCURRENCY=1
+```
+
+Ne commite jamais ce fichier : `.env` est dans `.gitignore`. Si le même dossier contient aussi le `.env` du Dashboard avec `TIKTOK_ORG_ID` et `TIKTOK_COOKIE`, le worker les lira et les utilisera en priorité (c'est le comportement prévu pour une configuration TikTok propre). Les variables d'environnement du shell restent prioritaires sur `.env`.
+
+### Lancer le worker en service
+
+Pour un fonctionnement permanent, utilise le même dossier et la même commande `node worker.js` dans un service (systemd, PM2, tâche planifiée Windows, conteneur Docker avec `docker run ... node worker.js`). Le worker se reconnecte tout seul si le réseau ou le Dashboard est temporairement indisponible.
+
+---
+
+## 7. FFmpeg : comment le worker le trouve
+
+Le chemin est résolu dans `lib/ffmpeg.js` :
+
+```js
+const FFMPEG = config.ffmpegPath || ffmpegStatic;
+```
+
+Puis, au lancement d'un job, le code vérifie que le fichier existe. S'il est absent :
+
+```text
+FFmpeg est introuvable. Lancez `npm install` ou définissez FFMPEG_PATH.
+```
+
+Conséquences pratiques :
+
+- **Le code ne cherche pas `ffmpeg` dans le `PATH`.** Avoir FFmpeg installé et taper `ffmpeg -version` ne suffit pas si `FFMPEG_PATH` est vide et que `ffmpeg-static` est absent ou cassé.
+- **En local avec `npm install`** : `ffmpeg-static` installe un binaire dans `node_modules/ffmpeg-static`. C'est le chemin utilisé par défaut, sans variable à régler.
+- **En local avec FFmpeg système** : mets `FFMPEG_PATH` sur le chemin **absolu** du binaire (`C:\ffmpeg\bin\ffmpeg.exe` sous Windows, `/usr/bin/ffmpeg` ou `/opt/homebrew/bin/ffmpeg` sous Linux/macOS).
+- **Dans l'image Docker / sur Railway** : le `Dockerfile` installe le paquet Debian `ffmpeg` et définit déjà `FFMPEG_PATH=/usr/bin/ffmpeg` (ainsi que `FFMPEG_BIN=/usr/bin/ffmpeg` pour éviter le téléchargement de `ffmpeg-static` pendant `npm ci`). Un service worker Railway construit avec le même `Dockerfile` a donc FFmpeg inclus, sans rien ajouter. Tu peux laisser `FFMPEG_PATH` vide ou le mettre à `/usr/bin/ffmpeg`.
+- **Avec `nixpacks`** (si tu changes de builder Railway) : le dépôt est configuré en `DOCKERFILE` dans `railway.json`. Si tu passais sur Nixpacks, FFmpeg ne serait pas forcément inclus : ajoute-le ou définis `FFMPEG_PATH`. Le chemin recommandé reste le `Dockerfile` fourni.
+- **Vérifier que le worker utilise le bon binaire** : les journaux du worker affichent la commande `ffmpeg ...` au début de chaque conversion. En cas d'échec de FFmpeg, le message du job est visible dans Status/Contenus et dans les journaux du worker.
+
+---
+
+## 8. Sécurité
+
+Le dispositif a été conçu pour qu'un worker compromis ou un jeton volé ne donne pas accès aux comptes ni aux sauvegardes.
+
+### Jetons
+
+- **Un jeton par worker** : chaque worker créé dans **Workers** reçoit un jeton aléatoire de 32 octets (43 caractères base64url). Utilise un jeton dédié par service pour pouvoir révoquer séparément.
+- **Stockage haché côté serveur** : le Dashboard ne garde que le SHA-256 du jeton dans `<DATA_DIR>/data/workers.json` (droits `600`, ignoré par Git). Le jeton n'est jamais renvoyé par `GET /api/workers`, jamais écrit dans `job.json` et jamais journalisé.
+- **Affichage unique** : le jeton en clair n'est affiché qu'une seule fois, dans la fenêtre **Worker ajouté**. Copie-le immédiatement dans les variables Railway ou un gestionnaire de secrets. En cas de perte, révoque et recrée le worker.
+- **Jeton partagé** : `WORKER_TOKEN` sur le Dashboard permet à plusieurs workers de se connecter sans jeton dédié. Il est stocké en clair dans les variables du Dashboard et n'est pas révocable individuellement : il faut le changer puis redéployer le Dashboard. Un avertissement est écrit dans les journaux s'il fait moins de 24 caractères. Préfère les jetons dédiés, ou génère au moins 32 octets aléatoires par exemple avec `openssl rand -base64 32`.
+- **Ne jamais mettre un jeton dans un dépôt public**, une capture d'écran, un ticket, un message ou un fichier partagé. Utilise les variables d'environnement Railway ou un fichier `.env` local ignoré par Git.
+
+### Transport et exposition
+
+- **HTTPS obligatoire** : le worker refuse de démarrer si `WORKER_SERVER_URL` utilise HTTP sauf vers `localhost`, `127.0.0.1`, `::1` / `[::1]`. Sur Railway, utilise toujours l'URL publique `https://...`. N'utilise pas le réseau privé Railway en HTTP.
+- **Ne pas exposer le port du Dashboard hors du proxy Railway** : l'application fait confiance à un seul proxy (`trust proxy = 1`). En pratique, laisse Railway exposer le domaine HTTPS et n'ouvre pas directement le port `3000` du conteneur sur Internet. Sur un serveur auto-hébergé, place le Dashboard derrière un reverse proxy HTTPS et ne publie pas le port interne.
+- **Aucun port entrant sur le worker** : le worker n'écoute rien. Ne lui crée pas de domaine public.
+- **Ce que le worker reçoit** : le jeton protège l'accès à la file. Sur la connexion HTTPS authentifiée, le serveur envoie la source, la clé AES du job et la configuration TikTok. Protège donc le Dashboard et le worker comme des composants sensibles. Le worker ne reçoit jamais Dropbox ni les comptes.
+- **TikTok sur le worker** : si tu ne définis pas `TIKTOK_ORG_ID` / `TIKTOK_COOKIE` sur le worker, il utilise ceux du Dashboard. Si tu les définis, ils sont prioritaires ; dans ce cas, protège aussi les variables du worker.
+
+### Authentification et refus
+
+- Le Dashboard attend l'en-tête `Authorization: Bearer <jeton>` et, pour le nom d'instance, `X-Worker-Name`.
+- Absence ou jeton invalide : `401` avec `Jeton worker invalide ou absent.`
+- Après **30 échecs d'authentification worker en 15 minutes depuis la même IP**, l'IP est bloquée **10 minutes** : `429` avec `Trop de tentatives d'authentification worker. Réessaie plus tard.`
+- Un worker qui reçoit `401` ou `403` affiche :
+  `[worker] Jeton refusé par le serveur (HTTP 401). Vérifie WORKER_TOKEN (ou recrée le worker dans l'interface admin). Arrêt du worker.`
+  puis s'arrête (code 1). Si l'IP est bloquée en `429`, le worker réessaie et finit par se reconnecter après le déblocage.
+- **Révocation d'un worker dédié** : dans **Workers**, bouton **Révoquer**. Le jeton devient invalide immédiatement, le worker est retiré de la liste et ses jobs en cours sont immédiatement remis en file pour un autre worker (ou marqués en échec si le nombre maximal d'essais est atteint). Le processus worker encore en vie reçoit `401` à sa requête suivante et s'arrête.
+- **Révocation d'un jeton partagé** : change `WORKER_TOKEN` sur le Dashboard, redéploie le serveur, puis mets à jour `WORKER_TOKEN` sur chaque worker et redéploie-les.
+- **Bail (lease)** : chaque job réclamé reçoit un bail unique. Un autre worker ne peut pas réclamer le même job. Toute requête du worker (progression, segment, source, fin, échec) vérifie le couple worker + bail. En cas de bail perdu ou expiré, le serveur répond `409` (`Réservation invalide : ce traitement appartient à un autre worker ou a été repris.` ou `Réservation expirée.`) et le worker arrête proprement son job sans écraser le travail d'un autre.
+- **Validation côté serveur** : le serveur vérifie la playlist renvoyée (balises HLS autorisées, une seule clé AES vers `/key/<id>?k=<jeton>`, segments exacts du job dans l'ordre, `ENDLIST` obligatoire), les noms d'images (`<id>-seg_xxxxx`), les URLs de segments et plafonne le nombre de segments. Un worker ne peut pas injecter d'URL externe ni rattacher ses segments à un autre contenu.
+- **Validation côté worker** : avant de télécharger, le worker vérifie que l'identifiant de job est un UUID, que le bail a un format valide, que `sourceUrl` et `keyUri` appartiennent bien à ce job et que `keyHex` fait 32 caractères hexadécimaux. La source est plafonnée à 4 Go et son téléchargement a un délai maximal de 10 minutes par tentative.
+
+### Journaux
+
+- Ni le Dashboard ni le worker n'écrivent `WORKER_TOKEN`, le cookie TikTok ou la clé AES en clair dans les journaux.
+- Les journaux du worker peuvent contenir le nom du worker, l'URL du Dashboard, les identifiants de job et des messages d'erreur. Ce n'est pas grave, mais évite de publier des journaux complets publiquement.
+- Les tests automatisés vérifient qu'aucun jeton worker ni cookie TikTok n'apparaît dans les journaux du serveur et du worker.
+
+### Sauvegarde des jetons
+
+`<DATA_DIR>/data/workers.json` n'est pas inclus dans la sauvegarde d'état Dropbox (`tkcdn-state.zip` contient les comptes, les médias, les données de job et les couvertures). Si le volume `/data` du Dashboard est perdu ou si tu restaures le Dashboard sur un nouveau serveur :
+
+- les jetons dédiés sont perdus et les workers reçoivent `401` ;
+- recrée les workers dans **Workers** et mets à jour `WORKER_TOKEN` sur chaque worker ;
+- si tu utilisais un `WORKER_TOKEN` partagé dans les variables du Dashboard, il fonctionne toujours après restauration des variables (mais reste à changer si tu le soupçonnes compromis).
+
+---
+
+## 9. Vérifier que tout fonctionne
+
+Fais ces vérifications dans l'ordre, avec les résultats attendus.
+
+### 9.1 Le worker est prêt et visible
+
+1. Dans les **Logs** du worker, tu vois :
+   ```text
+   Worker FFmpeg « Worker Railway 1 » prêt : serveur https://..., 1 job(s) simultané(s).
+   ```
+2. Admin connecté → onglet **Workers** :
+   - le bandeau indique **File distribuée** si tu as réglé `WORKER_DISTRIBUTED=on` (ou si un worker externe est connecté en mode `auto`), sinon **Conversion directe** ;
+   - la carte du worker affiche **Disponible**, **Jeton dédié** (ou **Jeton partagé**), `0 / N job simultané` et un **Dernier contact** à l'heure courante ;
+   - le compteur en haut indique par exemple `2 workers · 2 en ligne` (avec le worker local s'il est activé).
+3. Le worker local, s'il est activé, apparaît comme **Ce serveur** / **Serveur principal**, statut **Disponible**. S'il est désactivé (`WORKER_LOCAL=0`), il apparaît **Désactivé**.
+
+### 9.2 Envoyer une vidéo et suivre le job
+
+1. Va dans **Convertir**, choisis une vidéo et lance l'envoi.
+2. Si le mode distribué est actif, le job est mis en file après l'écriture de la source. Dans **Status**, la carte affiche (au moins un court instant avant qu'un worker le prenne, ou tant qu'aucun worker n'est disponible) :
+   - badge **En cours**, étape **En attente d'un worker** ;
+   - le texte « La vidéo est en file : un worker FFmpeg disponible va la prendre en charge » ;
+   - `0 %`.
+   La zone d'envoi de l'onglet **Convertir** affiche aussi « En attente d'un worker FFmpeg… ».
+3. Dès qu'un worker réclame le job :
+   - **Status** affiche `Worker : <nom du worker>` et l'étape **Conversion FFmpeg**, puis **Envoi TikTok**, **Réécriture de la playlist** (98 %), **Terminé** (100 %) avec le bouton **Lire la vidéo** ;
+   - la carte du worker dans **Workers** passe **En cours**, avec le nom du job, l'étape et le pourcentage ; le badge de l'onglet Workers affiche le nombre de workers occupés ;
+   - les **Logs** du worker affichent `[worker] job <uuid> pris en charge (« nom »)` puis `[worker] job <uuid> terminé.`
+4. À la fin, la carte du worker redevient **Disponible** et `En attente` / `En cours` reviennent à `0`.
+
+### 9.3 Lire la vidéo finale
+
+- Ouvre la vidéo depuis **Contenus** ou **Status** (bouton **Lire la vidéo**) : la lecture doit être normale, comme pour une conversion directe.
+- Si tu as testé le lien public ou le partage de dossier, la lecture publique fonctionne aussi : playlist et clé viennent du Dashboard, segments (PNG) directement du CDN TikTok.
+- Côté Dashboard, vérifie que `<DATA_DIR>/outputs/<id>/source` a disparu après réussite, tandis que `master.m3u8`, `enc.key` et `job.json` sont présents.
+- Le dossier de travail du worker (`<DATA_DIR worker>/outputs/<id>`) a été supprimé.
+- Si Dropbox est configuré, l'archive `/tk-cdn/<id>.zip` est envoyée par le Dashboard, pas par le worker.
+
+### 9.4 Arrêter un worker en plein job et vérifier la reprise
+
+Pour un test contrôlé, utilise `WORKER_LEASE_SECONDS=5` ou `10` sur le Dashboard (minimum 2), puis remets `30` ensuite. Avec le réglage par défaut, le test prend environ 30 secondes.
+
+1. Lance une conversion assez longue sur un worker externe.
+2. Pendant la conversion, arrête le worker (bouton Stop/Arrêt du service Railway, ou `Ctrl+C` en local). Le worker affiche `[worker] arrêt (SIGTERM).` ou `[worker] arrêt (SIGINT).` et ne signale pas d'échec au serveur.
+3. Dans **Status**, le job porte encore le nom de l'ancien worker pendant l'attente. Dans les **Logs** du Dashboard, après expiration du bail (plus environ 1 seconde), tu vois :
+   ```text
+   [workers <id>] remis en file (essai 1/3) : Le worker « <nom> » ne répond plus (délai de 30 s dépassé).
+   ```
+4. Le job réapparaît **En attente d'un worker** (si aucun autre worker n'est disponible), **ou** il est immédiatement pris par un autre worker externe, ou par le worker local si `WORKER_LOCAL=1`.
+5. Quand un worker reprend le job, **Status** affiche le nom du nouveau worker et le pourcentage repart ; la vidéo se termine normalement. Les anciens segments TikTok du job sont nettoyés avant le nouvel essai.
+6. Si le nombre maximal d'essais est atteint, le job passe en **Échec** avec un message clair ; il reste « Reprendre » dans **Contenus**.
+
+> L'interface **Workers** peut continuer à afficher l'ancien worker **En ligne** jusqu'à environ 20 s après son arrêt (fenêtre de détection `max(3 s, min(20 s, 2 × bail))`). Le job, lui, est remis en file dès l'expiration du bail.
+
+### 9.5 Vérifier les journaux
+
+- Dans les journaux du Dashboard et du worker, cherche le jeton (`WORKER_TOKEN`) et le cookie TikTok : ils ne doivent **jamais** apparaître en clair.
+- Le worker ne journalise pas `keyHex` ni la playlist.
+- Vérifie que le worker ne redémarre pas en boucle : sur Railway, cela arrive souvent si le healthcheck `/login` n'a pas été retiré (voir Dépannage).
+
+---
+
+## 10. Que se passe-t-il si un élément s'arrête ?
+
+### Un worker s'arrête (crédit Railway coupé, crash, redéploiement, arrêt manuel)
+
+1. Le worker ne répond plus aux heartbeats.
+2. Son bail sur le job en cours expire après `WORKER_LEASE_SECONDS` (30 s par défaut). Le serveur vérifie les baux environ une fois par seconde au plus.
+3. Le Dashboard libère le bail et remet le job en file (**En attente d'un worker**) tant que des essais restent et que la source est présente :
+   - essais utilisés : `attempts` est incrémenté à chaque claim ; le job est remis en file si `attempts < WORKER_MAX_ATTEMPTS` (3 par défaut) ;
+   - anciens segments TikTok du job : marqués à nettoyer, supprimés avant le prochain essai (uniquement les images préfixées par `<id>-seg_`) ;
+   - **la vidéo source reste sur le Dashboard** dans `outputs/<id>/source`, avec `enc.key` et `job.json`.
+4. **Reprise automatique** : dès qu'un worker est disponible (un autre worker, le même qui redémarre, ou le worker local si `WORKER_LOCAL=1`), il réclame le job automatiquement. Le worker redémarre et se reconnecte tout seul ; il n'y a rien à cliquer.
+5. **Échecs définitifs** : si `WORKER_MAX_ATTEMPTS` est atteint, ou si la vidéo source a disparu, le job passe en **Échec** (`error`) avec un message clair. Exemples de messages :
+   - `Le worker « <nom> » ne répond plus (délai de 30 s dépassé). Échec après 3 essai(s) du worker.`
+   - `Le worker « <nom> » ne répond plus (délai de 30 s dépassé). La vidéo source est introuvable sur le serveur.`
+   - `Worker « <nom> » révoqué pendant le traitement. Échec après N essai(s) du worker.`
+6. **Bouton Reprendre** (onglet **Contenus**) : pour un job distribué en échec dont la source est toujours sur le Dashboard, **Reprendre** supprime les anciens segments TikTok portant le préfixe `<id>-seg_`, efface les fichiers temporaires (`seg_*.ts`, `master.m3u8`, `enc.keyinfo`), génère une nouvelle clé AES, remet le job en file et remet `attempts` à zéro. Le prochain worker le reprend.
+   - Si la source n'existe plus : `Impossible de reprendre : la vidéo source n'est plus disponible sur le serveur. Supprime ce contenu et renvoie la vidéo.` (HTTP 409).
+   - Si le nettoyage TikTok échoue : `Impossible de reprendre : nettoyage TikTok impossible (...)` ou `Impossible de reprendre : suppression des anciens segments TikTok incomplète (...)` (HTTP 502).
+   - **Reprendre** ne répare pas une vidéo invalide : si la source est illisible, le nouveau traitement échouera de nouveau. Pour changer de vidéo, supprime le contenu et renvoie la bonne vidéo.
+7. Les vidéos déjà terminées, les comptes, les médias et les clés restent intacts sur le Dashboard. Un arrêt de worker ne fait perdre que le travail en cours du ou des jobs concernés, qui est repris ou remis en file.
+
+> En cas de coupure de crédit Railway, le service est arrêté sans signal `SIGTERM`. C'est le même mécanisme : expiration du bail, remise en file, reprise quand un worker revient.
+
+### Le Dashboard lui-même s'arrête
+
+Le Dashboard est la source de vérité : sans lui, **plus rien ne tourne**.
+
+- Un worker ne peut plus envoyer de heartbeat, réclamer de job, télécharger de source, envoyer sa progression ni finaliser. Il reste en vie et réessaie ; ses journaux affichent des avertissements espacés :
+  `[worker] heartbeat : ...` et `[worker] file de jobs : ...` (au premier échec puis tous les 12 échecs).
+- Aucun autre worker ne peut prendre le relais puisque la file est dans le Dashboard.
+- Quand le Dashboard redémarre (avec son volume `/data`), `startWorkerManager` exécute `recoverDistributedJobs()` avant d'écouter :
+  - un job **en cours** dont la source existe et dont les essais restent disponibles est remis en file ;
+  - un job en cours sans source passe en échec (`Traitement interrompu par le redémarrage du serveur : la vidéo source est introuvable.`) ;
+  - un job en cours ayant atteint le nombre maximal d'essais passe en échec (`Traitement interrompu par le redémarrage du serveur (worker « ... »). Échec après N essai(s) du worker.`) ;
+  - un job **en attente** dont la source est prête reste en attente ; un job en attente dont l'écriture de la source n'était pas finie passe en échec avec `Envoi de la vidéo interrompu par le redémarrage du serveur : renvoie la vidéo.`
+- Les workers se reconnectent automatiquement dès que le Dashboard répond. S'ils exécutaient encore un ancien job, leur prochaine requête reçoit `409` et ils arrêtent proprement ce job local.
+- **Conseil** : garde le Dashboard sur un compte Railway avec un crédit sûr et ne le laisse pas s'endormir ou être suspendu. Un worker peut être sur n'importe quel compte Railway avec du crédit ; le Dashboard, lui, doit rester disponible pour que la file, les comptes, les clés et la lecture fonctionnent. Sans le volume `/data`, un redémarrage du Dashboard perd les sources en attente et les `enc.key`/`master.m3u8` des vidéos ; le volume est obligatoire sur Railway.
+
+### La sauvegarde Dropbox ne remplace pas le Dashboard
+
+- Dropbox sauvegarde l'état (comptes, médias, jobs, couvertures) et les archives des vidéos prêtes, pas les vidéos source en attente.
+- Les jetons de workers dédiés (`data/workers.json`) ne sont pas dans la sauvegarde Dropbox.
+- Si le Dashboard est perdu et restauré sur un nouveau serveur, recrée les workers ou mets à jour leurs jetons.
+
+---
+
+## 11. Espace disque et fichiers
+
+### Sur le Dashboard
+
+En mode distribué, **chaque vidéo en attente occupe la taille de sa source sur le Dashboard** dans :
+
+```text
+<DATA_DIR>/outputs/<id>/source
+```
+
+Fichiers associés :
+
+| Fichier | Rôle | Durée de vie |
+|---|---|---|
+| `<DATA_DIR>/outputs/<id>/source` | Vidéo originale complète, téléchargée par le worker | Jusqu'à la réussite (supprimée par le nettoyage final) ; conservée en cas d'échec pour « Reprendre » |
+| `<DATA_DIR>/outputs/<id>/enc.key` | Clé AES-128 du contenu | Reste sur le Dashboard |
+| `<DATA_DIR>/outputs/<id>/job.json` | État du job, bail, segments, progression | Reste sur le Dashboard |
+| `<DATA_DIR>/outputs/<id>/master.m3u8` | Playlist finale | Reste après réussite |
+| `<DATA_DIR>/data/workers.json` | Hashs des jetons dédiés | Persistant (droits 600) |
+
+- **Contrôle avant upload** : le serveur vérifie l'espace pour la source et l'espace de travail avant d'accepter l'upload :
+  - espace de travail : 2 segments estimés à 32 Mo + marge (max(64 Mo, 20 %)), soit environ **128 Mo** ;
+  - `checkSpoolDiskSpace` : **taille de la source + environ 128 Mo**.
+- **Pendant l'upload** : l'espace est vérifié tous les **8 Mo** écrits, puis une dernière fois à la fin. La limite d'upload est de **4 Go**.
+- **Messages d'erreur disque** (HTTP 507 ou message du job) :
+  - `Espace disque insuffisant : X Mo libres, Y Mo nécessaires pour le travail en cours (segments et marge). Libère de l'espace sur le serveur puis réessaie.`
+  - `Espace disque insuffisant pendant la conversion : X Mo libres, Y Mo nécessaires pour les segments en cours. La conversion a été arrêtée. Libère de l'espace sur le serveur puis reprends le contenu.`
+  - `Espace disque insuffisant sur le serveur : la vidéo n'a pas pu être traitée. Libère de l'espace puis réessaie.`
+- **Après réussite** : `cleanupDoneFiles` supprime `source`, les segments locaux, `enc.keyinfo` et les fichiers temporaires. Ne restent que `master.m3u8`, `enc.key` et `job.json`.
+- **Après échec** : la source est conservée pour permettre **Reprendre**. Elle continue d'occuper le disque jusqu'à la reprise réussie ou la suppression du contenu.
+- **Suppression d'un contenu** : dans **Contenus**, supprimer le contenu efface son dossier `outputs/<id>` (source comprise) et ses images TikTok préfixées par `<id>-seg_`.
+- **Sur Railway** : monte obligatoirement un volume sur `/data` et garde `DATA_DIR=/data`, comme pour le Dashboard. Prévois la place pour la somme des sources en attente + la marge de 128 Mo par job. Exemple : 10 vidéos de 500 Mo en attente = environ 5 Go de sources + marge.
+
+### Sur le worker
+
+Le worker télécharge la source complète dans son propre dossier de travail :
+
+```text
+<DATA_DIR worker>/outputs/<id>/
+  source        (vidéo originale téléchargée, max 4 Go)
+  enc.key       (clé AES du job, écrite depuis keyHex)
+  enc.keyinfo   (référence de clé pour FFmpeg)
+  seg_*.ts      (un ou deux segments en cours : le pipeline met FFmpeg en pause quand 2 segments attendent)
+  master.m3u8   (playlist produite par FFmpeg)
+```
+
+- **Avant de commencer** : le worker vérifie l'espace libre pour l'espace de travail (≈ 128 Mo) puis pour la source + l'espace de travail (`checkSpoolDiskSpace(taille)`).
+- **Pendant FFmpeg** : il vérifie régulièrement que l'espace libre couvre `source + 2 segments (au moins 32 Mo chacun, ou la taille réelle observée) + réserve de 32 Mo`. En pratique, prévois au minimum **taille de la source + 150 Mo**, et davantage si les segments sont volumineux. En cas de manque de place, FFmpeg est arrêté proprement avec un message disque.
+- **Limites** : vidéo source plafonnée à **4 Go** ; téléchargement limité à **10 minutes** par tentative.
+- **Nettoyage** : le dossier du job est supprimé après réussite, après échec signalé, ou après perte du bail. Il est aussi nettoyé au début du job suivant. Après un crash brutal répété, des dossiers `outputs/<uuid>` peuvent rester dans le `DATA_DIR` du worker : tu peux les supprimer à la main quand aucun job de ce worker ne tourne.
+- **Sur Railway** : l'image Docker définit `DATA_DIR=/data`. Sans volume, `/data` est sur le disque éphémère du conteneur. Vérifie que ce disque peut contenir ta plus grosse source + la marge. Un volume n'est pas obligatoire, mais il peut être utile si le disque temporaire est trop petit.
+- **En local** : par défaut `os.tmpdir()/tkcdn-worker` (par exemple `%TEMP%\tkcdn-worker` sous Windows, `/tmp/tkcdn-worker` sous Linux). Définis `DATA_DIR` vers un disque avec assez de place si besoin.
+
+---
+
+## 12. Dépannage complet
+
+| Symptôme | Cause probable | À vérifier / corriger | Message ou code exact |
+|---|---|---|---|
+| Le worker ne démarre pas et s'arrête tout de suite | Variables obligatoires manquantes | Renseigner `WORKER_SERVER_URL` et `WORKER_TOKEN` sur le service worker | `Démarrage refusé : WORKER_SERVER_URL et WORKER_TOKEN sont obligatoires pour lancer un worker FFmpeg.` |
+| Le worker s'arrête au démarrage | URL mal formée | Vérifier qu'il n'y a pas d'espace, de faute de frappe ou de caractère interdit ; ne pas mettre `/api` ni `/login` | `Démarrage refusé : WORKER_SERVER_URL n'est pas une adresse valide.` |
+| Le worker s'arrête au démarrage | HTTP au lieu de HTTPS vers un serveur distant | Mettre l'URL publique `https://...` du Dashboard ; `http://localhost` est accepté uniquement en local | `Démarrage refusé : WORKER_SERVER_URL doit utiliser HTTPS (HTTP est accepté uniquement vers localhost). Le jeton worker et la clé AES ne doivent pas circuler en clair.` |
+| Le worker s'arrête peu après `prêt` avec `HTTP 401` | Jeton faux, révoqué, ou recopié avec des guillemets/espaces | Recopier le jeton exact depuis Railway, recréer le worker dans **Workers** si le jeton est perdu, redéployer | `[worker] Jeton refusé par le serveur (HTTP 401). Vérifie WORKER_TOKEN (ou recrée le worker dans l'interface admin). Arrêt du worker.` |
+| Le worker boucle sur des erreurs `HTTP 429` | Trop d'échecs d'authentification depuis la même IP (30 en 15 min) | Corriger le jeton puis attendre 10 minutes, ou redéployer depuis une autre IP | Serveur : `Trop de tentatives d'authentification worker. Réessaie plus tard.` Worker : `[worker] heartbeat : ...` / `[worker] file de jobs : ...` |
+| Le worker écrit `prêt` mais reste **Hors ligne** ou n'apparaît pas | Mauvaise URL (autre site, page d'erreur), Dashboard endormi/arrêté, chemin incorrect, healthcheck Railway qui redémarre le worker | Ouvrir `WORKER_SERVER_URL/login` dans un navigateur : la page doit exister. Vérifier que le service worker ne redémarre pas en boucle. Vérifier le **Custom Start Command** = `node worker.js` et retirer le **Healthcheck Path** `/login` sur le service worker. Vérifier que le Dashboard a un domaine HTTPS actif. | Worker : `[worker] heartbeat : ...`, `[worker] file de jobs : ...`. S'il n'apparaît pas du tout : soit le jeton est refusé (`401`), soit c'est un worker à jeton partagé qui n'a encore jamais envoyé de heartbeat. |
+| Un worker dédié apparaît **Hors ligne** immédiatement après sa création | Normal avant la première connexion | Lancer le worker avec les quatre variables ; il passera **Disponible** au premier heartbeat (attendre quelques secondes) | Aucune erreur : c'est l'état initial. |
+| Le worker passe **Hors ligne** après quelques minutes de fonctionnement | Processus arrêté, crash, redéploiement, crédit Railway coupé, réseau | Regarder les logs du service worker ; vérifier qu'il tourne et que le disque n'est pas plein ; relancer | Worker arrêté : `[worker] arrêt (SIGTERM).` ou `SIGINT`. Crash FFmpeg/disque : message dans les logs et dans le job. |
+| Deux workers avec un **jeton partagé** se comportent comme un seul | Même `WORKER_NAME` sur les deux, ou même jeton partagé sans nom distinct | Donner un `WORKER_NAME` unique à chaque worker ; ou créer un jeton dédié par worker dans **Workers** | Dans **Workers**, une seule carte peut regrouper les deux ; la capacité et les jobs sont partagés par identité `env-...`. |
+| Création de worker refusée | Nom vide ou déjà utilisé | Choisir un autre nom | `Le nom du worker est obligatoire.` (400) ou `Un worker porte déjà ce nom.` (409) |
+| Le worker a perdu le jeton (fenêtre fermée) | Le jeton n'est affiché qu'une fois | Révoquer le worker dans **Workers** et en créer un nouveau, puis mettre à jour `WORKER_TOKEN` sur le worker | — |
+| FFmpeg introuvable | `npm install` absent/incomplet, `FFMPEG_PATH` vide avec `ffmpeg-static` cassé, ou FFmpeg système non référencé | Lancer `npm install` ; ou définir `FFMPEG_PATH` vers le chemin absolu du binaire. Sur Railway avec le `Dockerfile` fourni, vérifier le builder Docker (pas Nixpacks sans FFmpeg). | `FFmpeg est introuvable. Lancez \`npm install\` ou définissez FFMPEG_PATH.` |
+| Job bloqué sur « En attente d'un worker » | Mode distribué actif mais aucun worker disponible : tous hors ligne, `WORKER_LOCAL=0`, ou tous les workers sont saturés | Vérifier dans **Workers** : workers en ligne, statut, `X / Y jobs simultanés`, compteur `En attente`. Démarrer un worker ou augmenter sa capacité (ou remettre `WORKER_LOCAL=1`). | Status : étape `En attente d'un worker`, texte `La vidéo est en file : un worker FFmpeg disponible va la prendre en charge` ; compteur `En attente` > 0. |
+| Job bloqué et le worker local est **Désactivé** | `WORKER_LOCAL=0` sur le Dashboard | Si tu veux que le serveur principal participe, mettre `WORKER_LOCAL=1` et redéployer. Si tu veux uniquement des workers externes, démarrer un worker externe. | Carte worker local : statut **Désactivé** ; `WORKER_LOCAL=0` |
+| Le worker local prend les jobs alors que tu voulais seulement les workers externes | `WORKER_LOCAL=1` (défaut) et `WORKER_DISTRIBUTED=on` | Mettre `WORKER_LOCAL=0` et redéployer le Dashboard | Carte **Serveur principal** / **Ce serveur** |
+| Le job reste attribué à un worker arrêté et ne revient pas tout de suite | Le bail n'est pas encore expiré ; l'interface garde le worker en ligne jusqu'à la fenêtre de détection | Attendre `WORKER_LEASE_SECONDS` (30 s par défaut) + environ 1 s. Pour tester plus vite, baisser `WORKER_LEASE_SECONDS` sur le Dashboard (minimum 2) et redéployer. Ne pas supprimer le job pendant ce temps. | Log Dashboard après expiration : `[workers <id>] remis en file (essai 1/3) : Le worker « ... » ne répond plus (délai de 30 s dépassé).` |
+| Le job passe en **Échec** après plusieurs essais | Le worker s'arrête ou perd le bail à répétition, ou la source est introuvable | Vérifier les logs worker, le disque, la stabilité du service. Si la source existe, cliquer sur **Reprendre** dans **Contenus**. | `Échec après N essai(s) du worker.` ou `La vidéo source est introuvable sur le serveur.` |
+| **Reprendre** refuse le job | Source supprimée, ou job déjà actif, ou nettoyage TikTok impossible | Vérifier que `<DATA_DIR>/outputs/<id>/source` existe ; sinon supprimer le contenu et renvoyer la vidéo | `Impossible de reprendre : la vidéo source n'est plus disponible sur le serveur. Supprime ce contenu et renvoie la vidéo.` (409) ; `Conversion déjà en cours pour ce contenu.` (409) |
+| Message `409` dans les logs du worker | Le bail a expiré, le job a été repris par un autre worker, ou le job a été révoqué/remis en file | Normal après une coupure ou une révocation : le worker arrête son job local. Vérifier qu'un autre worker termine le job. S'il n'y en a pas, attendre la reprise ou **Reprendre**. | `Réservation invalide : ce traitement appartient à un autre worker ou a été repris.`, `Réservation expirée.`, `Ce traitement n'est plus actif.` |
+| Le worker reçoit `403` | Mauvais type d'authentification ou route admin appelée sans session | Le worker doit utiliser uniquement `Authorization: Bearer <WORKER_TOKEN>` sur `/api/workers/...` ; ne pas utiliser une session utilisateur | `Jeton refusé par le serveur (HTTP 403).` |
+| Le worker télécharge la source mais échoue | Lien interrompu, serveur lourd, source trop grosse, délai dépassé | Vérifier la connexion worker → Dashboard, la taille de la vidéo (max 4 Go) et que le Dashboard n'est pas redémarré pendant le téléchargement (délai max 10 min par tentative) | `Téléchargement de la vidéo source impossible (HTTP ...).`, `La vidéo source dépasse la limite de 4 Go.`, `La vidéo source téléchargée est vide.`, `Vidéo source introuvable sur le serveur.` |
+| Le job échoue côté FFmpeg | Vidéo invalide, format non pris en charge, disque plein | Vérifier le message dans **Status/Contenus** et les logs worker ; libérer du disque ; réencoder la vidéo si elle est illisible | `Fichier illisible : ce n'est pas une vidéo valide, ou le format n'est pas pris en charge.`, `Espace disque insuffisant...`, `FFmpeg n'a produit aucun segment.`, `FFmpeg ne répond plus : le traitement a été arrêté après 5 minutes sans activité.` |
+| Message TikTok non configuré | Le Dashboard n'a pas `TIKTOK_ORG_ID` / `TIKTOK_COOKIE` | Configurer TikTok sur le Dashboard puis redéployer. Un upload est refusé en 503 si le Dashboard n'est pas configuré, même si le worker a sa propre configuration TikTok | Upload refusé (503) : `TikTok n'est pas configuré. Renseignez TIKTOK_ORG_ID et TIKTOK_COOKIE (variables d'environnement ou fichier .env), puis relancez le serveur.` Job worker : `TikTok n'est pas configuré : renseigne TIKTOK_ORG_ID et TIKTOK_COOKIE sur le serveur (ou sur le worker).` |
+| Le mode distribué ne s'active pas après modification des variables | Variables Railway non redéployées, ou valeur mal orthographiée | Modifier les variables puis **redéployer** le service Dashboard. Vérifier la valeur exacte (`on`, `off`, `auto`). Une valeur inconnue retombe sur `auto`. | Au démarrage avec `on` : `File distribuée active (WORKER_DISTRIBUTED=on), worker local activé.` (ou `désactivé.`) ; bandeau **Workers** = **File distribuée** |
+| Le worker est sur Railway mais ne se connecte jamais | Healthcheck `/login` du `railway.json` qui échoue, commande de démarrage restée `node server.js`, ou URL privée HTTP | Sur le service worker : commande `node worker.js`, healthcheck retiré/vide, URL publique `https://...`, pas de domaine nécessaire | Logs Railway : redémarrages en boucle ou `Démarrage refusé...` ; sinon `[worker] heartbeat : ...` |
+| Le nom du worker s'affiche avec des guillemets | Copie littérale de `WORKER_NAME="Mon worker"` dans le champ Railway | Saisir `Mon worker` sans guillemets dans Railway. Dans un `.env`, les guillemets sont normaux. | — |
+| Les logs du worker sont vides ou incomplets | Mauvais service ouvert dans Railway, ou processus qui redémarre | Ouvrir les logs du **service worker** (pas du Dashboard) et vérifier l'heure et le redéploiement en cours | — |
+| Une mise à jour du dépôt interrompt un job worker | Le service worker redéploie automatiquement sur nouveau commit | C'est prévu : le job est remis en file à l'expiration du bail. Éviter les redéploiements en pleine conversion, ou désactiver le déploiement automatique du worker. | Log Dashboard : `[workers <id>] remis en file (...)` |
+| Après restauration du Dashboard, tous les workers reçoivent `401` | `data/workers.json` n'est pas dans la sauvegarde Dropbox | Recréer les workers dans **Workers** et mettre à jour `WORKER_TOKEN` sur chaque worker ; ou utiliser un `WORKER_TOKEN` partagé. | `Jeton refusé par le serveur (HTTP 401)...` |
+
+### Où regarder les journaux
+
+- **Dashboard (Railway : service principal)** : démarrage, mode distribué, avertissements de jeton court, remises en file `[workers <id>] remis en file (...)`, erreurs de finalisation `[workers complete ...]`, erreurs serveur. Les jobs en échec et leur message sont aussi visibles dans **Status** et **Contenus**, et dans `outputs/<id>/job.json`.
+- **Worker (Railway : service worker, ou terminal local)** : `Worker FFmpeg « ... » prêt...`, `[worker] job ... pris en charge`, `[worker] job ... terminé`, `[worker] job ... en échec : <message>`, `[worker] heartbeat : ...`, `[worker] file de jobs : ...`, `[worker] arrêt (SIGTERM/SIGINT).`, et les refus d'authentification.
+- **Interface admin** : onglet **Workers** pour l'état des workers et de la file ; onglet **Status** pour l'étape, le worker assigné, le pourcentage et l'erreur ; onglet **Contenus** pour le bouton **Reprendre** et l'état Dropbox.
+
+---
+
+## 13. Checklist finale
+
+Coche chaque ligne avant de considérer l'installation terminée.
+
+### Dashboard
+
+- [ ] Le Dashboard tourne sur le dernier `main` et la page `/login` répond en HTTPS.
+- [ ] Un volume est monté sur `/data` avec `DATA_DIR=/data` (obligatoire sur Railway).
+- [ ] Le mode est choisi et appliqué :
+  - [ ] tout-en-un : `WORKER_DISTRIBUTED=auto`, `WORKER_LOCAL=1` ;
+  - [ ] workers externes uniquement : `WORKER_DISTRIBUTED=on`, `WORKER_LOCAL=0`.
+- [ ] Les variables du Dashboard ont été enregistrées **puis redéployées** (un simple changement d'environnement sans redéploiement ne s'applique pas).
+- [ ] `TIKTOK_ORG_ID` et `TIKTOK_COOKIE` sont valides sur le Dashboard.
+- [ ] `ADMIN_USER` / `ADMIN_PASSWORD` sont solides et ne sont **pas** sur le worker.
+- [ ] Si un `WORKER_TOKEN` partagé est utilisé : il fait au moins 24 caractères (idéalement 32 octets aléatoires) et aucun avertissement de jeton court n'apparaît au démarrage.
+- [ ] Le port brut du Dashboard n'est pas exposé hors du proxy HTTPS Railway.
+
+### Worker(s)
+
+- [ ] Un worker par service a été créé dans **Workers** avec un nom unique et une capacité entre 1 et 8 (ou jeton partagé avec un `WORKER_NAME` unique par worker).
+- [ ] Le jeton dédié a été copié à la création (affiché une seule fois) et stocké dans les variables Railway ou un gestionnaire de secrets, pas dans un dépôt.
+- [ ] Le service worker utilise le même dépôt/image Docker (FFmpeg inclus) avec la commande de démarrage `node worker.js`.
+- [ ] Le healthcheck `/login` est retiré/désactivé sur le service worker (pas de redémarrage en boucle).
+- [ ] Aucun domaine public ni volume n'est requis pour le worker (ou volume seulement si le disque temporaire est trop petit).
+- [ ] Les quatre variables sont présentes sur le worker : `WORKER_SERVER_URL` (HTTPS public, pas `.railway.internal`), `WORKER_TOKEN`, `WORKER_NAME`, `WORKER_CONCURRENCY`.
+- [ ] Aucun secret Dropbox ni identifiant admin n'est présent sur le worker.
+- [ ] En local : Node.js 20+ et `npm install` sont OK ; FFmpeg est trouvé (soit `ffmpeg-static`, soit `FFMPEG_PATH` vers le chemin absolu). Le teste `ffmpeg -version` dans le `PATH` ne suffit pas sans `FFMPEG_PATH`.
+- [ ] Les logs du worker affichent `Worker FFmpeg « ... » prêt : serveur https://..., N job(s) simultané(s).` et le worker ne redémarre pas en boucle.
+
+### Vérifications fonctionnelles
+
+- [ ] Le worker apparaît **Disponible** dans **Workers** avec **Dernier contact** récent.
+- [ ] Un upload en mode distribué affiche **En attente d'un worker** dans **Status** s'il attend un worker, puis `Worker : <nom>` et un pourcentage qui avance (un worker disponible peut prendre le job en quelques secondes).
+- [ ] La conversion se termine en **Terminé**, la carte du worker redevient **Disponible**, et la vidéo se lit normalement (player privé et, si utilisé, lien public).
+- [ ] La source disparaît de `<DATA_DIR>/outputs/<id>/source` sur le Dashboard après réussite, et le dossier du job disparaît sur le worker.
+- [ ] Un arrêt volontaire du worker en plein job : après expiration du bail (`WORKER_LEASE_SECONDS`, 30 s par défaut), le job est remis en file et terminé par un autre worker, par le worker redémarré, ou par le worker local si `WORKER_LOCAL=1`.
+- [ ] Un job qui échoue définitivement laisse la source sur le Dashboard et propose **Reprendre** dans **Contenus** ; **Reprendre** remet le job en file.
+- [ ] Les journaux du Dashboard et du worker ne contiennent ni `WORKER_TOKEN`, ni cookie TikTok, ni clé AES en clair.
+- [ ] Tu as testé qu'un worker révoqué reçoit `401` et s'arrête.
+- [ ] Tu sais que si le Dashboard s'arrête, plus rien ne tourne, et tu le gardes sur un compte Railway avec un crédit sûr.
+- [ ] Tu as prévu l'espace disque pour les sources en attente sur le Dashboard (et sur le worker pour la plus grosse vidéo).
+
+---
+
+## 14. Exemples complets prêts à copier
+
+Remplace tous les `<...>` par tes valeurs. Ne copie jamais un vrai jeton dans un document public.
+
+### 14.1 Dashboard — workers externes uniquement (recommandé pour déléguer)
+
+Variables à mettre sur le **service Dashboard** (Railway ou `.env` local) :
+
+```env
+ADMIN_USER=admin
+ADMIN_PASSWORD=<mot_de_passe_admin_solide>
+SESSION_SECRET=<openssl_rand_hex_32>
+TIKTOK_ORG_ID=<ton_org_id>
+TIKTOK_COOKIE=<ton_cookie_tiktok>
+# Facultatif si TikTok fournit un jeton CSRF séparé
+TIKTOK_CSRF_TOKEN=
+# Facultatif : sauvegarde Dropbox
+DROPBOX_APP_KEY=<ta_cle>
+DROPBOX_APP_SECRET=<ton_secret>
+DROPBOX_REFRESH_TOKEN=<ton_refresh_token>
+
+DATA_DIR=/data
+WORKER_DISTRIBUTED=on
+WORKER_LOCAL=0
+WORKER_LEASE_SECONDS=30
+WORKER_MAX_ATTEMPTS=3
+```
+
+- Sur Railway, saisis chaque valeur sans guillemets dans l'onglet Variables.
+- Sur Railway, ne mets pas `PORT` : Railway le fournit. En local, `PORT=3000` par défaut.
+- `WORKER_TOKEN` n'est **pas** nécessaire sur le Dashboard si tu utilises uniquement des jetons dédiés créés dans **Workers**.
+
+### 14.2 Dashboard — tout-en-un avec worker local de secours
+
+```env
+ADMIN_USER=admin
+ADMIN_PASSWORD=<mot_de_passe_admin_solide>
+SESSION_SECRET=<openssl_rand_hex_32>
+TIKTOK_ORG_ID=<ton_org_id>
+TIKTOK_COOKIE=<ton_cookie_tiktok>
+
+DATA_DIR=/data
+WORKER_DISTRIBUTED=auto
+WORKER_LOCAL=1
+WORKER_NAME=Serveur principal
+WORKER_CONCURRENCY=1
+WORKER_LEASE_SECONDS=30
+WORKER_MAX_ATTEMPTS=3
+```
+
+Avec ce réglage, le Dashboard convertit en direct tant qu'aucun worker externe n'est connecté, puis met les nouveaux jobs en file dès qu'un worker externe apparaît. Le worker local peut aussi dépanner la file.
+
+### 14.3 Worker sur Railway — variables du service worker
+
+À mettre dans l'onglet **Variables** du service worker Railway (valeurs sans guillemets, même si le nom contient des espaces) :
+
+```text
+WORKER_SERVER_URL=https://tk-cdn-production.up.railway.app
+WORKER_TOKEN=<jeton_cree_dans_Workers>
+WORKER_NAME=Worker Railway 1
+WORKER_CONCURRENCY=1
+```
+
+Optionnel :
+
+```text
+WORKER_POLL_MS=1200
+WORKER_HEARTBEAT_MS=5000
+DATA_DIR=/data
+```
+
+Rappels pour ce service :
+
+- commande de démarrage : `node worker.js` ;
+- healthcheck : retirer/vider le chemin `/login` hérité de `railway.json` ;
+- pas de domaine public, pas de volume obligatoire ;
+- ne pas mettre `ADMIN_*`, `DROPBOX_*`, `PORT`, `WORKER_DISTRIBUTED`, `WORKER_LOCAL`, `WORKER_LEASE_SECONDS`, `WORKER_MAX_ATTEMPTS`.
+
+### 14.4 Worker local — fichier `.env`
+
+À placer à la racine d'une copie locale du projet (fichier `.env`, ignoré par Git) :
+
+```env
+WORKER_SERVER_URL=https://tk-cdn-production.up.railway.app
+WORKER_TOKEN=<jeton_cree_dans_Workers>
+WORKER_NAME="Mon PC"
+WORKER_CONCURRENCY=1
+```
+
+Puis lancer :
+
+```bash
+npm install
+npm run worker
+```
+
+### 14.5 Worker local — PowerShell Windows
+
+```powershell
+Set-Location C:\chemin\vers\tk-cdn
+npm install
+$env:WORKER_SERVER_URL = "https://tk-cdn-production.up.railway.app"
+$env:WORKER_TOKEN = "<jeton_cree_dans_Workers>"
+$env:WORKER_NAME = "Mon PC"
+$env:WORKER_CONCURRENCY = "1"
+# Facultatif si besoin :
+# $env:DATA_DIR = "D:\tkcdn-worker"
+# $env:FFMPEG_PATH = (Get-Command ffmpeg).Source
+npm run worker
+```
+
+### 14.6 Worker local — Linux/macOS
+
+```bash
+cd ~/tk-cdn
+npm install
+export WORKER_SERVER_URL="https://tk-cdn-production.up.railway.app"
+export WORKER_TOKEN="<jeton_cree_dans_Workers>"
+export WORKER_NAME="Mon Mac"
+export WORKER_CONCURRENCY=1
+# Facultatif si besoin :
+# export DATA_DIR="$HOME/tkcdn-worker"
+# export FFMPEG_PATH="$(command -v ffmpeg)"
+npm run worker
+```
+
+### 14.7 Commande Docker équivalente (worker)
+
+Si tu préfères lancer l'image Docker du projet directement comme worker :
+
+```bash
+docker build -t tk-cdn .
+docker run --rm \
+  -e WORKER_SERVER_URL=https://tk-cdn-production.up.railway.app \
+  -e WORKER_TOKEN=<jeton_cree_dans_Workers> \
+  -e WORKER_NAME="Worker Docker" \
+  -e WORKER_CONCURRENCY=1 \
+  -v tkcdn-worker-data:/data \
+  tk-cdn node worker.js
+```
+
+L'image contient déjà FFmpeg (`/usr/bin/ffmpeg`) et `DATA_DIR=/data`. Le volume `tkcdn-worker-data` est facultatif : il évite de perdre le dossier de travail en cas d'arrêt, mais le worker nettoie ses jobs terminés.
+
+---
+
+**En cas de doute** : ouvre l'onglet **Workers** (état des workers et de la file), puis **Status** (étape, worker assigné, pourcentage), puis les **Logs** du service worker. Ces trois endroits suffisent à identifier presque tous les problèmes.
