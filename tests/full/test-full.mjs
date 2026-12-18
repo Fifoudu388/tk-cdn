@@ -2123,6 +2123,17 @@ try {
       envWorkers.some((worker) => worker.name === "Worker env 2" && worker.concurrency === 2),
     "Deux workers avec le jeton partagé gardent des identités et capacités distinctes"
   );
+  check(
+    Number.isFinite(res.data?.now) &&
+      envWorkers.every(
+        (worker) =>
+          worker.online &&
+          Number.isFinite(worker.lastSeen) &&
+          res.data.now - worker.lastSeen >= 0 &&
+          res.data.now - worker.lastSeen < 5000
+      ),
+    "GET /api/workers expose un battement de cœur récent (lastSeen) pour l'interface"
+  );
 
   const up5a = await uploadOnly(admin5, server5.base, samplePath, "Via worker externe.mp4", 2);
   const id5 = up5a.id;
@@ -2465,6 +2476,31 @@ try {
   check(
     dockerIgnoreLines.includes("users.json") && dockerIgnoreLines.includes("*.tmp"),
     ".dockerignore exclut users.json et les fichiers temporaires"
+  );
+  const workersUiJs = fs.readFileSync(path.join(ROOT, "public", "js", "workers.js"), "utf8");
+  const appUiJs = fs.readFileSync(path.join(ROOT, "public", "js", "app.js"), "utf8");
+  const uiCss = fs.readFileSync(path.join(ROOT, "public", "style.css"), "utf8");
+  const indexHtml = fs.readFileSync(path.join(ROOT, "public", "index.html"), "utf8");
+  check(
+    /AUTO_REFRESH_MS\s*=\s*60_000/.test(workersUiJs) &&
+      /\/api\/workers/.test(workersUiJs) &&
+      /load\(\{ silent: true \}\)\.finally\(schedule\)/.test(workersUiJs),
+    "Interface Workers : sondage automatique de /api/workers toutes les 60 s"
+  );
+  check(
+    /lastSeen/.test(workersUiJs) && /actualisé à/.test(workersUiJs),
+    "Interface Workers : affiche le dernier contact et l'heure de mise à jour"
+  );
+  check(
+    /#workerNameInput\s*\{[^}]*width:\s*100%/.test(uiCss) &&
+      /id="workerNameInput"[^>]*placeholder="Worker 2"/.test(indexHtml),
+    "Champ Nom du worker : pleine largeur, placeholder non tronqué"
+  );
+  check(
+    /const topbarEl = document\.querySelector\("\.topbar"\)/.test(appUiJs) &&
+      /--topbar-h/.test(uiCss) &&
+      /max-width: 1140px/.test(uiCss),
+    "Barre du haut responsive : pas de débordement horizontal, barres collantes alignées"
   );
 
   }

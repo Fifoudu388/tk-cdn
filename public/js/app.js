@@ -28,6 +28,21 @@ const panels = {
 };
 const workerTab = document.getElementById("tab-workers");
 
+// Les barres d'outils collantes (Médias, Bibliothèque, Contenus) se placent
+// sous la barre du haut, dont la hauteur change avec le retour à la ligne des
+// onglets sur petit écran.
+const topbarEl = document.querySelector(".topbar");
+function syncTopbarHeight() {
+  if (!topbarEl) return;
+  const height = Math.ceil(topbarEl.getBoundingClientRect().height);
+  if (height > 0) document.documentElement.style.setProperty("--topbar-h", `${height}px`);
+}
+syncTopbarHeight();
+if (topbarEl && typeof ResizeObserver === "function") {
+  new ResizeObserver(syncTopbarHeight).observe(topbarEl);
+}
+window.addEventListener("resize", syncTopbarHeight);
+
 const userNameEl = document.getElementById("userName");
 const logoutBtn = document.getElementById("logoutBtn");
 

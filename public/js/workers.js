@@ -27,13 +27,19 @@
   const deleteOk = $("workerDeleteOk");
 
   const state = {
+    enabled: false,
     activeTab: false,
     loaded: false,
     loading: false,
     data: null,
+    lastUpdated: null,
     pendingDelete: null,
     deleting: false,
   };
+
+  // Rafraîchissement automatique de l'état des workers (statut, dernier
+  // battement, jobs en cours) sans clic ni rechargement de la page.
+  const AUTO_REFRESH_MS = 60_000;
 
   const timeFmt = new Intl.DateTimeFormat("fr-FR", {
     hour: "2-digit",
@@ -76,6 +82,14 @@
     if (!ms) return "jamais";
     const d = new Date(ms);
     return Number.isNaN(d.getTime()) ? "jamais" : timeFmt.format(d);
+  }
+
+  function formatAge(lastSeen, now) {
+    if (!lastSeen || !Number.isFinite(Number(now))) return "";
+    const seconds = Math.max(0, Math.round((Number(now) - Number(lastSeen)) / 1000));
+    if (seconds < 60) return `il y a ${seconds} s`;
+    const minutes = Math.floor(seconds / 60);
+    return `il y a ${minutes} min`;
   }
 
   function statusInfo(worker) {
@@ -154,6 +168,11 @@
         ? `<span class="worker-hint-inline">Défini par <code>WORKER_TOKEN</code></span>`
         : "";
 
+    const age = formatAge(worker.lastSeen, state.data?.now);
+    const lastSeenText = worker.lastSeen
+      ? `Dernier contact : ${formatDate(worker.lastSeen)}${age ? ` (${age})` : ""}`
+      : "Jamais contacté";
+
     return `
       <article class="worker-card${worker.status === "busy" ? " is-busy" : ""}${worker.online ? "" : " is-offline"}">
         <div class="worker-head">
@@ -165,7 +184,7 @@
             </div>
             <div class="worker-meta">
               <span>${Number(worker.activeJobs?.length) || 0} / ${Number(worker.concurrency) || 1} ${Number(worker.concurrency) > 1 ? "jobs simultanés" : "job simultané"}</span>
-              ${worker.online ? `<span>Dernier contact : ${escapeHtml(formatDate(worker.lastSeen))}</span>` : ""}
+              <span>${escapeHtml(lastSeenText)}</span>
             </div>
           </div>
           <div class="worker-actions">${actions}</div>
@@ -180,7 +199,10 @@
     renderSummary(data);
     const workers = Array.isArray(data.workers) ? data.workers : [];
     const online = workers.filter((worker) => worker.online && worker.status !== "disabled").length;
-    countEl.textContent = `${workers.length} ${workers.length > 1 ? "workers" : "worker"} · ${online} en ligne`;
+    const updated = state.lastUpdated
+      ? ` · actualisé à ${timeFmt.format(new Date(state.lastUpdated))}`
+      : "";
+    countEl.textContent = `${workers.length} ${workers.length > 1 ? "workers" : "worker"} · ${online} en ligne${updated}`;
     if (badgeEl) {
       const busy = workers.filter((worker) => worker.status === "busy").length;
       badgeEl.hidden = busy === 0;
@@ -212,6 +234,7 @@
       if (!response.ok) throw new Error(payload.error || `Erreur HTTP ${response.status}`);
       state.data = payload;
       state.loaded = true;
+      state.lastUpdated = Date.now();
       showMessage("");
       render();
     } catch (err) {
@@ -293,20 +316,30 @@
     }
   }
 
+  // Sondage automatique toutes les 60 s (même onglet fermé, pour garder le
+  // badge à jour) ; un rafraîchissement immédiat a lieu à l'ouverture de
+  // l'onglet et quand la page redevient visible.
   let pollTimer = null;
   function schedule() {
     if (pollTimer) clearTimeout(pollTimer);
-    if (!state.activeTab) return;
+    pollTimer = null;
+    if (!state.enabled) return;
     pollTimer = setTimeout(() => {
+      pollTimer = null;
+      if (!state.enabled) return;
+      if (document.hidden) {
+        schedule();
+        return;
+      }
       load({ silent: true }).finally(schedule);
-    }, document.hidden ? 8000 : 3000);
+    }, AUTO_REFRESH_MS);
   }
 
   form?.addEventListener("submit", (event) => {
     event.preventDefault();
     createWorker();
   });
-  refreshBtn?.addEventListener("click", () => load());
+  refreshBtn?.addEventListener("click", () => load().finally(schedule));
   listEl?.addEventListener("click", (event) => {
     const button = event.target.closest("[data-action='delete']");
     if (!button) return;
@@ -346,27 +379,25 @@
     }
   });
   document.addEventListener("visibilitychange", () => {
-    if (!document.hidden && state.activeTab) load({ silent: true }).finally(schedule);
+    if (!document.hidden && state.enabled) load({ silent: true }).finally(schedule);
   });
 
   window.TkWorkers = {
     init() {
-      if (state.activeTab && !state.loaded) load();
+      if (state.enabled) return;
+      state.enabled = true;
+      load({ silent: state.loaded }).finally(schedule);
     },
     activate() {
       if (state.activeTab) return;
       state.activeTab = true;
-      load();
-      schedule();
+      if (state.enabled) load({ silent: state.loaded }).finally(schedule);
     },
     deactivate() {
-      if (!state.activeTab) return;
       state.activeTab = false;
-      if (pollTimer) clearTimeout(pollTimer);
-      pollTimer = null;
     },
     refresh() {
-      if (state.activeTab) load({ silent: true });
+      if (state.enabled) load({ silent: state.loaded }).finally(schedule);
     },
   };
 })();

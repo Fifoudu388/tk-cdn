@@ -267,6 +267,8 @@ Mentions de source :
 
 Le bouton **Révoquer** n'existe que pour les jetons dédiés. Pour un jeton partagé, change `WORKER_TOKEN` sur le Dashboard et redéploie le serveur.
 
+**Mise à jour automatique** : l'onglet **Workers** interroge `GET /api/workers` toutes les 60 s (sans clic ni rechargement) et affiche l'heure de dernière mise à jour (`… · actualisé à HH:MM:SS`), le statut, le dernier contact (avec son ancienneté, par exemple `il y a 3 s`) et les jobs en cours. Il se rafraîchit aussi immédiatement à l'ouverture de l'onglet et quand la page redevient visible. Côté worker, le heartbeat part toutes les 5 s environ (`WORKER_LEASE_SECONDS / 3`, plafonné à 5 s) : le serveur met à jour `lastSeen` et l'interface n'a rien à demander au worker.
+
 ---
 
 ## 5. Déployer un worker sur Railway
@@ -517,8 +519,8 @@ Fais ces vérifications dans l'ordre, avec les résultats attendus.
    ```
 2. Admin connecté → onglet **Workers** :
    - le bandeau indique **File distribuée** si tu as réglé `WORKER_DISTRIBUTED=on` (ou si un worker externe est connecté en mode `auto`), sinon **Conversion directe** ;
-   - la carte du worker affiche **Disponible**, **Jeton dédié** (ou **Jeton partagé**), `0 / N job simultané` et un **Dernier contact** à l'heure courante ;
-   - le compteur en haut indique par exemple `2 workers · 2 en ligne` (avec le worker local s'il est activé).
+   - la carte du worker affiche **Disponible**, **Jeton dédié** (ou **Jeton partagé**), `0 / N job simultané` et un **Dernier contact** à l'heure courante (par exemple `Dernier contact : 14:32:10 (il y a 2 s)`) ;
+   - le compteur en haut indique par exemple `2 workers · 2 en ligne · actualisé à 14:32:12` (avec le worker local s'il est activé). L'heure avance toute seule toutes les 60 s : aucun clic ni rechargement n'est nécessaire.
 3. Le worker local, s'il est activé, apparaît comme **Ce serveur** / **Serveur principal**, statut **Disponible**. S'il est désactivé (`WORKER_LOCAL=0`), il apparaît **Désactivé**.
 
 ### 9.2 Envoyer une vidéo et suivre le job
