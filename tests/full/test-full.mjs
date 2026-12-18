@@ -29,6 +29,9 @@ const BOB_USER = "bob";
 const BOB_PASS = "bob-test-pass-123";
 
 let pass = 0;
+let filmShareToken = "";
+let folderPlayBeforeBackup = "";
+const folderShareSecrets = [];
 const failures = [];
 function check(cond, message) {
   if (cond) {
@@ -196,6 +199,27 @@ async function openPublicPlayer(client, jobId, shareToken) {
   const res = await client.request(
     "GET",
     `/player.html?job=${encodeURIComponent(jobId)}&t=${encodeURIComponent(shareToken)}`
+  );
+  let play = null;
+  if (res.status === 200) {
+    const match = /window\.TK_PUBLIC_PLAY = (\{[^<]*\});/.exec(String(res.data));
+    if (match) {
+      try {
+        play = JSON.parse(match[1]);
+      } catch {
+        play = null;
+      }
+    }
+  }
+  return { res, play, html: String(res.data || "") };
+}
+
+// Ouvre une vidéo depuis la page publique d'un dossier partagé et lit le
+// jeton de lecture éphémère injecté par le serveur.
+async function openPublicFolderVideo(client, folderToken, jobId) {
+  const res = await client.request(
+    "GET",
+    `/partage/${encodeURIComponent(folderToken)}/video/${encodeURIComponent(jobId)}`
   );
   let play = null;
   if (res.status === 200) {
@@ -383,6 +407,8 @@ function mediaSnapshot(payload) {
         name: folder.name,
         parentId: folder.parentId || null,
         createdAt: folder.createdAt || null,
+        shared: Boolean(folder.shared),
+        publicFolderUrl: folder.publicFolderUrl || null,
       }))
       .sort((a, b) => a.id.localeCompare(b.id)),
     items: (payload.items || [])
@@ -889,6 +915,378 @@ try {
   res = await admin1.request("DELETE", `/api/media/folders/${adminExtraFolder.id}`);
   check(res.status === 200 && res.data.removedFolders === 1, "Suppression d'un dossier vide");
 
+  console.log("3b. Partage public d'un dossier : lien, lecture, retrait et révocation");
+  const recordFolderShareToken = (url) => {
+    const token = String(url || "").replace(/^\/partage\//, "");
+    if (/^[A-Za-z0-9_-]{24,64}$/.test(token)) folderShareSecrets.push(token);
+    return token;
+  };
+  res = await admin1.request("GET", "/api/media");
+  const filmBeforeShare = res.data.folders.find((folder) => folder.id === filmFolder.id);
+  check(
+    filmBeforeShare?.shared === false && filmBeforeShare?.publicFolderUrl === null,
+    "Dossier Film : non partagé au départ"
+  );
+  eq(
+    (await anon.request("POST", `/api/media/folders/${filmFolder.id}/public-share`)).status,
+    401,
+    "Activation du partage d'un dossier sans session refusée (401)"
+  );
+  eq(
+    (await bob1.request("POST", `/api/media/folders/${filmFolder.id}/public-share`)).status,
+    404,
+    "Cloisonnement : bob ne peut pas partager un dossier de l'admin (404)"
+  );
+  eq(
+    (await bob1.request("POST", `/api/media/folders/${filmFolder.id}/public-share/reset`)).status,
+    404,
+    "Cloisonnement : bob ne peut pas réinitialiser le partage d'un dossier admin (404)"
+  );
+  eq(
+    (await bob1.request("DELETE", `/api/media/folders/${filmFolder.id}/public-share`)).status,
+    404,
+    "Cloisonnement : bob ne peut pas désactiver le partage d'un dossier admin (404)"
+  );
+
+  // Un dossier partagé puis supprimé : son ancien lien est refusé.
+  res = await admin1.request("POST", "/api/media/folders", { json: { name: "Dossier partagé éphémère" } });
+  const tempShareFolder = res.data.folder;
+  res = await admin1.request("POST", `/api/media/folders/${tempShareFolder.id}/public-share`);
+  const tempShareToken = recordFolderShareToken(res.data?.publicFolderUrl);
+  check(
+    res.status === 200 && res.data.ok && res.data.shared === true && /^\/partage\/[A-Za-z0-9_-]{24,64}$/.test(res.data.publicFolderUrl || ""),
+    "Activation du partage public d'un dossier temporaire"
+  );
+  res = await anon.request("GET", `/partage/${encodeURIComponent(tempShareToken)}`);
+  check(
+    res.status === 200 && String(res.data).includes("Dossier partagé éphémère") && /aucune vidéo/i.test(String(res.data)),
+    "Page publique d'un dossier vide accessible sans session (200, état vide)"
+  );
+  res = await admin1.request("DELETE", `/api/media/folders/${tempShareFolder.id}`);
+  eq(res.status, 200, "Suppression du dossier partagé temporaire");
+  eq(
+    (await anon.request("GET", `/partage/${encodeURIComponent(tempShareToken)}`)).status,
+    404,
+    "Dossier supprimé : son ancien lien public est refusé (404)"
+  );
+
+  // Activation sur le dossier Film qui contient A dans le sous-dossier Placés.
+  res = await admin1.request("POST", `/api/media/folders/${filmFolder.id}/public-share`);
+  filmShareToken = recordFolderShareToken(res.data?.publicFolderUrl);
+  check(
+    res.status === 200 && res.data.ok && res.data.shared === true && /^\/partage\/[A-Za-z0-9_-]{24,64}$/.test(res.data.publicFolderUrl || ""),
+    "Activation du partage public du dossier Film"
+  );
+  check(
+    filmShareToken !== tokenA && filmShareToken !== tokenB,
+    "Jeton du dossier distinct des jetons stables des médias"
+  );
+  res = await admin1.request("POST", `/api/media/folders/${filmFolder.id}/public-share`);
+  eq(
+    res.data?.publicFolderUrl,
+    `/partage/${filmShareToken}`,
+    "Réactiver un dossier déjà partagé conserve le même lien"
+  );
+  res = await admin1.request("GET", "/api/media");
+  const filmSharedState = res.data.folders.find((folder) => folder.id === filmFolder.id);
+  check(
+    filmSharedState?.shared === true && filmSharedState?.publicFolderUrl === `/partage/${filmShareToken}`,
+    "Onglet Médias : dossier Film signalé partagé avec son lien"
+  );
+
+  const filmSharePagePath = `/partage/${encodeURIComponent(filmShareToken)}`;
+
+  // Un média non prêt (conversion en échec) rangé dans le dossier partagé ne
+  // doit jamais apparaître sur la page publique.
+  const notReadyPath = path.join(FULL_DIR, "not-video.bin");
+  fs.writeFileSync(notReadyPath, "ceci n'est pas une video");
+  const notReadyUpload = await uploadOnly(admin1, server1.base, notReadyPath, "Conversion non prête.mp4", 2);
+  const notReadyId = notReadyUpload.id;
+  await waitFor(
+    async () => {
+      const jobRes = await admin1.request("GET", `/api/jobs/${notReadyId}`);
+      return jobRes.status === 200 && jobRes.data?.status === "error" ? jobRes.data : null;
+    },
+    20_000,
+    "échec de la conversion de test non prête"
+  );
+  res = await admin1.request("PATCH", `/api/media/${notReadyId}`, { json: { folderId: placesFolder.id } });
+  eq(res.status, 200, "Média non prêt rangé temporairement dans Film > Placés");
+  let folderPageNotReady = await anon.request("GET", filmSharePagePath);
+  check(
+    folderPageNotReady.status === 200 &&
+      !String(folderPageNotReady.data).includes("Conversion non prête") &&
+      !String(folderPageNotReady.data).includes(notReadyId),
+    "Média non prêt (conversion en échec) absent du partage public"
+  );
+  res = await admin1.request("DELETE", `/api/contents/${notReadyId}`);
+  eq(res.status, 200, "Suppression du média non prêt de test");
+
+  let folderPage = await anon.request("GET", filmSharePagePath);
+  let folderPageHtml = String(folderPage.data || "");
+  check(
+    folderPage.status === 200 && folderPageHtml.includes("Les Aventuriers du Test") && folderPageHtml.includes("Dossier partagé"),
+    "Page publique du dossier accessible sans session et liste la vidéo prête"
+  );
+  check(
+    String(folderPage.headers.get("cache-control") || "").includes("no-store") &&
+      String(folderPage.headers.get("referrer-policy") || "").includes("no-referrer"),
+    "Page publique du dossier : sans cache et sans fuite du jeton par Referer"
+  );
+  check(
+    folderPageHtml.includes("Placés") && folderPageHtml.includes(`/partage/${filmShareToken}/video/${idA}`),
+    "Page publique du dossier : sous-dossier Placés et lien de lecture de A affichés"
+  );
+  check(
+    !folderPageHtml.includes(tokenA) && !folderPageHtml.includes(tokenB),
+    "Page publique du dossier : aucun jeton stable de média exposé"
+  );
+  check(
+    !folderPageHtml.includes("Description complète") &&
+      !folderPageHtml.includes("Brouillon série") &&
+      !folderPageHtml.includes(idB) &&
+      !folderPageHtml.includes("Vacances"),
+    "Page publique du dossier : pas de description privée, de média hors dossier ni de sous-dossier vide"
+  );
+  eq(
+    (await anon.request("GET", `/partage/${encodeURIComponent("x".repeat(32))}`)).status,
+    404,
+    "Jeton de dossier inconnu refusé (404)"
+  );
+  eq(
+    (await anon.request("GET", `/api/public/player/${idA}/master.m3u8?t=${encodeURIComponent(filmShareToken)}`)).status,
+    403,
+    "Jeton du dossier refusé comme jeton de lecture de playlist (403)"
+  );
+  eq(
+    (await anon.request("GET", `/partage/${filmShareToken}/video/${idB}`)).status,
+    404,
+    "Vidéo hors du dossier partagé refusée (404)"
+  );
+  eq(
+    (await anon.request("GET", `/api/public/folder/${filmShareToken}/cover/${idA}`)).status,
+    404,
+    "Couverture publique absente avant upload (404)"
+  );
+
+  const folderVisit1 = await openPublicFolderVideo(anon, filmShareToken, idA);
+  check(
+    folderVisit1.res.status === 200 && folderVisit1.html.includes("/js/player.js"),
+    "Lecture d'une vidéo du dossier : player public accessible sans session"
+  );
+  check(
+    folderVisit1.play?.job === idA &&
+      /^[A-Za-z0-9_-]{24,64}$/.test(folderVisit1.play?.token || "") &&
+      folderVisit1.play.token !== tokenA &&
+      folderVisit1.play.token !== filmShareToken &&
+      folderVisit1.play.ttlSeconds === 14400,
+    "Visite depuis le dossier : jeton éphémère lié au média A, distinct du jeton stable et du jeton dossier"
+  );
+  check(
+    folderVisit1.play?.backUrl === `/partage/${filmShareToken}`,
+    "Player public du dossier : retour vers la page du dossier"
+  );
+  check(
+    !folderVisit1.html.includes(tokenA) && !folderVisit1.html.includes(tokenB),
+    "Player du dossier : aucun jeton stable d'autre média dans la page"
+  );
+  const folderPlaylist1 = await anon.request(
+    "GET",
+    `/api/public/player/${idA}/master.m3u8?t=${encodeURIComponent(folderVisit1.play.token)}`
+  );
+  const folderPlaylistText = String(folderPlaylist1.data || "");
+  check(
+    folderPlaylist1.status === 200 &&
+      folderPlaylistText.includes(`/api/public/player/${idA}/key?t=${encodeURIComponent(folderVisit1.play.token)}`) &&
+      folderPlaylistText.includes("mockcdn.tiktok.test") &&
+      !folderPlaylistText.includes(`/api/public/player/${idA}/seg_`),
+    "Playlist du dossier : clé avec jeton éphémère et segments directs sur le CDN TikTok"
+  );
+  check(
+    !folderPlaylistText.includes(tokenA) &&
+      !folderPlaylistText.includes(tokenB) &&
+      !folderPlaylistText.includes(filmShareToken),
+    "Playlist du dossier : aucun jeton stable ni jeton du dossier"
+  );
+  const folderKey1 = await anon.request(
+    "GET",
+    `/api/public/player/${idA}/key?t=${encodeURIComponent(folderVisit1.play.token)}`
+  );
+  check(
+    folderKey1.status === 200 && Buffer.isBuffer(folderKey1.data) && folderKey1.data.length === 16,
+    "Clé AES publique servie avec le jeton éphémère du dossier"
+  );
+  const folderDirectSegment = await readDirectSegment(folderPlaylistText);
+  check(
+    folderDirectSegment.status === 200 &&
+      Buffer.isBuffer(folderDirectSegment.payload) &&
+      folderDirectSegment.payload.length > 100,
+    "Segment du dossier lu directement sur le CDN TikTok (aucun flux via tk-cdn)"
+  );
+  eq(
+    (await anonOtherIp.request("GET", `/api/public/player/${idA}/master.m3u8?t=${encodeURIComponent(folderVisit1.play.token)}`)).status,
+    403,
+    "Jeton de lecture du dossier refusé depuis une autre IP (403)"
+  );
+  eq(
+    (await anon.request("GET", `/api/public/player/${idB}/master.m3u8?t=${encodeURIComponent(folderVisit1.play.token)}`)).status,
+    403,
+    "Jeton de lecture du dossier A refusé pour le média B (403)"
+  );
+
+  // Renommer le dossier conserve le lien et met à jour le nom affiché.
+  res = await admin1.request("PATCH", `/api/media/folders/${filmFolder.id}`, { json: { name: "Film de classe" } });
+  eq(res.status, 200, "Renommage temporaire du dossier partagé");
+  folderPage = await anon.request("GET", filmSharePagePath);
+  check(
+    folderPage.status === 200 &&
+      String(folderPage.data).includes("Film de classe") &&
+      String(folderPage.data).includes("Les Aventuriers du Test"),
+    "Renommer le dossier conserve le même lien public et actualise le nom"
+  );
+  res = await admin1.request("PATCH", `/api/media/folders/${filmFolder.id}`, { json: { name: "Film" } });
+  eq(res.status, 200, "Nom du dossier Film restauré");
+
+  // Retirer le média du dossier ou le mettre à la corbeille le retire du partage.
+  res = await admin1.request("PATCH", `/api/media/${idA}`, { json: { folderId: null } });
+  eq(res.status, 200, "Média A retiré temporairement du dossier partagé");
+  folderPage = await anon.request("GET", filmSharePagePath);
+  check(
+    folderPage.status === 200 &&
+      !String(folderPage.data).includes("Les Aventuriers du Test") &&
+      !String(folderPage.data).includes(`/partage/${filmShareToken}/video/${idA}`),
+    "Média retiré du dossier : disparaît du partage public"
+  );
+  eq(
+    (await anon.request("GET", `/api/public/player/${idA}/master.m3u8?t=${encodeURIComponent(folderVisit1.play.token)}`)).status,
+    403,
+    "Jeton de lecture du dossier refusé après retrait du média (403)"
+  );
+  res = await admin1.request("PATCH", `/api/media/${idA}`, { json: { folderId: placesFolder.id } });
+  eq(res.status, 200, "Média A remis dans Film > Placés");
+  eq(
+    (await anon.request("GET", `/api/public/player/${idA}/master.m3u8?t=${encodeURIComponent(folderVisit1.play.token)}`)).status,
+    403,
+    "Jeton de lecture du dossier reste révoqué après remise du média dans le dossier (403)"
+  );
+  res = await admin1.request("POST", `/api/media/${idA}/trash`);
+  eq(res.status, 200, "Média A mis temporairement à la corbeille");
+  folderPage = await anon.request("GET", filmSharePagePath);
+  check(
+    folderPage.status === 200 && !String(folderPage.data).includes("Les Aventuriers du Test"),
+    "Média à la corbeille : disparaît du partage public"
+  );
+  eq(
+    (await anon.request("GET", `/api/public/player/${idA}/master.m3u8?t=${encodeURIComponent(folderVisit1.play.token)}`)).status,
+    403,
+    "Jeton de lecture du dossier refusé pour un média à la corbeille (403)"
+  );
+  res = await admin1.request("POST", `/api/media/${idA}/restore`);
+  eq(res.status, 200, "Média A restauré depuis la corbeille");
+  folderPage = await anon.request("GET", filmSharePagePath);
+  check(
+    folderPage.status === 200 && String(folderPage.data).includes("Les Aventuriers du Test"),
+    "Média restauré : revient dans le partage du dossier"
+  );
+
+  // Réinitialisation : l'ancien lien et les lectures ouvertes depuis ce partage sont refusés.
+  const folderVisitBeforeReset = await openPublicFolderVideo(anon, filmShareToken, idA);
+  check(
+    folderVisitBeforeReset.res.status === 200 && Boolean(folderVisitBeforeReset.play?.token),
+    "Nouvelle visite du dossier avant réinitialisation"
+  );
+  const oldFilmShareToken = filmShareToken;
+  res = await admin1.request("POST", `/api/media/folders/${filmFolder.id}/public-share/reset`);
+  filmShareToken = recordFolderShareToken(res.data?.publicFolderUrl);
+  check(
+    res.status === 200 && res.data.ok && res.data.shared === true && filmShareToken !== oldFilmShareToken,
+    "Réinitialisation du lien public du dossier : nouveau jeton"
+  );
+  eq(
+    (await anon.request("GET", `/partage/${encodeURIComponent(oldFilmShareToken)}`)).status,
+    404,
+    "Ancien lien du dossier refusé après réinitialisation (404)"
+  );
+  eq(
+    (await anon.request("GET", `/api/public/player/${idA}/master.m3u8?t=${encodeURIComponent(folderVisitBeforeReset.play.token)}`)).status,
+    403,
+    "Lecture ouverte depuis l'ancien partage refusée après réinitialisation (403)"
+  );
+  folderPage = await anon.request("GET", `/partage/${encodeURIComponent(filmShareToken)}`);
+  check(
+    folderPage.status === 200 && String(folderPage.data).includes("Les Aventuriers du Test"),
+    "Nouveau lien du dossier fonctionnel après réinitialisation"
+  );
+  const folderVisitAfterReset = await openPublicFolderVideo(anon, filmShareToken, idA);
+  check(
+    folderVisitAfterReset.res.status === 200 &&
+      Boolean(folderVisitAfterReset.play?.token) &&
+      folderVisitAfterReset.play.token !== folderVisitBeforeReset.play?.token,
+    "Nouvelle visite après réinitialisation : nouveau jeton éphémère"
+  );
+  eq(
+    (await anon.request("GET", `/api/public/player/${idA}/master.m3u8?t=${encodeURIComponent(folderVisitAfterReset.play.token)}`)).status,
+    200,
+    "Nouveau jeton de lecture du dossier fonctionnel après réinitialisation"
+  );
+
+  // Désactivation : plus de lien public ; réactivation : nouveau jeton.
+  const folderVisitBeforeDisable = await openPublicFolderVideo(anon, filmShareToken, idA);
+  const disabledFilmShareToken = filmShareToken;
+  res = await admin1.request("DELETE", `/api/media/folders/${filmFolder.id}/public-share`);
+  check(
+    res.status === 200 && res.data.ok && res.data.shared === false && res.data.publicFolderUrl === null,
+    "Désactivation du partage public du dossier"
+  );
+  eq(
+    (await anon.request("GET", `/partage/${encodeURIComponent(disabledFilmShareToken)}`)).status,
+    404,
+    "Lien du dossier désactivé refusé (404)"
+  );
+  eq(
+    (await anon.request("GET", `/partage/${encodeURIComponent(disabledFilmShareToken)}/video/${idA}`)).status,
+    404,
+    "Lecture du dossier désactivé refusée (404)"
+  );
+  eq(
+    (await anon.request("GET", `/api/public/player/${idA}/master.m3u8?t=${encodeURIComponent(folderVisitBeforeDisable.play.token)}`)).status,
+    403,
+    "Jeton de lecture du dossier refusé après désactivation (403)"
+  );
+  res = await admin1.request("GET", "/api/media");
+  const filmDisabledState = res.data.folders.find((folder) => folder.id === filmFolder.id);
+  check(
+    filmDisabledState?.shared === false && filmDisabledState?.publicFolderUrl === null,
+    "Onglet Médias : dossier plus signalé partagé après désactivation"
+  );
+  res = await admin1.request("POST", `/api/media/folders/${filmFolder.id}/public-share`);
+  filmShareToken = recordFolderShareToken(res.data?.publicFolderUrl);
+  check(
+    res.status === 200 && res.data.ok && filmShareToken !== disabledFilmShareToken,
+    "Réactivation du partage du dossier : nouveau lien"
+  );
+  eq(
+    (await anon.request("GET", `/partage/${encodeURIComponent(disabledFilmShareToken)}`)).status,
+    404,
+    "Ancien lien désactivé toujours refusé après réactivation (404)"
+  );
+  folderPage = await anon.request("GET", `/partage/${encodeURIComponent(filmShareToken)}`);
+  check(
+    folderPage.status === 200 && String(folderPage.data).includes("Les Aventuriers du Test"),
+    "Partage réactivé : page publique fonctionnelle"
+  );
+  const folderVisitBeforeBackup = await openPublicFolderVideo(anon, filmShareToken, idA);
+  folderPlayBeforeBackup = folderVisitBeforeBackup.play?.token || "";
+  check(
+    folderVisitBeforeBackup.res.status === 200 && Boolean(folderPlayBeforeBackup),
+    "Jeton de lecture du dossier créé avant sauvegarde Dropbox"
+  );
+  const logsShare = server1.logs.join("");
+  check(
+    !folderShareSecrets.some((token) => logsShare.includes(token)),
+    "Aucun jeton de partage de dossier en clair dans les journaux du serveur"
+  );
+
   console.log("4. Couverture : upload, changement, extraction TikTok et erreurs");
   res = await uploadCover(admin1, idA, cover1, "cover1.png");
   check(res.status === 200 && res.data.ok, "Upload de la couverture A accepté");
@@ -923,6 +1321,34 @@ try {
   check(coverRes.status === 200 && coverABytesFinal.length > 100, "Couverture extraite servie depuis TikTok");
   const mediaAfterCover = (await admin1.request("GET", "/api/media")).data.items.find((item) => item.id === idA);
   check(mediaAfterCover.coverUrl && mediaAfterCover.coverUrl !== mediaBeforeFail.coverUrl, "Version de couverture mise à jour dans la fiche");
+  const publicCoverRes = await anon.request(
+    "GET",
+    `/api/public/folder/${encodeURIComponent(filmShareToken)}/cover/${idA}`
+  );
+  check(
+    publicCoverRes.status === 200 &&
+      String(publicCoverRes.headers.get("content-type") || "").startsWith("image/") &&
+      Buffer.isBuffer(publicCoverRes.data) &&
+      Buffer.compare(publicCoverRes.data, coverABytesFinal) === 0 &&
+      String(publicCoverRes.headers.get("cache-control") || "").includes("no-store"),
+    "Couverture d'une vidéo du dossier partagé servie sans session avec le jeton du dossier"
+  );
+  eq(
+    (await anon.request("GET", `/api/public/folder/${encodeURIComponent(filmShareToken)}/cover/${idB}`)).status,
+    404,
+    "Couverture publique : média hors dossier refusé (404)"
+  );
+  eq(
+    (await anon.request("GET", `/api/public/folder/${encodeURIComponent("x".repeat(32))}/cover/${idA}`)).status,
+    404,
+    "Couverture publique : jeton de dossier invalide refusé (404)"
+  );
+  const folderPageWithCover = await anon.request("GET", `/partage/${encodeURIComponent(filmShareToken)}`);
+  check(
+    folderPageWithCover.status === 200 &&
+      String(folderPageWithCover.data).includes(`/api/public/folder/${filmShareToken}/cover/${idA}`),
+    "Page publique du dossier : couverture affichée via la route publique protégée"
+  );
 
   await mockConfig({ tiktokUploadFail: true });
   res = await uploadCover(admin1, idA, cover1, "cover1.png");
@@ -1176,6 +1602,84 @@ try {
       restoredDirectSegment.payload.length > 100,
     "Après restauration : segment public A lu directement sur le CDN TikTok"
   );
+
+  // Le partage public du dossier survit à la sauvegarde/restauration Dropbox.
+  const admin2Folders = (await admin2.request("GET", "/api/media")).data.folders;
+  const filmRestoredFolder = admin2Folders.find((folder) => folder.id === filmFolder.id);
+  check(
+    filmRestoredFolder?.shared === true && filmRestoredFolder?.publicFolderUrl === `/partage/${filmShareToken}`,
+    "Après restauration : dossier Film toujours signalé partagé avec le même lien"
+  );
+  const restoredFolderPage = await anon2.request("GET", `/partage/${encodeURIComponent(filmShareToken)}`);
+  check(
+    restoredFolderPage.status === 200 &&
+      String(restoredFolderPage.data).includes("Les Aventuriers du Test") &&
+      String(restoredFolderPage.data).includes("Placés") &&
+      !String(restoredFolderPage.data).includes(tokenA) &&
+      !String(restoredFolderPage.data).includes(tokenB),
+    "Après restauration : page publique du dossier accessible sans session et sans jetons stables"
+  );
+  eq(
+    (await anon2.request("GET", `/api/public/player/${idA}/master.m3u8?t=${encodeURIComponent(folderPlayBeforeBackup)}`)).status,
+    403,
+    "Après restauration : ancien jeton de lecture du dossier refusé (403)"
+  );
+  const restoredFolderVisit = await openPublicFolderVideo(anon2, filmShareToken, idA);
+  check(
+    restoredFolderVisit.res.status === 200 &&
+      restoredFolderVisit.play?.job === idA &&
+      Boolean(restoredFolderVisit.play?.token) &&
+      restoredFolderVisit.play.token !== tokenA &&
+      restoredFolderVisit.play.token !== folderPlayBeforeBackup &&
+      restoredFolderVisit.play.ttlSeconds === 14400 &&
+      restoredFolderVisit.play.backUrl === `/partage/${filmShareToken}`,
+    "Après restauration : nouvelle visite du dossier crée un jeton éphémère lié au média A et à l'IP"
+  );
+  const restoredFolderPlaylist = await anon2.request(
+    "GET",
+    `/api/public/player/${idA}/master.m3u8?t=${encodeURIComponent(restoredFolderVisit.play.token)}`
+  );
+  const restoredFolderPlaylistText = String(restoredFolderPlaylist.data || "");
+  check(
+    restoredFolderPlaylist.status === 200 &&
+      restoredFolderPlaylistText.includes("mockcdn.tiktok.test") &&
+      restoredFolderPlaylistText.includes(`/api/public/player/${idA}/key?t=${encodeURIComponent(restoredFolderVisit.play.token)}`) &&
+      !restoredFolderPlaylistText.includes(tokenA) &&
+      !restoredFolderPlaylistText.includes(tokenB) &&
+      !restoredFolderPlaylistText.includes(filmShareToken),
+    "Après restauration : playlist du dossier pointe vers le CDN TikTok, sans jeton stable ni jeton dossier"
+  );
+  const restoredFolderKey = await anon2.request(
+    "GET",
+    `/api/public/player/${idA}/key?t=${encodeURIComponent(restoredFolderVisit.play.token)}`
+  );
+  check(
+    restoredFolderKey.status === 200 && Buffer.isBuffer(restoredFolderKey.data) && restoredFolderKey.data.length === 16,
+    "Après restauration : clé AES publique servie avec le jeton éphémère du dossier"
+  );
+  const restoredFolderSegment = await readDirectSegment(restoredFolderPlaylistText);
+  check(
+    restoredFolderSegment.status === 200 &&
+      Buffer.isBuffer(restoredFolderSegment.payload) &&
+      restoredFolderSegment.payload.length > 100,
+    "Après restauration : segment du dossier lu directement sur le CDN TikTok"
+  );
+  eq(
+    (await anon2Other.request("GET", `/api/public/player/${idA}/master.m3u8?t=${encodeURIComponent(restoredFolderVisit.play.token)}`)).status,
+    403,
+    "Après restauration : jeton de lecture du dossier refusé depuis une autre IP (403)"
+  );
+  eq(
+    (await anon2.request("GET", `/api/public/folder/${encodeURIComponent(filmShareToken)}/cover/${idA}`)).status,
+    200,
+    "Après restauration : couverture publique du dossier servie sans session"
+  );
+  const logsShare2 = server2.logs.join("");
+  check(
+    !folderShareSecrets.some((token) => logsShare2.includes(token)),
+    "Aucun jeton de partage de dossier en clair dans les journaux du serveur restauré"
+  );
+
   eq(
     (await anon2.request("GET", `/player.html?job=${idB}&t=${encodeURIComponent(tokenB)}`)).status,
     404,

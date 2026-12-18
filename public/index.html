@@ -307,6 +307,7 @@
           </div>
 
           <nav id="mediaBreadcrumb" class="media-breadcrumb" aria-label="Chemin du dossier" hidden></nav>
+          <div id="mediaFolderShareNotice" class="media-share-notice" hidden></div>
 
           <div class="media-toolbar">
             <label class="media-search">
@@ -708,6 +709,37 @@
         <div class="dialog-actions">
           <button type="button" class="btn ghost" id="workerDeleteCancel">Annuler</button>
           <button type="button" class="btn danger" id="workerDeleteOk">Révoquer le worker</button>
+        </div>
+      </div>
+    </dialog>
+
+    <dialog id="mediaFolderShareDialog" class="dialog media-folder-share-dialog" aria-labelledby="mediaFolderShareTitle">
+      <div class="dialog-body">
+        <div class="dialog-icon rename-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="18" cy="5" r="2.6" /><circle cx="6" cy="12" r="2.6" /><circle cx="18" cy="19" r="2.6" /><path d="m8.4 10.7 7.2-4.2M8.4 13.3l7.2 4.2" /></svg>
+        </div>
+        <h2 id="mediaFolderShareTitle">Partager le dossier</h2>
+        <p class="muted" id="mediaFolderShareStatus"></p>
+        <div id="mediaFolderShareLinkBox" hidden>
+          <label class="rename-field">
+            <span>Lien public du dossier</span>
+            <div class="media-public-link-row">
+              <input id="mediaFolderShareInput" type="text" readonly aria-label="Lien public du dossier" />
+              <button type="button" class="btn ghost btn-sm" id="mediaFolderShareCopy">Copier</button>
+            </div>
+          </label>
+          <p class="muted media-folder-share-hint">
+            Toute personne avec ce lien voit les vidéos prêtes de ce dossier et de ses sous-dossiers,
+            sans compte. La lecture utilise un jeton temporaire lié à l'adresse IP (4 h) ; les segments
+            sont lus directement sur le CDN TikTok. Le reste du site reste privé.
+          </p>
+        </div>
+        <p id="mediaFolderShareError" class="callout error" hidden></p>
+        <div class="dialog-actions media-folder-share-actions">
+          <button type="button" class="btn ghost" id="mediaFolderShareClose">Fermer</button>
+          <button type="button" class="btn primary" id="mediaFolderShareEnable">Activer le partage</button>
+          <button type="button" class="btn secondary" id="mediaFolderShareReset">Réinitialiser le lien</button>
+          <button type="button" class="btn danger" id="mediaFolderShareDisable">Désactiver le partage</button>
         </div>
       </div>
     </dialog>

@@ -19,6 +19,7 @@
   const workspaceStatsEl = $("mediaWorkspaceStats");
   const avatarEl = $("mediaAvatar");
   const breadcrumbEl = $("mediaBreadcrumb");
+  const folderShareNotice = $("mediaFolderShareNotice");
 
   const foldersSection = $("mediaFoldersSection");
   const foldersTitle = $("mediaFoldersTitle");
@@ -70,6 +71,18 @@
   const coverDialogError = $("mediaCoverDialogError");
   const coverCancel = $("mediaCoverCancel");
 
+  const folderShareDialog = $("mediaFolderShareDialog");
+  const folderShareTitle = $("mediaFolderShareTitle");
+  const folderShareStatus = $("mediaFolderShareStatus");
+  const folderShareLinkBox = $("mediaFolderShareLinkBox");
+  const folderShareInput = $("mediaFolderShareInput");
+  const folderShareCopy = $("mediaFolderShareCopy");
+  const folderShareError = $("mediaFolderShareError");
+  const folderShareClose = $("mediaFolderShareClose");
+  const folderShareEnable = $("mediaFolderShareEnable");
+  const folderShareReset = $("mediaFolderShareReset");
+  const folderShareDisable = $("mediaFolderShareDisable");
+
   const dateFmt = new Intl.DateTimeFormat("fr-FR", {
     day: "numeric",
     month: "short",
@@ -105,6 +118,8 @@
     deleteFolderId: null,
     deleteItemId: null,
     coverItemId: null,
+    shareFolderId: null,
+    shareBusy: false,
     deleting: false,
   };
 
@@ -419,15 +434,17 @@
   function folderCardHtml(folder) {
     const subCount = state.folders.filter((entry) => entry.parentId === folder.id).length;
     const count = countFolderItems(folder.id);
+    const shared = Boolean(folder.shared && folder.publicFolderUrl);
     return `
-      <article class="media-folder-card" data-folder-id="${escapeHtml(folder.id)}">
+      <article class="media-folder-card${shared ? " is-shared" : ""}" data-folder-id="${escapeHtml(folder.id)}">
         <button type="button" class="media-folder-open" data-action="open-folder" data-folder-id="${escapeHtml(folder.id)}" aria-label="Ouvrir le dossier ${escapeHtml(folder.name)}">
           <span class="media-folder-icon" aria-hidden="true">${ICON.folder}</span>
           <span class="media-folder-body">
-            <span class="media-folder-name">${escapeHtml(folder.name)}</span>
+            <span class="media-folder-name">${escapeHtml(folder.name)}${shared ? '<span class="media-shared-pill" title="Dossier partagé publiquement">Partagé</span>' : ""}</span>
             <span class="media-folder-meta">${plural(count, "média")}${subCount > 0 ? ` · ${plural(subCount, "sous-dossier")}` : ""}</span>
           </span>
         </button>
+        <button type="button" class="media-kebab media-folder-share-btn${shared ? " is-shared" : ""}" data-action="folder-share" data-folder-id="${escapeHtml(folder.id)}" aria-label="${shared ? "Gérer le partage public du dossier" : "Partager le dossier"} ${escapeHtml(folder.name)}" title="${shared ? "Gérer le partage public" : "Partager ce dossier"}">${ICON.share}</button>
         <button type="button" class="media-kebab" data-action="folder-menu" data-folder-id="${escapeHtml(folder.id)}" aria-label="Actions du dossier ${escapeHtml(folder.name)}" title="Actions du dossier">${ICON.more}</button>
       </article>`;
   }
@@ -557,6 +574,26 @@
     breadcrumbEl.innerHTML = parts.join("");
   }
 
+  function renderFolderShareNotice(isFolder) {
+    const folder = isFolder ? folderById(state.currentFolderId) : null;
+    const shared = Boolean(folder?.shared && folder?.publicFolderUrl);
+    folderShareNotice.hidden = !shared;
+    if (!shared) {
+      folderShareNotice.innerHTML = "";
+      return;
+    }
+    folderShareNotice.innerHTML = `
+      <span class="media-share-notice-icon" aria-hidden="true">${ICON.share}</span>
+      <span class="media-share-notice-text">
+        <strong>Dossier partagé publiquement</strong>
+        <span>Toute personne avec le lien voit les vidéos prêtes de ce dossier et de ses sous-dossiers, sans compte.</span>
+      </span>
+      <span class="media-share-notice-actions">
+        <button type="button" class="btn secondary btn-sm" data-action="folder-copy-link" data-folder-id="${escapeHtml(folder.id)}">${ICON.link}<span>Copier le lien</span></button>
+        <button type="button" class="btn ghost btn-sm" data-action="folder-share" data-folder-id="${escapeHtml(folder.id)}">Gérer</button>
+      </span>`;
+  }
+
   function renderBrowser() {
     browser.hidden = false;
     detail.hidden = true;
@@ -571,6 +608,7 @@
     const isFolder = Boolean(state.currentFolderId) && !["unfiled", "trash"].includes(state.currentFolderId);
     const isTrash = state.currentFolderId === "trash";
     const isUnfiled = state.currentFolderId === "unfiled";
+    renderFolderShareNotice(isFolder);
 
     // Dossiers visibles selon la vue et la recherche.
     let foldersToShow = [];
@@ -1041,6 +1079,151 @@
     }
   }
 
+  function folderShareUrl(folder) {
+    if (!folder?.publicFolderUrl) return "";
+    return new URL(folder.publicFolderUrl, window.location.origin).href;
+  }
+
+  async function copyFolderLink(folder) {
+    if (!folder?.shared || !folder?.publicFolderUrl) {
+      toast("Ce dossier n'est pas partagé publiquement.", "error");
+      return;
+    }
+    try {
+      await copyText(folderShareUrl(folder));
+      toast("Lien public du dossier copié (lecture sans compte).", "ok");
+    } catch {
+      toast("Impossible de copier le lien.", "error");
+    }
+  }
+
+  function renderFolderShareDialog() {
+    const folder = folderById(state.shareFolderId);
+    if (!folder) {
+      if (folderShareDialog.open) folderShareDialog.close();
+      state.shareFolderId = null;
+      return;
+    }
+    const shared = Boolean(folder.shared && folder.publicFolderUrl);
+    folderShareTitle.textContent = shared
+      ? `Partage de « ${folder.name} »`
+      : `Partager « ${folder.name} »`;
+    folderShareStatus.textContent = shared
+      ? "Ce dossier est partagé publiquement. Toute personne qui a le lien peut voir et lire ses vidéos prêtes, sans compte."
+      : "Ce dossier n'est pas encore partagé. Active le partage pour obtenir un lien public en lecture seule.";
+    folderShareLinkBox.hidden = !shared;
+    if (shared) folderShareInput.value = folderShareUrl(folder);
+    folderShareInput.scrollLeft = 0;
+    folderShareEnable.hidden = shared;
+    folderShareReset.hidden = !shared;
+    folderShareDisable.hidden = !shared;
+    const busy = state.shareBusy;
+    for (const button of [folderShareEnable, folderShareCopy, folderShareReset, folderShareDisable]) {
+      button.disabled = busy;
+    }
+    folderShareClose.disabled = busy;
+  }
+
+  function openFolderShareDialog(folder) {
+    if (!folder) return;
+    state.shareFolderId = folder.id;
+    state.shareBusy = false;
+    folderShareError.hidden = true;
+    folderShareError.textContent = "";
+    renderFolderShareDialog();
+    folderShareDialog.showModal();
+    const shared = Boolean(folder.shared && folder.publicFolderUrl);
+    if (shared) {
+      folderShareCopy.focus();
+      folderShareInput.scrollLeft = 0;
+      requestAnimationFrame(() => {
+        folderShareInput.scrollLeft = 0;
+      });
+    } else {
+      folderShareEnable.focus();
+    }
+  }
+
+  function closeFolderShareDialog() {
+    if (state.shareBusy) return;
+    state.shareFolderId = null;
+    folderShareDialog.close();
+  }
+
+  async function folderShareAction(method, suffix, successMessage) {
+    const folder = folderById(state.shareFolderId);
+    if (!folder || state.shareBusy) return;
+    state.shareBusy = true;
+    folderShareError.hidden = true;
+    folderShareError.textContent = "";
+    renderFolderShareDialog();
+    try {
+      const response = await fetch(
+        `/api/media/folders/${encodeURIComponent(folder.id)}/public-share${suffix}`,
+        { method }
+      );
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(payload.error || `Erreur HTTP ${response.status}`);
+      await load({ silent: true });
+      render();
+      renderFolderShareDialog();
+      toast(successMessage, "ok");
+    } catch (err) {
+      folderShareError.textContent = `Partage impossible : ${err.message}`;
+      folderShareError.hidden = false;
+    } finally {
+      state.shareBusy = false;
+      renderFolderShareDialog();
+    }
+  }
+
+  folderShareEnable.addEventListener("click", () => {
+    folderShareAction("POST", "", "Partage activé : le lien public du dossier est prêt.");
+  });
+
+  folderShareReset.addEventListener("click", () => {
+    if (state.shareBusy) return;
+    const ok = window.confirm(
+      "Réinitialiser le lien public du dossier ? L'ancien lien et les lectures ouvertes depuis ce partage ne fonctionneront plus."
+    );
+    if (!ok) return;
+    folderShareAction(
+      "POST",
+      "/reset",
+      "Lien public du dossier réinitialisé : l'ancien lien ne fonctionne plus."
+    );
+  });
+
+  folderShareDisable.addEventListener("click", () => {
+    if (state.shareBusy) return;
+    const ok = window.confirm(
+      "Désactiver le partage public du dossier ? L'ancien lien et les lectures ouvertes depuis ce partage ne fonctionneront plus."
+    );
+    if (!ok) return;
+    folderShareAction(
+      "DELETE",
+      "",
+      "Partage public du dossier désactivé : l'ancien lien ne fonctionne plus."
+    );
+  });
+
+  folderShareCopy.addEventListener("click", async () => {
+    const folder = folderById(state.shareFolderId);
+    if (!folder || !folder.publicFolderUrl) return;
+    try {
+      await copyText(folderShareUrl(folder));
+      toast("Lien public du dossier copié.", "ok");
+    } catch {
+      folderShareError.textContent = "Impossible de copier le lien. Sélectionne-le et copie-le manuellement.";
+      folderShareError.hidden = false;
+    }
+  });
+
+  folderShareClose.addEventListener("click", closeFolderShareDialog);
+  folderShareDialog.addEventListener("click", (event) => {
+    if (event.target === folderShareDialog) closeFolderShareDialog();
+  });
+
   async function resetPublicLink(item) {
     if (!item?.id) return;
     const ok = window.confirm(
@@ -1248,6 +1431,21 @@
         label: "Ouvrir le dossier",
         icon: ICON.folderOpen,
         onClick: () => navigateFolder(folder.id),
+      },
+      ...(folder.shared && folder.publicFolderUrl
+        ? [
+            {
+              label: "Copier le lien public",
+              icon: ICON.link,
+              hint: "Lien de lecture du dossier, sans compte",
+              onClick: () => copyFolderLink(folder),
+            },
+          ]
+        : []),
+      {
+        label: folder.shared && folder.publicFolderUrl ? "Gérer le partage…" : "Partager ce dossier…",
+        icon: ICON.share,
+        onClick: () => openFolderShareDialog(folder),
       },
       {
         label: "Nouveau sous-dossier",
@@ -1955,6 +2153,16 @@
     if (action === "folder-menu") {
       const folder = folderById(folderId);
       if (folder) openFolderMenu(folder, actionEl);
+      return;
+    }
+    if (action === "folder-share") {
+      const folder = folderById(folderId);
+      if (folder) openFolderShareDialog(folder);
+      return;
+    }
+    if (action === "folder-copy-link") {
+      const folder = folderById(folderId);
+      if (folder) copyFolderLink(folder);
       return;
     }
     if (action === "item-menu") {

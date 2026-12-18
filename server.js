@@ -47,10 +47,13 @@ import {
   createFolder,
   createPublicPlayToken,
   deleteFolder,
+  disableFolderPublicShare,
+  enableFolderPublicShare,
   ensureItemPublicToken,
   ensureUserSpace,
   exportMediaStore,
   findMediaEntryById,
+  findPublicFolderAccess,
   findPublicMediaAccess,
   getMediaState,
   importMediaStore,
@@ -66,6 +69,7 @@ import {
   removeLegacyCoverFile,
   removeMediaItemEverywhere,
   renameFolder,
+  resetFolderPublicShareToken,
   resetPublicShareToken,
   restoreItem,
   revokePublicPlayTokens,
@@ -74,6 +78,7 @@ import {
   updateMediaItem,
   verifyPublicPlayToken,
 } from "./lib/media.js";
+import { renderPublicFolderError, renderPublicFolderPage } from "./lib/public-folder.js";
 import {
   enqueueJobFromStream,
   finalizeWorkerJob,
@@ -457,6 +462,7 @@ app.post("/api/workers/jobs/:id/complete", express.json({ limit: "2mb" }), async
 // accessibles sans session.
 const PUBLIC_STATIC_PATHS = new Set([
   "/login",
+  "/partage",
   "/style.css",
   "/sw.js",
   "/js/png-payload.js",
@@ -470,8 +476,10 @@ app.use((req, res, next) => {
   if (req.method === "GET" && req.path === "/login.html") return res.redirect(302, "/login");
   // Lien m3u8 direct : pas de cookie exigé, le jeton signé est vérifié par la route.
   if (req.method === "GET" && req.path.startsWith("/hls-direct/")) return next();
-  // Lecteur public : le jeton de partage est vérifié par chaque route.
+  // Lecteur public et dossier partagé : chaque route vérifie son jeton.
   if (req.method === "GET" && req.path.startsWith("/api/public/player/")) return next();
+  if (req.method === "GET" && req.path.startsWith("/api/public/folder/")) return next();
+  if (req.method === "GET" && req.path.startsWith("/partage/")) return next();
   const user = getSessionUser(req);
   if (user) {
     req.user = user;
@@ -1077,6 +1085,38 @@ app.delete("/api/media/folders/:folderId", (req, res) => {
     const mode = req.query.contents === "trash" ? "trash" : "unfile";
     const result = deleteFolder(req.user.username, req.params.folderId, mode);
     res.json({ ok: true, ...result });
+  } catch (err) {
+    res.status(err instanceof MediaError ? err.statusCode : 500).json({ error: err.message });
+  }
+});
+
+// Partage public d'un dossier : active, réinitialise ou désactive le lien.
+// Seul le propriétaire du dossier peut le gérer ; aucun jeton n'est journalisé.
+app.post("/api/media/folders/:folderId/public-share", (req, res) => {
+  try {
+    const result = enableFolderPublicShare(req.user.username, req.params.folderId);
+    res.setHeader("Cache-Control", "no-store");
+    res.json({ ok: true, folderId: result.folderId, shared: true, publicFolderUrl: result.publicFolderUrl });
+  } catch (err) {
+    res.status(err instanceof MediaError ? err.statusCode : 500).json({ error: err.message });
+  }
+});
+
+app.post("/api/media/folders/:folderId/public-share/reset", (req, res) => {
+  try {
+    const result = resetFolderPublicShareToken(req.user.username, req.params.folderId);
+    res.setHeader("Cache-Control", "no-store");
+    res.json({ ok: true, folderId: result.folderId, shared: true, publicFolderUrl: result.publicFolderUrl });
+  } catch (err) {
+    res.status(err instanceof MediaError ? err.statusCode : 500).json({ error: err.message });
+  }
+});
+
+app.delete("/api/media/folders/:folderId/public-share", (req, res) => {
+  try {
+    const result = disableFolderPublicShare(req.user.username, req.params.folderId);
+    res.setHeader("Cache-Control", "no-store");
+    res.json({ ok: true, folderId: result.folderId, shared: false, publicFolderUrl: null });
   } catch (err) {
     res.status(err instanceof MediaError ? err.statusCode : 500).json({ error: err.message });
   }
@@ -2629,6 +2669,242 @@ app.all("/api/public/player/:jobId/:file", (req, res) =>
     "Les segments ne passent pas par tk-cdn : ils sont lus directement depuis le CDN TikTok."
   )
 );
+
+// ---------- Partage public d'un dossier ----------
+
+// En-têtes communs des pages et API publiques d'un dossier partagé : jamais de
+// cache, pas de fuite du jeton dans le Referer, indexation refusée.
+function setPublicFolderHeaders(res) {
+  res.setHeader("Cache-Control", "no-store, max-age=0");
+  res.setHeader("Pragma", "no-cache");
+  res.setHeader("Referrer-Policy", "no-referrer");
+  res.setHeader("X-Robots-Tag", "noindex, nofollow");
+  res.setHeader("X-Content-Type-Options", "nosniff");
+}
+
+function sendPublicFolderPageError(res, status, message) {
+  setPublicFolderHeaders(res);
+  res.status(status).type("html").send(renderPublicFolderError(message));
+}
+
+function sharedFolderLabel(access, folderId) {
+  if (folderId === access.folder.id) return "";
+  const byId = new Map((access.folders || []).map((folder) => [folder.id, folder]));
+  const names = [];
+  const seen = new Set();
+  let current = byId.get(folderId);
+  while (current && current.id !== access.folder.id && !seen.has(current.id)) {
+    seen.add(current.id);
+    names.unshift(current.name);
+    current = current.parentId ? byId.get(current.parentId) : null;
+  }
+  return names.join(" › ") || "Sous-dossier";
+}
+
+// Une vidéo n'est visible dans un dossier partagé que si elle est prête, non
+// supprimée, non mise à la corbeille, encore rangée dans le dossier partagé
+// (ou un de ses sous-dossiers) et que ses fichiers de lecture existent.
+function sharedFolderItemFromState(access, token, state, rawId) {
+  const id = String(rawId || "").toLowerCase();
+  if (!UUID_RE.test(id)) return null;
+  const entry = state.items?.[id];
+  if (!entry || Number.isFinite(entry.trashedAt) || !entry.folderId) return null;
+  if (!access.folderIds.has(entry.folderId)) return null;
+  const job = getJob(id);
+  if (!job || !ownsJob(job, { username: access.username })) return null;
+  if (job.status !== "done" || !Array.isArray(job.segments) || job.segments.length === 0) return null;
+  const jobDir = path.join(config.outputsDir, id);
+  if (!fs.existsSync(path.join(jobDir, "master.m3u8")) || !fs.existsSync(path.join(jobDir, "enc.key"))) {
+    return null;
+  }
+  const title =
+    typeof job.name === "string" && job.name.trim() ? job.name.trim() : `Vidéo ${id.slice(0, 8)}`;
+  return {
+    id,
+    title,
+    duration: Number.isFinite(job.duration) ? job.duration : null,
+    folderId: entry.folderId,
+    createdAt: Number.isFinite(job.createdAt) ? job.createdAt : 0,
+    entry,
+    job,
+    coverUrl:
+      entry.cover && typeof entry.cover === "object" && entry.cover.webUri
+        ? `/api/public/folder/${encodeURIComponent(token)}/cover/${encodeURIComponent(id)}`
+        : null,
+  };
+}
+
+function sharedFolderVideos(access, token) {
+  const state = getMediaState(access.username);
+  const items = [];
+  for (const id of Object.keys(state.items || {})) {
+    const item = sharedFolderItemFromState(access, token, state, id);
+    if (!item) continue;
+    items.push({
+      id: item.id,
+      title: item.title,
+      duration: item.duration,
+      folderId: item.folderId,
+      createdAt: item.createdAt,
+      coverUrl: item.coverUrl,
+    });
+  }
+  items.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0) || a.title.localeCompare(b.title, "fr"));
+  return items;
+}
+
+function sharedFolderSections(access, items) {
+  const sections = [];
+  const rootItems = items.filter((item) => item.folderId === access.folder.id);
+  if (rootItems.length > 0) {
+    sections.push({ label: "Dans ce dossier", items: rootItems });
+  }
+  const byFolder = new Map();
+  for (const item of items) {
+    if (item.folderId === access.folder.id) continue;
+    if (!byFolder.has(item.folderId)) byFolder.set(item.folderId, []);
+    byFolder.get(item.folderId).push(item);
+  }
+  const subSections = [...byFolder.entries()]
+    .map(([folderId, list]) => ({ label: sharedFolderLabel(access, folderId), items: list }))
+    .sort((a, b) => a.label.localeCompare(b.label, "fr", { sensitivity: "base", numeric: true }));
+  sections.push(...subSections);
+  return sections;
+}
+
+// Page publique d'un dossier partagé : liste en lecture seule des vidéos prêtes.
+// Aucun jeton stable de média, aucune description ni donnée privée n'y figure.
+app.get("/partage", (req, res) =>
+  sendPublicFolderPageError(
+    res,
+    404,
+    "Lien de partage incomplet. Ouvre le lien complet transmis par le propriétaire du dossier."
+  )
+);
+
+app.get("/partage/:token", (req, res) => {
+  const token = String(req.params.token || "");
+  const access = findPublicFolderAccess(token);
+  if (access.status !== "ok") {
+    return sendPublicFolderPageError(
+      res,
+      404,
+      "Ce lien de partage n'existe plus ou a été révoqué. Demande un nouveau lien à la personne qui te l'a envoyé."
+    );
+  }
+  setPublicFolderHeaders(res);
+  try {
+    const items = sharedFolderVideos(access, token);
+    const sections = sharedFolderSections(access, items);
+    return res.type("html").send(
+      renderPublicFolderPage({
+        folderName: access.folder.name,
+        token,
+        sections,
+        videoCount: items.length,
+      })
+    );
+  } catch (err) {
+    console.error("[folder share] page indisponible :", err.message);
+    return sendPublicFolderPageError(res, 500, "Impossible d'afficher ce partage pour le moment.");
+  }
+});
+
+// Lecture d'une vidéo d'un dossier partagé : crée un jeton de lecture éphémère
+// neuf, lié au média, à l'IP et au partage du dossier, puis sert le player
+// public existant. Le jeton du dossier n'est jamais accepté pour la playlist.
+app.get("/partage/:token/video/:jobId", async (req, res) => {
+  const token = String(req.params.token || "");
+  const access = findPublicFolderAccess(token);
+  if (access.status !== "ok") {
+    return sendPublicFolderPageError(
+      res,
+      404,
+      "Ce lien de partage n'existe plus ou a été révoqué. Demande un nouveau lien à la personne qui te l'a envoyé."
+    );
+  }
+  const state = getMediaState(access.username);
+  const item = sharedFolderItemFromState(access, token, state, req.params.jobId);
+  if (!item) {
+    return sendPublicFolderPageError(
+      res,
+      404,
+      "Cette vidéo n'est pas disponible dans ce dossier partagé (retirée, en corbeille ou pas encore prête)."
+    );
+  }
+  const play = createPublicPlayToken(
+    item.id,
+    access.username,
+    clientIpFromRequest(req),
+    Date.now(),
+    { folderId: access.folder.id, folderToken: token }
+  );
+  if (!play) {
+    return sendPublicFolderPageError(
+      res,
+      403,
+      "Impossible de créer une session de lecture pour cette adresse IP."
+    );
+  }
+  setPublicFolderHeaders(res);
+  try {
+    const html = await fsp.readFile(playerPagePath, "utf8");
+    const playConfig = JSON.stringify({
+      job: item.id,
+      token: play.token,
+      expiresAt: play.expiresAt,
+      ttlSeconds: config.publicPlayTtlSeconds,
+      backUrl: `/partage/${encodeURIComponent(token)}`,
+    }).replace(/</g, "\\u003c");
+    const injected = html.replace(
+      "<!--TK_PLAY_CONFIG-->",
+      `<script>window.TK_PUBLIC_PLAY = ${playConfig};</script>`
+    );
+    return res.type("html").send(injected);
+  } catch {
+    console.error("[folder share player] page indisponible");
+    return sendPublicFolderPageError(res, 500, "Impossible d'afficher le lecteur pour le moment.");
+  }
+});
+
+// Couverture d'un média du dossier partagé : servie uniquement avec le jeton
+// du dossier et si le média est toujours prêt dans son sous-arbre.
+app.get("/api/public/folder/:token/cover/:jobId", async (req, res) => {
+  setPublicFolderHeaders(res);
+  const token = String(req.params.token || "");
+  const access = findPublicFolderAccess(token);
+  if (access.status !== "ok") {
+    return res.status(404).type("text/plain").send("Lien de partage invalide ou révoqué.");
+  }
+  const state = getMediaState(access.username);
+  const item = sharedFolderItemFromState(access, token, state, req.params.jobId);
+  if (!item) return res.status(404).type("text/plain").send("Vidéo introuvable dans ce partage.");
+  const cover = item.entry?.cover;
+  if (!cover || typeof cover !== "object" || !cover.webUri) {
+    return res.status(404).type("text/plain").send("Aucune couverture enregistrée pour cette vidéo.");
+  }
+  try {
+    const urls = await resolveImageUrls([cover.webUri]);
+    const cdnUrl = urls.get(cover.webUri);
+    if (!cdnUrl) throw new Error("URL TikTok absente.");
+    const upstream = await fetch(cdnUrl, { signal: AbortSignal.timeout(30_000) }).catch((err) => {
+      throw new Error(`TikTok injoignable (${err.message}).`);
+    });
+    if (!upstream.ok) {
+      throw new Error(`TikTok a répondu HTTP ${upstream.status} pour la couverture.`);
+    }
+    const bytes = Buffer.from(await upstream.arrayBuffer());
+    if (!bytes.length || bytes.length > 15 * 1024 * 1024) {
+      throw new Error("Réponse TikTok invalide pour la couverture.");
+    }
+    res.setHeader("Content-Type", upstream.headers.get("content-type") || "image/png");
+    res.setHeader("Cache-Control", "no-store, max-age=0");
+    return res.send(bytes);
+  } catch (err) {
+    console.warn("[folder share cover]", err.message);
+    return res.status(502).type("text/plain").send("Couverture indisponible.");
+  }
+});
 
 // Gestion des erreurs (dont celles de multer).
 app.use((err, req, res, next) => {

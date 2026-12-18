@@ -53,9 +53,23 @@ async function main() {
   if (!job) return fail("Identifiant de vidéo manquant.");
 
   if (isPublic) {
-    // Lien de partage : pas de retour vers l'espace privé.
     const backLink = document.querySelector(".back-link");
-    if (backLink) backLink.hidden = true;
+    if (backLink) {
+      // Lecture depuis un dossier partagé : retour vers la page du dossier.
+      // Sinon lien de partage d'un média : pas de retour vers l'espace privé.
+      const backUrl =
+        typeof publicPlay.backUrl === "string" && publicPlay.backUrl.startsWith("/")
+          ? publicPlay.backUrl
+          : null;
+      if (backUrl) {
+        backLink.href = backUrl;
+        const label = backLink.querySelector("span");
+        if (label) label.textContent = "Retour au dossier";
+        backLink.hidden = false;
+      } else {
+        backLink.hidden = true;
+      }
+    }
   }
   try {
     // Le service worker décode les PNG TikTok en segments .ts, pour le player
