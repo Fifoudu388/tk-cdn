@@ -24,6 +24,8 @@ const DIR4 = path.join(FULL_DIR, "run4");
 const DIR5 = path.join(FULL_DIR, "run5");
 const DIR6 = path.join(FULL_DIR, "run6");
 const DIR7 = path.join(FULL_DIR, "run7");
+const DIR8 = path.join(FULL_DIR, "run8");
+const DIR9 = path.join(FULL_DIR, "run9");
 const DIR5_WORKER = path.join(FULL_DIR, "worker5");
 const DIR7_WORKER = path.join(FULL_DIR, "worker7");
 const DIR8_WORKER = path.join(FULL_DIR, "worker8");
@@ -549,6 +551,8 @@ let server4 = null;
 let server5 = null;
 let server6 = null;
 let server7 = null;
+let server8 = null;
+let server9 = null;
 let worker5 = null;
 let worker7 = null;
 let worker8 = null;
@@ -567,6 +571,8 @@ try {
   fs.mkdirSync(DIR5, { recursive: true });
   fs.mkdirSync(DIR6, { recursive: true });
   fs.mkdirSync(DIR7, { recursive: true });
+  fs.mkdirSync(DIR8, { recursive: true });
+  fs.mkdirSync(DIR9, { recursive: true });
   fs.mkdirSync(DIR5_WORKER, { recursive: true });
   const samplePath = path.join(FULL_DIR, "sample.mp4");
   const cover1Path = path.join(FULL_DIR, "cover1.png");
@@ -3109,6 +3115,263 @@ try {
     /ln -sfn/.test(installScript7) && /tk\.mjs/.test(installScript7) && pkgJson7.bin?.tk === "./bin/tk.mjs",
     "Installation de tk : bin npm et script d'installation dans le PATH"
   );
+
+  console.log("7h. Sauvegarde Dropbox de la configuration des workers et restauration automatique");
+  const callWorkerApi = async (base, authToken, pathname, { method = "POST", body } = {}) => {
+    const headers = {};
+    if (authToken) headers.Authorization = `Bearer ${authToken}`;
+    if (body !== undefined) headers["Content-Type"] = "application/json";
+    const response = await fetch(`${base}${pathname}`, {
+      method,
+      headers,
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+    });
+    const data = await response.json().catch(() => null);
+    return { status: response.status, data };
+  };
+  const readRemoteWorkerState = async () => {
+    const zip = await mockDownload("/tk-cdn/tkcdn-state.zip");
+    const entries = readZip(zip, { maxEntries: 400, maxBytes: 60 * 1024 * 1024 });
+    const map = new Map(entries.map((entry) => [entry.name, entry.data]));
+    const workersData = map.get("workers.json");
+    return {
+      map,
+      raw: workersData ? workersData.toString("utf8") : "",
+      parsed: workersData ? JSON.parse(workersData.toString("utf8")) : null,
+      manifest: map.has("manifest.json") ? JSON.parse(map.get("manifest.json").toString("utf8")) : null,
+    };
+  };
+  const expectedHashBox = crypto.createHash("sha256").update(tokenBox).digest("hex");
+  await waitFor(
+    async () => {
+      try {
+        const remote = await readRemoteWorkerState();
+        return Boolean(remote.parsed?.workers?.some((w) => w.id === workerIdBox));
+      } catch {
+        return false;
+      }
+    },
+    20_000,
+    "sauvegarde Dropbox immédiate de workers.json après changement"
+  );
+  const remoteAfterCreate = await readRemoteWorkerState();
+  const remoteBox = remoteAfterCreate.parsed?.workers?.find((w) => w.id === workerIdBox);
+  check(
+    remoteAfterCreate.map.has("workers.json") &&
+      remoteBox?.tokenHash === expectedHashBox &&
+      remoteBox?.name === "Worker box",
+    "Sauvegarde Dropbox : workers.json contient le worker avec l'empreinte SHA-256 de son jeton"
+  );
+  check(
+    remoteAfterCreate.raw.length > 0 &&
+      !remoteAfterCreate.raw.includes(tokenBox) &&
+      !remoteAfterCreate.raw.includes(tokenAuto),
+    "Sauvegarde Dropbox : aucun jeton worker en clair dans workers.json"
+  );
+  check(
+    Number(remoteAfterCreate.manifest?.workers) === remoteAfterCreate.parsed.workers.length &&
+      remoteAfterCreate.parsed.workers.length >= 1,
+    "Sauvegarde Dropbox : manifest.json compte les workers sauvegardés"
+  );
+
+  res = await admin7.request("POST", "/api/workers/update", { json: { id: workerIdBox } });
+  check(res.status === 200 && res.data?.ok, "Demande de mise à jour avant contrôle de la sauvegarde immédiate");
+  await waitFor(
+    async () => {
+      const remote = await readRemoteWorkerState();
+      const entry = remote.parsed?.workers?.find((w) => w.id === workerIdBox);
+      return Boolean(entry && Number(entry.updateRequestedAt) > 0);
+    },
+    15_000,
+    "sauvegarde immédiate après demande de mise à jour"
+  );
+  check(true, "Changement de configuration worker (mise à jour demandée) sauvegardé immédiatement");
+  let hbClear = await workerApi7(tokenBox, "/api/workers/heartbeat", {
+    body: { name: "Worker box", concurrency: 1, version: pkgInfo.version },
+  });
+  check(
+    hbClear.status === 200 && hbClear.data?.worker?.version === pkgInfo.version,
+    "Heartbeat du worker avec sa version à jour accepté"
+  );
+  await waitFor(
+    async () => {
+      const remote = await readRemoteWorkerState();
+      const entry = remote.parsed?.workers?.find((w) => w.id === workerIdBox);
+      return Boolean(entry && !entry.updateRequestedAt);
+    },
+    15_000,
+    "sauvegarde immédiate après effacement de la demande de mise à jour"
+  );
+  check(true, "Changement de configuration worker (demande effacée) sauvegardé immédiatement");
+
+  // Nouveau serveur sans aucune donnée locale : restauration automatique au démarrage.
+  check(
+    !fs.existsSync(path.join(DIR8, "data", "workers.json")),
+    "Serveur 8 : aucune configuration locale des workers avant démarrage"
+  );
+  server8 = await startServer(DIR8, 3318);
+  const admin8 = makeClient(server8.base);
+  eq((await admin8.login(ADMIN_USER, ADMIN_PASS)).status, 200, "Connexion admin sur le serveur 8 (sans données locales)");
+  const restoredStorePath = path.join(DIR8, "data", "workers.json");
+  check(fs.existsSync(restoredStorePath), "Serveur 8 : workers.json restauré automatiquement au démarrage");
+  if (fs.existsSync(restoredStorePath)) {
+    eq(
+      (fs.statSync(restoredStorePath).mode & 0o777).toString(8),
+      "600",
+      "Serveur 8 : workers.json restauré avec droits 600"
+    );
+  }
+  const restoredRaw = fs.existsSync(restoredStorePath) ? fs.readFileSync(restoredStorePath, "utf8") : "";
+  const restoredStored = restoredRaw ? JSON.parse(restoredRaw) : { workers: [] };
+  check(
+    restoredStored.workers.some((w) => w.id === workerIdBox && w.tokenHash === expectedHashBox) &&
+      !restoredRaw.includes(tokenBox) &&
+      !restoredRaw.includes(tokenAuto),
+    "Serveur 8 : worker restauré à l'identique, empreintes seules dans workers.json"
+  );
+  check(
+    server8.logs.join("").includes("configuration des workers restaurée depuis tkcdn-state.zip") &&
+      !server8.logs.join("").includes(tokenBox) &&
+      !server8.logs.join("").includes(tokenAuto),
+    "Serveur 8 : restauration journalisée sans aucun jeton en clair"
+  );
+  res = await admin8.request("GET", "/api/workers");
+  const restoredView8 = res.data?.workers?.find((w) => w.id === workerIdBox);
+  check(
+    res.status === 200 && restoredView8?.name === "Worker box" && restoredView8?.managed === true,
+    "Serveur 8 : worker restauré visible dans l'onglet Workers"
+  );
+  check(
+    !JSON.stringify(res.data).includes(expectedHashBox) && !JSON.stringify(res.data).includes(tokenBox),
+    "Serveur 8 : GET /api/workers n'expose ni jeton ni empreinte"
+  );
+  const hb8 = await callWorkerApi(server8.base, tokenBox, "/api/workers/heartbeat", {
+    body: { name: "Worker box", concurrency: 1, version: pkgInfo.version },
+  });
+  check(
+    hb8.status === 200 && hb8.data?.ok && hb8.data?.worker?.id === workerIdBox,
+    "Serveur 8 : jeton habituel du worker accepté après restauration (heartbeat 200)"
+  );
+
+  // Création d'un worker sur le serveur 8 : le nouveau workers.json part sur Dropbox sans clic manuel.
+  res = await admin8.request("POST", "/api/workers", { json: { name: "Worker neuf", concurrency: 1 } });
+  const tokenFresh = res.data?.token || "";
+  const workerIdFresh = res.data?.worker?.id || "";
+  check(res.status === 201 && Boolean(tokenFresh) && UUID_RE_TEST(workerIdFresh), "Serveur 8 : création d'un nouveau worker dédié");
+  const expectedHashFresh = crypto.createHash("sha256").update(tokenFresh).digest("hex");
+  await waitFor(
+    async () => {
+      const remote = await readRemoteWorkerState();
+      return Boolean(remote.parsed?.workers?.some((w) => w.id === workerIdFresh));
+    },
+    15_000,
+    "sauvegarde Dropbox immédiate après création d'un worker"
+  );
+  const remoteAfterFresh = await readRemoteWorkerState();
+  const remoteFresh = remoteAfterFresh.parsed?.workers?.find((w) => w.id === workerIdFresh);
+  check(
+    remoteFresh?.tokenHash === expectedHashFresh &&
+      remoteFresh?.name === "Worker neuf" &&
+      remoteAfterFresh.raw.includes(expectedHashBox) &&
+      !remoteAfterFresh.raw.includes(tokenFresh) &&
+      !remoteAfterFresh.raw.includes(tokenBox),
+    "Sauvegarde immédiate : nouveau worker et son empreinte sur Dropbox, jetons absents, ancien worker conservé"
+  );
+
+  // Restauration manuelle admin : la configuration des workers fait partie de l'état restauré.
+  res = await admin8.request("POST", "/api/contents/dropbox/restore");
+  check(
+    res.status === 200 && res.data?.ok &&
+      res.data?.stateRestored?.workers === remoteAfterFresh.parsed.workers.length,
+    `Restauration manuelle : configuration des workers restaurée (${res.data?.stateRestored?.workers ?? "absent"})`
+  );
+  const hbManual = await callWorkerApi(server8.base, tokenFresh, "/api/workers/heartbeat", {
+    body: { name: "Worker neuf", concurrency: 1 },
+  });
+  check(hbManual.status === 200, "Restauration manuelle : le jeton du worker restauré reste accepté");
+  await stopServer(server8);
+  server8 = null;
+
+  // Deuxième nouveau serveur : les deux workers restaurés fonctionnent avec leurs jetons habituels.
+  check(
+    !fs.existsSync(path.join(DIR9, "data", "workers.json")),
+    "Serveur 9 : aucune configuration locale des workers avant démarrage"
+  );
+  server9 = await startServer(DIR9, 3319);
+  const admin9 = makeClient(server9.base);
+  eq((await admin9.login(ADMIN_USER, ADMIN_PASS)).status, 200, "Connexion admin sur le serveur 9 (nouveau serveur)");
+  const hbOld = await callWorkerApi(server9.base, tokenBox, "/api/workers/heartbeat", {
+    body: { name: "Worker box", concurrency: 1 },
+  });
+  const hbNew = await callWorkerApi(server9.base, tokenFresh, "/api/workers/heartbeat", {
+    body: { name: "Worker neuf", concurrency: 1 },
+  });
+  check(
+    hbOld.status === 200 && hbNew.status === 200,
+    "Nouveau serveur : les jetons restaurés depuis Dropbox sont acceptés sans recréer les workers"
+  );
+  res = await admin9.request("GET", "/api/workers");
+  const view9Workers = (res.data?.workers || []).filter((w) =>
+    [workerIdBox, workerIdFresh].includes(w.id)
+  );
+  check(
+    view9Workers.length === 2 && view9Workers.every((w) => w.online),
+    "Nouveau serveur : les deux workers restaurés sont visibles et en ligne"
+  );
+  check(
+    server9.logs.join("").includes("configuration des workers restaurée depuis tkcdn-state.zip") &&
+      !server9.logs.join("").includes(tokenBox) &&
+      !server9.logs.join("").includes(tokenFresh),
+    "Nouveau serveur : restauration journalisée sans aucun jeton en clair"
+  );
+  check(
+    (fs.statSync(path.join(DIR9, "data", "workers.json")).mode & 0o777).toString(8) === "600",
+    "Nouveau serveur : workers.json restauré avec droits 600"
+  );
+
+  // Révocation : sauvegarde immédiate, puis restauration sur un serveur qui a perdu workers.json.
+  res = await admin9.request("DELETE", `/api/workers/${workerIdFresh}`);
+  check(res.status === 200 && res.data?.ok, "Révocation du nouveau worker sur le serveur 9");
+  await waitFor(
+    async () => {
+      const remote = await readRemoteWorkerState();
+      return (
+        Boolean(remote.parsed?.workers?.some((w) => w.id === workerIdBox)) &&
+        !remote.parsed?.workers?.some((w) => w.id === workerIdFresh)
+      );
+    },
+    15_000,
+    "sauvegarde Dropbox immédiate après révocation"
+  );
+  const remoteAfterRevoke = await readRemoteWorkerState();
+  check(
+    !remoteAfterRevoke.raw.includes(expectedHashFresh) && remoteAfterRevoke.raw.includes(expectedHashBox),
+    "Sauvegarde immédiate : worker révoqué retiré de workers.json, autre worker conservé"
+  );
+  await stopServer(server9);
+  server9 = null;
+  fs.rmSync(path.join(DIR9, "data", "workers.json"), { force: true });
+  server9 = await startServer(DIR9, 3319);
+  const admin9b = makeClient(server9.base);
+  eq((await admin9b.login(ADMIN_USER, ADMIN_PASS)).status, 200, "Reconnexion admin sur le serveur 9 redémarré sans workers.json");
+  const hbRevoked = await callWorkerApi(server9.base, tokenFresh, "/api/workers/heartbeat", {
+    body: { name: "Worker neuf", concurrency: 1 },
+  });
+  const hbKept = await callWorkerApi(server9.base, tokenBox, "/api/workers/heartbeat", {
+    body: { name: "Worker box", concurrency: 1 },
+  });
+  check(
+    hbRevoked.status === 401 && hbKept.status === 200,
+    "Après restauration : jeton du worker révoqué refusé (401), jeton de l'autre worker accepté (200)"
+  );
+  const restoredAgainRaw = fs.readFileSync(path.join(DIR9, "data", "workers.json"), "utf8");
+  check(
+    restoredAgainRaw.includes(expectedHashBox) &&
+      !restoredAgainRaw.includes(expectedHashFresh) &&
+      !restoredAgainRaw.includes(tokenBox) &&
+      !restoredAgainRaw.includes(tokenFresh),
+    "Après restauration : workers.json local réécrit avec le seul worker conservé (empreintes seulement)"
+  );
   }
 
   console.log("8. Vérification finale des journaux et du stockage local");
@@ -3128,6 +3391,8 @@ try {
     ...(server5?.logs || []),
     ...(server6?.logs || []),
     ...(server7?.logs || []),
+    ...(server8?.logs || []),
+    ...(server9?.logs || []),
   ];
   await stopProcess(worker5?.child);
   await stopProcess(worker7?.child);
@@ -3143,6 +3408,8 @@ try {
   await stopServer(server5);
   await stopServer(server6);
   await stopServer(server7);
+  await stopServer(server8);
+  await stopServer(server9);
   try {
     mock.child.kill("SIGTERM");
   } catch {

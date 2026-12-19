@@ -5,7 +5,7 @@ import path from "node:path";
 import express from "express";
 import multer from "multer";
 import { buildBackupArchive, importBackupArchive, MAX_ARCHIVE_BYTES } from "./lib/archive.js";
-import { parseStateArchive } from "./lib/state.js";
+import { parseStateArchive, STATE_FILENAME } from "./lib/state.js";
 import {
   clearLoginFailures,
   clearLoginIpFailures,
@@ -30,6 +30,8 @@ import {
   downloadRemoteArchive,
   downloadRemoteState,
   listRemoteArchives,
+  restoreWorkersFromRemoteState,
+  scheduleStateBackup,
   sendContentToDropbox,
   sendStateToDropbox,
   startDropboxScheduler,
@@ -102,9 +104,12 @@ import {
   heartbeatWorker,
   isDistributedMode,
   listWorkersView,
+  prepareWorkerStoreSnapshot,
   progressWorkerJob,
   progressWorkerSegmentSource,
   requestWorkerUpdate,
+  restoreWorkerStore,
+  setWorkerStoreChangeHandler,
   startWorkerManager,
   validateWorkerLease,
   WorkerError,
@@ -120,6 +125,12 @@ import {
   publicUser,
   verifyCredentials,
 } from "./lib/users.js";
+
+// Toute modification de la configuration des workers (création, révocation,
+// mise à jour, version) déclenche une sauvegarde d'état Dropbox immédiate.
+setWorkerStoreChangeHandler(() => {
+  scheduleStateBackup("changement de la configuration des workers");
+});
 
 // tk-cdn n'est plus public : sans ADMIN_USER / ADMIN_PASSWORD, le serveur
 // refuse de démarrer au lieu de rester ouvert à tous.
@@ -1970,12 +1981,15 @@ async function recoverFromDropbox(owner) {
   const byFileId = new Map(library.map((image) => [String(image.fileId), image]));
 
   let usersRestored = 0;
+  let workersRestored = 0;
   let mediaCounts = null;
   if (parsedState) {
-    // Valide les comptes et le rangement avant toute écriture : une sauvegarde
-    // invalide ne doit jamais laisser le serveur à moitié restauré.
+    // Valide les comptes, le rangement et la configuration des workers avant
+    // toute écriture : une sauvegarde invalide ne doit jamais laisser le
+    // serveur à moitié restauré.
     let preparedUsers;
     let preparedMedia;
+    let preparedWorkers = null;
     try {
       preparedUsers = prepareUsersSnapshot(parsedState.users);
     } catch (err) {
@@ -1986,8 +2000,26 @@ async function recoverFromDropbox(owner) {
     } catch (err) {
       throw restoreError(`Rangement des médias non restauré : ${err.message}`, 400);
     }
+    if (parsedState.workers) {
+      try {
+        preparedWorkers = prepareWorkerStoreSnapshot(parsedState.workers);
+      } catch (err) {
+        throw restoreError(`Configuration des workers non restaurée : ${err.message}`, 400);
+      }
+    } else {
+      warnings.push(
+        "Configuration des workers absente de la sauvegarde d'état (ancienne sauvegarde) : les jetons dédiés ne sont pas restaurés."
+      );
+    }
     usersRestored = applyUsersSnapshot(preparedUsers).users;
     mediaCounts = applyMediaStore(preparedMedia);
+    if (preparedWorkers) {
+      try {
+        workersRestored = (await restoreWorkerStore(preparedWorkers)).workers;
+      } catch (err) {
+        warnings.push(`Configuration des workers non enregistrée (${err.message}).`);
+      }
+    }
   } else if (files.length > 0) {
     warnings.push(
       "Sauvegarde d'état complète absente de Dropbox : seuls les contenus ont été restaurés (comptes, dossiers et fiches non restaurés)."
@@ -2112,6 +2144,7 @@ async function recoverFromDropbox(owner) {
           coversReuploaded,
           coversMissing,
           jobs: jobsRestored,
+          workers: workersRestored,
         }
       : null,
   };
@@ -3111,6 +3144,26 @@ app.use((err, req, res, next) => {
 const playTokenPurgeTimer = setInterval(() => purgeExpiredPublicPlayTokens(), 10 * 60 * 1000);
 playTokenPurgeTimer.unref?.();
 purgeExpiredPublicPlayTokens();
+
+// Dashboard sans configuration locale des workers (redéploiement, nouveau
+// serveur, volume perdu) : restaure workers.json depuis la sauvegarde Dropbox
+// avant d'accepter le moindre worker, pour que les jetons existants restent
+// valides.
+if (config.dropboxConfigured) {
+  try {
+    const restored = await restoreWorkersFromRemoteState();
+    if (restored.restored) {
+      console.log(
+        `[dropbox] configuration des workers restaurée depuis ${STATE_FILENAME} : ${restored.workers} worker(s).`
+      );
+    }
+  } catch (err) {
+    console.warn(
+      "[dropbox] restauration de la configuration des workers au démarrage impossible :",
+      err.userMessage || err.message
+    );
+  }
+}
 
 // Démarre la file distribuée : reprise des jobs interrompus, surveillance des
 // baux des workers et worker local intégré (si WORKER_LOCAL n'est pas désactivé).

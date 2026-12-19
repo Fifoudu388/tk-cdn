@@ -527,11 +527,14 @@ Le dispositif a été conçu pour qu'un worker compromis ou un jeton volé ne do
 
 ### Sauvegarde des jetons
 
-`<DATA_DIR>/data/workers.json` n'est pas inclus dans la sauvegarde d'état Dropbox (`tkcdn-state.zip` contient les comptes, les médias, les données de job et les couvertures). Si le volume `/data` du Dashboard est perdu ou si tu restaures le Dashboard sur un nouveau serveur :
+`<DATA_DIR>/data/workers.json` est **inclus dans la sauvegarde d'état Dropbox** `/tk-cdn/tkcdn-state.zip` (avec les comptes, les médias, les données de job et les couvertures), au format JSON habituel : nom, capacité, empreinte SHA-256 du jeton, version du worker et éventuelle demande de mise à jour. **Aucun jeton en clair** n'est écrit dans l'archive : `workers.json` ne contient que les empreintes, comme le fichier local (droits `600`).
 
-- les jetons dédiés sont perdus et les workers reçoivent `401` ;
-- recrée les workers dans **Workers** et mets à jour `WORKER_TOKEN` sur chaque worker ;
-- si tu utilisais un `WORKER_TOKEN` partagé dans les variables du Dashboard, il fonctionne toujours après restauration des variables (mais reste à changer si tu le soupçonnes compromis).
+- **Sauvegarde immédiate** : à chaque changement de la configuration des workers (création, révocation, mise à jour demandée ou terminée, changement de version), le Dashboard renvoie `tkcdn-state.zip` sur Dropbox en quelques secondes, sans attendre la passe de 30 min. Le nouveau `workers.json` est donc déjà sur Dropbox avant un redéploiement.
+- **Restauration automatique au démarrage** : si le Dashboard démarre sans fichier local `<DATA_DIR>/data/workers.json` (redéploiement sans volume, nouveau serveur, volume `/data` perdu), il télécharge `tkcdn-state.zip` et réécrit `workers.json` (droits `600`) **avant** d'ouvrir le service. Les workers existants continuent avec leur jeton habituel, sans être recréés. Le journal du Dashboard affiche `[dropbox] configuration des workers restaurée depuis tkcdn-state.zip : N worker(s).`
+- **Restauration manuelle** : le bouton **Récupérer depuis Dropbox** (`POST /api/contents/dropbox/restore`) restaure aussi `workers.json` et renvoie le nombre de workers restaurés dans `stateRestored.workers`. Un `workers.json` local existant, même vide après révocation de tous les workers, reste prioritaire sur Dropbox au démarrage.
+- **Ancienne sauvegarde** : un `tkcdn-state.zip` créé avant cette version ne contient pas `workers.json`. La restauration affiche un avertissement clair et les jetons dédiés ne sont pas restaurés ; recrée alors les workers dans **Workers** et mets à jour `WORKER_TOKEN` sur chaque worker.
+- **Jeton partagé** : si tu utilisais un `WORKER_TOKEN` partagé dans les variables du Dashboard, il fonctionne toujours après restauration des variables (mais reste à changer si tu le soupçonnes compromis).
+- **Vérifier sur Dropbox** : dans le dossier de l'application, `/tk-cdn/tkcdn-state.zip` doit contenir `workers.json` (visible avec un lecteur ZIP ou `unzip -l`). Aucun jeton en clair ne doit y figurer : seulement des empreintes sur 64 caractères hexadécimaux.
 
 ---
 
@@ -589,7 +592,16 @@ Pour un test contrôlé, utilise `WORKER_LEASE_SECONDS=5` ou `10` sur le Dashboa
 
 > L'interface **Workers** peut continuer à afficher l'ancien worker **En ligne** jusqu'à l'expiration du bail (fenêtre de détection `min(bail, max(3 s, 2 × heartbeat + 5 s))`, soit 125 s avec les valeurs par défaut). Le job, lui, est remis en file dès l'expiration du bail.
 
-### 9.5 Vérifier les journaux
+### 9.5 Vérifier la sauvegarde Dropbox des workers
+
+Si Dropbox est configuré :
+
+1. Créer ou modifier un worker dans **Workers** (création, révocation ou **Mettre à jour**).
+2. Attendre quelques secondes : le journal du Dashboard affiche `[dropbox] état complet envoyé après changement (changement de la configuration des workers).`
+3. Télécharger `/tk-cdn/tkcdn-state.zip` depuis Dropbox : il contient `workers.json` avec les workers (nom, capacité, empreinte SHA-256) et `manifest.json` indique leur nombre. Aucun jeton en clair ne doit apparaître.
+4. Simuler un redéploiement sans données locales (nouveau serveur ou `workers.json` supprimé) : au démarrage, `workers.json` est restauré automatiquement (journal : `[dropbox] configuration des workers restaurée depuis tkcdn-state.zip : N worker(s).`) et les workers existants sont acceptés avec leur jeton habituel (heartbeat `200`).
+
+### 9.6 Vérifier les journaux
 
 - Dans les journaux du Dashboard et du worker, cherche le jeton (`WORKER_TOKEN`) et le cookie TikTok : ils ne doivent **jamais** apparaître en clair.
 - Le worker ne journalise pas `keyHex` ni la playlist.
@@ -637,9 +649,9 @@ Le Dashboard est la source de vérité : sans lui, **plus rien ne tourne**.
 
 ### La sauvegarde Dropbox ne remplace pas le Dashboard
 
-- Dropbox sauvegarde l'état (comptes, médias, jobs, couvertures) et les archives des vidéos prêtes, pas les vidéos source en attente.
-- Les jetons de workers dédiés (`data/workers.json`) ne sont pas dans la sauvegarde Dropbox.
-- Si le Dashboard est perdu et restauré sur un nouveau serveur, recrée les workers ou mets à jour leurs jetons.
+- Dropbox sauvegarde l'état (comptes, médias, jobs, couvertures, configuration des workers avec les empreintes de jetons) et les archives des vidéos prêtes, pas les vidéos source en attente.
+- La configuration des workers (`data/workers.json`) est dans `tkcdn-state.zip` (empreintes SHA-256 uniquement, aucun jeton en clair) et sauvegardée immédiatement à chaque changement. Un nouveau serveur sans données locales la restaure automatiquement au démarrage.
+- Si Dropbox n'est pas configuré, ou si le Dashboard est restauré depuis une ancienne sauvegarde sans `workers.json`, les jetons dédiés sont perdus : recrée les workers ou mets à jour leurs jetons.
 
 ---
 
@@ -661,7 +673,7 @@ Fichiers associés :
 | `<DATA_DIR>/outputs/<id>/enc.key` | Clé AES-128 du contenu | Reste sur le Dashboard |
 | `<DATA_DIR>/outputs/<id>/job.json` | État du job, bail, segments, progression | Reste sur le Dashboard |
 | `<DATA_DIR>/outputs/<id>/master.m3u8` | Playlist finale | Reste après réussite |
-| `<DATA_DIR>/data/workers.json` | Hashs des jetons dédiés | Persistant (droits 600) |
+| `<DATA_DIR>/data/workers.json` | Hashs des jetons dédiés | Persistant (droits 600), sauvegardé dans `tkcdn-state.zip` sur Dropbox |
 
 - **Contrôle avant upload** : le serveur vérifie l'espace pour la source et l'espace de travail avant d'accepter l'upload :
   - espace de travail : 2 segments estimés à 32 Mo + marge (max(64 Mo, 20 %)), soit environ **128 Mo** ;
@@ -730,7 +742,7 @@ Le worker télécharge la source complète dans son propre dossier de travail :
 | Le nom du worker s'affiche avec des guillemets | Copie littérale de `WORKER_NAME="Mon worker"` dans le champ Railway | Saisir `Mon worker` sans guillemets dans Railway. Dans un `.env`, les guillemets sont normaux. | — |
 | Les logs du worker sont vides ou incomplets | Mauvais service ouvert dans Railway, ou processus qui redémarre | Ouvrir les logs du **service worker** (pas du Dashboard) et vérifier l'heure et le redéploiement en cours | — |
 | Une mise à jour du dépôt interrompt un job worker | Le service worker redéploie automatiquement sur nouveau commit | C'est prévu : le job est remis en file à l'expiration du bail. Éviter les redéploiements en pleine conversion, ou désactiver le déploiement automatique du worker. | Log Dashboard : `[workers <id>] remis en file (...)` |
-| Après restauration du Dashboard, tous les workers reçoivent `401` | `data/workers.json` n'est pas dans la sauvegarde Dropbox | Recréer les workers dans **Workers** et mettre à jour `WORKER_TOKEN` sur chaque worker ; ou utiliser un `WORKER_TOKEN` partagé. | `Jeton refusé par le serveur (HTTP 401)...` |
+| Après restauration du Dashboard, tous les workers reçoivent `401` | `data/workers.json` absent localement et non restauré : Dropbox non configuré, ancienne sauvegarde `tkcdn-state.zip` sans `workers.json`, ou fichier `workers.json` local vide | Vérifier que Dropbox est configuré et que `/tk-cdn/tkcdn-state.zip` contient `workers.json` (journal : `[dropbox] configuration des workers restaurée depuis tkcdn-state.zip`). Lancer une sauvegarde manuelle (`POST /api/dropbox/backup`) après avoir recréé les workers, ou cliquer **Récupérer depuis Dropbox**. En dernier recours, recréer les workers dans **Workers** et mettre à jour `WORKER_TOKEN` sur chaque worker. | `Jeton refusé par le serveur (HTTP 401)...` |
 
 ### Où regarder les journaux
 
@@ -756,6 +768,7 @@ Coche chaque ligne avant de considérer l'installation terminée.
 - [ ] `ADMIN_USER` / `ADMIN_PASSWORD` sont solides et ne sont **pas** sur le worker.
 - [ ] Si un `WORKER_TOKEN` partagé est utilisé : il fait au moins 24 caractères (idéalement 32 octets aléatoires) et aucun avertissement de jeton court n'apparaît au démarrage.
 - [ ] Le port brut du Dashboard n'est pas exposé hors du proxy HTTPS Railway.
+- [ ] Si Dropbox est configuré : `/tk-cdn/tkcdn-state.zip` contient `workers.json` (empreintes seulement) après création ou modification d'un worker, et un redémarrage sans `workers.json` local le restaure automatiquement.
 
 ### Worker(s)
 
