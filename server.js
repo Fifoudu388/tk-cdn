@@ -87,6 +87,7 @@ import {
 } from "./lib/media.js";
 import { rewritePlaylist, validateWorkerPlaylist } from "./lib/playlist.js";
 import { renderPublicFolderError, renderPublicFolderPage } from "./lib/public-folder.js";
+import { openRemoteMedia, RemoteMediaError } from "./lib/remote-media.js";
 import {
   enqueueJobFromStream,
   finalizeWorkerJob,
@@ -627,7 +628,7 @@ app.use((req, res, next) => {
     req.user = user;
     return next();
   }
-  if (req.path.startsWith("/api/") || req.path === "/upload") {
+  if (req.path.startsWith("/api/") || req.path === "/upload" || req.path === "/upload-url") {
     return res.status(401).json({ error: "Connexion requise." });
   }
   if (req.path.startsWith("/hls/") || req.path.startsWith("/key/")) {
@@ -2424,6 +2425,67 @@ app.post("/upload", requireTiktok, upload.single("video"), async (req, res) => {
   }
   res.status(202).json({ jobId: req.file.jobId });
 });
+
+// Ajout d'un média par lien : le serveur télécharge le lien (avec Referer et
+// Origin optionnels), puis le flux suit le pipeline habituel.
+app.post(
+  "/upload-url",
+  requireTiktok,
+  express.json({ limit: "32kb" }),
+  async (req, res) => {
+    const rawUrl = typeof req.body?.url === "string" ? req.body.url : "";
+    const requested = Math.round(Number(req.body?.seg ?? req.query.seg) || 6);
+    const seg = Math.max(2, Math.min(10, requested));
+    const requestedId =
+      typeof req.body?.id === "string"
+        ? req.body.id
+        : typeof req.query.id === "string"
+          ? req.query.id
+          : null;
+    let remote;
+    try {
+      remote = await openRemoteMedia(rawUrl, {
+        referer: req.body?.referer,
+        origin: req.body?.origin,
+      });
+    } catch (err) {
+      if (err instanceof RemoteMediaError) {
+        return res.status(err.statusCode).json({ error: err.message });
+      }
+      throw err;
+    }
+    const meta = {
+      name: remote.name,
+      size: remote.size,
+      owner: req.user?.username || null,
+    };
+    try {
+      const startPipeline = isDistributedMode()
+        ? enqueueJobFromStream
+        : startJobFromStream;
+      const { job, uploadDone } = await startPipeline(
+        remote.stream,
+        seg,
+        meta,
+        requestedId
+      );
+      await uploadDone;
+      res.status(202).json({ jobId: job.id });
+    } catch (err) {
+      try {
+        remote.stream.destroy();
+      } catch {}
+      const status = Number.isFinite(err?.statusCode)
+        ? err.statusCode
+        : err?.code === "ENOSPC"
+          ? 507
+          : 502;
+      res
+        .status(status)
+        .json({ error: err?.userMessage || err?.message || "Téléchargement du lien impossible." });
+    }
+  }
+);
 
 app.get("/api/jobs/:id", (req, res) => {
   const job = getJob(req.params.id);

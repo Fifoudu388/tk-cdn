@@ -147,6 +147,48 @@
             <span class="dropzone-hint" id="dropHint">ou clique pour parcourir · MP4, MOV, WebM · jusqu'à 4 Go</span>
           </label>
 
+          <div class="remote-upload">
+            <label class="field">
+              <span class="field-label">Ou un lien vers une vidéo (MP4, M3U8, …)</span>
+              <span class="field-input remote-input">
+                <input
+                  id="mediaUrlInput"
+                  name="mediaUrl"
+                  type="url"
+                  inputmode="url"
+                  autocomplete="off"
+                  placeholder="https://exemple.com/video.mp4"
+                />
+              </span>
+            </label>
+            <div class="remote-options">
+              <label class="field">
+                <span class="field-label">Referer (optionnel)</span>
+                <span class="field-input remote-input">
+                  <input
+                    id="mediaRefererInput"
+                    name="referer"
+                    type="text"
+                    autocomplete="off"
+                    placeholder="https://exemple.com/page"
+                  />
+                </span>
+              </label>
+              <label class="field">
+                <span class="field-label">Origin (optionnel)</span>
+                <span class="field-input remote-input">
+                  <input
+                    id="mediaOriginInput"
+                    name="origin"
+                    type="text"
+                    autocomplete="off"
+                    placeholder="https://exemple.com"
+                  />
+                </span>
+              </label>
+            </div>
+          </div>
+
           <div class="form-row">
             <label class="field">
               <span class="field-label">Durée des segments</span>
@@ -160,7 +202,7 @@
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14m0 0-5-5m5 5-5 5" /></svg>
             </button>
           </div>
-          <p class="hint">Chaque segment devient une image PNG envoyée dans ta bibliothèque TikTok Business.</p>
+          <p class="hint">Chaque segment devient une image PNG envoyée dans ta bibliothèque TikTok Business. Pour un lien, le serveur le télécharge d'abord : ajoute un Referer et un Origin si le site source les demande.</p>
           <p id="uploadError" class="callout error" hidden></p>
         </form>
 

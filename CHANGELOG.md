@@ -2,6 +2,16 @@
 
 ## Non publié — 19 décembre 2026
 
+### Ajouter un média par lien (Referer et Origin optionnels)
+
+- L'onglet **Convertir** accepte maintenant un lien HTTP(S) à la place d'un fichier : champ **Ou un lien vers une vidéo (MP4, M3U8, …)** et deux champs optionnels **Referer** et **Origin** pour les sites qui répondent `403` sans ces en-têtes.
+- Nouvelle route `POST /upload-url` (session requise, `202` avec `{ "jobId" }`) : le serveur télécharge le lien (redirections suivies, en-têtes `Referer` et `Origin` transmis), puis le média passe dans le pipeline habituel (`startJobFromStream` en conversion directe, `enqueueJobFromStream` en file distribuée), avec le même stockage `outputs/<id>/`, les mêmes envois TikTok et Dropbox et la même progression dans Status et Contenus.
+- Formats acceptés : fichier vidéo direct (MP4, MOV, WebM…) et playlist HLS `.m3u8` non chiffrée (variante de meilleure qualité choisie, segments et éventuel segment d'initialisation téléchargés à la suite avec les mêmes en-têtes ; playlist maître et relative URLs gérées). Limite de 4 Go.
+- Erreurs claires : lien absent ou invalide (`400`), lien source en `403` (message qui invite à ajouter un Referer ou un Origin), `404`/`410`, `401`, délai dépassé, page HTML au lieu d'une vidéo, playlist M3U8 chiffrée ou invalide (`502`/`413`).
+- Nouveau module `lib/remote-media.js` ; interface `public/index.html`, `public/js/app.js` et `public/style.css` mises à jour.
+- Tests d'intégration ajoutés : `401` sans session, lien non HTTP et lien invalide (`400`), `404` et `403` sans en-têtes avec message clair, refus d'une page HTML, téléchargement MP4 avec Referer et Origin puis conversion complète, redirection suivie, playlist M3U8 avec en-têtes transmis aux segments, présence dans Médias et Contenus, champs et envoi côté interface.
+- `README.md` mis à jour (section « Ajouter une vidéo par lien »).
+
 ### Ordre de priorité des workers (worker préféré)
 
 - Nouvel ordre de priorité persisté dans `<DATA_DIR>/data/workers.json` (champ `priority`, inclus dans la sauvegarde Dropbox et restauré au démarrage). Par défaut, les workers dédiés sont classés dans leur ordre de création, puis les workers à jeton partagé. Un worker révoqué est retiré de l'ordre ; le serveur principal n'entre jamais dans l'ordre.

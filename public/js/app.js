@@ -12,6 +12,9 @@ const playerLink = document.getElementById("playerLink");
 const playerFrame = document.getElementById("playerFrame");
 
 const videoInput = document.getElementById("videoInput");
+const mediaUrlInput = document.getElementById("mediaUrlInput");
+const mediaRefererInput = document.getElementById("mediaRefererInput");
+const mediaOriginInput = document.getElementById("mediaOriginInput");
 const segInput = document.getElementById("segInput");
 const dropzone = document.getElementById("dropzone");
 const dropTitle = document.getElementById("dropTitle");
@@ -166,6 +169,37 @@ function showUploadError(message) {
   uploadError.hidden = !message;
 }
 
+function remoteUrlProblem(value) {
+  if (!value) return null;
+  if (value.length > 2048) return "Le lien est trop long (2048 caractères maximum).";
+  let parsed;
+  try {
+    parsed = new URL(value);
+  } catch {
+    return "Le lien n'est pas valide. Il doit commencer par http:// ou https://.";
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    return "Seuls les liens http:// et https:// sont acceptés.";
+  }
+  return null;
+}
+
+function remoteDisplayName(value) {
+  try {
+    const parsed = new URL(value);
+    const raw = parsed.pathname.split("/").filter(Boolean).pop() || "";
+    let name = raw;
+    try {
+      name = decodeURIComponent(raw);
+    } catch {}
+    return name || parsed.hostname || "Vidéo distante";
+  } catch {
+    return "Vidéo distante";
+  }
+}
+
+mediaUrlInput?.addEventListener("input", () => showUploadError(""));
+
 function updateFileInfo() {
   const file = videoInput.files?.[0];
   showUploadError("");
@@ -267,6 +301,25 @@ function resetSteps() {
   }
 }
 
+async function uploadRemoteMedia({ url, referer, origin, seg, jobId }) {
+  const res = await fetch("/upload-url", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      id: jobId,
+      seg,
+      url,
+      referer: referer || "",
+      origin: origin || "",
+    }),
+  });
+  const payload = await res.json().catch(() => null);
+  if (!res.ok || !payload?.jobId) {
+    throw new Error(payload?.error || `Erreur HTTP ${res.status}.`);
+  }
+  return payload;
+}
+
 function uploadVideo(file, seg, jobId, onProgress) {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
@@ -310,8 +363,14 @@ form.addEventListener("submit", async (event) => {
   event.preventDefault();
   if (!configured) return;
 
+  const remoteUrl = mediaUrlInput?.value.trim() || "";
+  const remoteProblem = remoteUrlProblem(remoteUrl);
+  if (remoteProblem) {
+    showUploadError(remoteProblem);
+    return;
+  }
   const file = videoInput.files?.[0];
-  const problem = fileProblem(file);
+  const problem = remoteUrl ? null : fileProblem(file);
   if (problem) {
     showUploadError(problem);
     return;
@@ -327,35 +386,46 @@ form.addEventListener("submit", async (event) => {
   resultCard.hidden = true;
   progressCard.hidden = false;
   resetSteps();
-  progressDetail.textContent = "Envoi de la vidéo…";
+  progressDetail.textContent = remoteUrl ? "Téléchargement du lien…" : "Envoi de la vidéo…";
   setProgress(1);
   submitBtn.disabled = true;
   progressCard.scrollIntoView({ behavior: "smooth", block: "nearest" });
 
   const uploadEntry = {
     id: jobId,
-    name: file.name,
-    size: file.size,
+    name: remoteUrl ? remoteDisplayName(remoteUrl) : file.name,
+    size: remoteUrl ? 0 : file.size,
     loaded: 0,
-    total: file.size,
+    total: remoteUrl ? 0 : file.size,
     startedAt: Date.now(),
     updatedAt: Date.now(),
   };
   let lastPublish = 0;
 
   try {
-    const payload = await uploadVideo(file, seg, jobId, (loaded, total) => {
-      const ratio = total > 0 ? Math.min(1, loaded / total) : 0;
-      if (token === trackToken) {
-        progressDetail.textContent = `Envoi de la vidéo… ${Math.round(ratio * 100)} %`;
-        setProgress(1 + ratio * 9);
-      }
-      const now = Date.now();
-      if (now - lastPublish > 250 || loaded >= total) {
-        lastPublish = now;
-        publishUpload({ ...uploadEntry, loaded, total, updatedAt: now });
-      }
-    });
+    let payload;
+    if (remoteUrl) {
+      payload = await uploadRemoteMedia({
+        url: remoteUrl,
+        referer: mediaRefererInput?.value.trim() || "",
+        origin: mediaOriginInput?.value.trim() || "",
+        seg,
+        jobId,
+      });
+    } else {
+      payload = await uploadVideo(file, seg, jobId, (loaded, total) => {
+        const ratio = total > 0 ? Math.min(1, loaded / total) : 0;
+        if (token === trackToken) {
+          progressDetail.textContent = `Envoi de la vidéo… ${Math.round(ratio * 100)} %`;
+          setProgress(1 + ratio * 9);
+        }
+        const now = Date.now();
+        if (now - lastPublish > 250 || loaded >= total) {
+          lastPublish = now;
+          publishUpload({ ...uploadEntry, loaded, total, updatedAt: now });
+        }
+      });
+    }
     clearUpload(jobId);
     if (token !== trackToken) return;
 
@@ -367,7 +437,9 @@ form.addEventListener("submit", async (event) => {
     clearUpload(jobId);
     window.TkStatus?.refresh?.();
     if (token !== trackToken) return;
-    showError(err.message || "L'envoi a échoué.");
+    showError(
+      err.message || (remoteUrl ? "Le téléchargement du lien a échoué." : "L'envoi a échoué.")
+    );
   } finally {
     if (token === trackToken) submitBtn.disabled = false;
   }

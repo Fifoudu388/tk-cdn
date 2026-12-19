@@ -4,6 +4,7 @@
 // disparue de TikTok. TikTok et Dropbox sont simulés par mock-server.mjs.
 import crypto from "node:crypto";
 import fs from "node:fs";
+import http from "node:http";
 import path from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 import { createZip, readZip } from "../../lib/archive.js";
@@ -559,6 +560,7 @@ let server8 = null;
 let server9 = null;
 let server10 = null;
 let server12 = null;
+let remoteSourceServer = null;
 let worker5 = null;
 let worker7 = null;
 let worker8 = null;
@@ -3862,6 +3864,233 @@ try {
     "Worker révoqué retiré de l'ordre de priorité (workers.json nettoyé)"
   );
 
+  console.log("7l. Ajout d'un média par lien (MP4, M3U8, Referer et Origin)");
+  server1 = await startServer(DIR1, 3311);
+  eq(
+    (await admin1.login(ADMIN_USER, ADMIN_PASS)).status,
+    200,
+    "Reconnexion admin sur le serveur 1 pour le test par lien"
+  );
+  await mockConfig({
+    tiktokUploadFail: false,
+    tiktokListFail: false,
+    tiktokDeleteFail: false,
+    dropboxFail: false,
+    dropboxListFail: false,
+    cdnFail: false,
+  });
+  const REMOTE_PORT = 4598;
+  const remoteHlsDir = path.join(FULL_DIR, "remote-hls");
+  fs.mkdirSync(remoteHlsDir, { recursive: true });
+  const remoteHlsFf = spawnSync(
+    FFMPEG,
+    [
+      "-y", "-v", "error",
+      "-i", samplePath,
+      "-c", "copy",
+      "-hls_time", "1",
+      "-hls_playlist_type", "vod",
+      "-hls_segment_type", "fmp4",
+      "-hls_fmp4_init_filename", "init.mp4",
+      "-hls_segment_filename", path.join(remoteHlsDir, "seg_%03d.m4s"),
+      path.join(remoteHlsDir, "index.m3u8"),
+    ],
+    { encoding: "utf8" }
+  );
+  check(
+    remoteHlsFf.status === 0 && fs.existsSync(path.join(remoteHlsDir, "index.m3u8")),
+    "Playlist HLS de test générée par FFmpeg"
+  );
+  const remoteVideoBytes = fs.readFileSync(samplePath);
+  const remoteRequiredReferer = "https://source.example/watch";
+  const remoteRequiredOrigin = "https://source.example";
+  remoteSourceServer = http.createServer((req, res) => {
+    const remoteUrl = new URL(req.url, `http://127.0.0.1:${REMOTE_PORT}`);
+    const remotePath = remoteUrl.pathname;
+    const remoteHeadersOk =
+      req.headers.referer === remoteRequiredReferer && req.headers.origin === remoteRequiredOrigin;
+    const sendRemoteText = (status, body) => {
+      const bytes = Buffer.from(String(body));
+      res.writeHead(status, { "Content-Type": "text/plain", "Content-Length": bytes.length });
+      res.end(bytes);
+    };
+    if (remotePath === "/video.mp4") {
+      if (!remoteHeadersOk) return sendRemoteText(403, "forbidden");
+      res.writeHead(200, {
+        "Content-Type": "video/mp4",
+        "Content-Length": remoteVideoBytes.length,
+        "Content-Disposition": 'attachment; filename="source-video.mp4"',
+      });
+      return res.end(remoteVideoBytes);
+    }
+    if (remotePath === "/redirect.mp4") {
+      res.writeHead(302, { Location: "/video.mp4" });
+      return res.end();
+    }
+    if (remotePath === "/missing.mp4") return sendRemoteText(404, "not found");
+    if (remotePath === "/page") {
+      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+      return res.end("<html><body>pas une vidéo</body></html>");
+    }
+    if (remotePath === "/hls/index.m3u8") {
+      if (!remoteHeadersOk) return sendRemoteText(403, "forbidden");
+      const playlist = fs.readFileSync(path.join(remoteHlsDir, "index.m3u8"));
+      res.writeHead(200, {
+        "Content-Type": "application/vnd.apple.mpegurl",
+        "Content-Length": playlist.length,
+      });
+      return res.end(playlist);
+    }
+    if (remotePath.startsWith("/hls/") && /\.(ts|m4s|mp4)$/.test(remotePath)) {
+      if (!remoteHeadersOk) return sendRemoteText(403, "forbidden");
+      const remoteFile = path.join(remoteHlsDir, path.basename(remotePath));
+      if (!fs.existsSync(remoteFile)) return sendRemoteText(404, "not found");
+      const bytes = fs.readFileSync(remoteFile);
+      res.writeHead(200, {
+        "Content-Type": remotePath.endsWith(".ts") ? "video/mp2t" : "video/mp4",
+        "Content-Length": bytes.length,
+      });
+      return res.end(bytes);
+    }
+    return sendRemoteText(404, "not found");
+  });
+  await new Promise((resolve) => remoteSourceServer.listen(REMOTE_PORT, "127.0.0.1", resolve));
+  const remoteBase = `http://127.0.0.1:${REMOTE_PORT}`;
+
+  const remoteAnon = makeClient(server1.base);
+  let remoteRes = await remoteAnon.request("POST", "/upload-url", {
+    json: { url: `${remoteBase}/video.mp4` },
+  });
+  eq(remoteRes.status, 401, "POST /upload-url sans session refusé (401)");
+  remoteRes = await admin1.request("POST", "/upload-url", {
+    json: { url: "ftp://source.example/video.mp4" },
+  });
+  check(
+    remoteRes.status === 400 && /http/i.test(remoteRes.data?.error || ""),
+    "Lien non HTTP refusé avec un message clair (400)"
+  );
+  remoteRes = await admin1.request("POST", "/upload-url", { json: { url: "pas-un-lien" } });
+  check(
+    remoteRes.status === 400 && /lien/i.test(remoteRes.data?.error || ""),
+    "Lien invalide refusé avec un message clair (400)"
+  );
+  remoteRes = await admin1.request("POST", "/upload-url", {
+    json: { url: `${remoteBase}/missing.mp4` },
+  });
+  check(
+    remoteRes.status === 502 && /404/.test(remoteRes.data?.error || ""),
+    "Lien introuvable : erreur claire avec le code HTTP 404"
+  );
+  remoteRes = await admin1.request("POST", "/upload-url", {
+    json: { url: `${remoteBase}/video.mp4` },
+  });
+  check(
+    remoteRes.status === 502 &&
+      /403/.test(remoteRes.data?.error || "") &&
+      /Referer/i.test(remoteRes.data?.error || "") &&
+      /Origin/.test(remoteRes.data?.error || ""),
+    "Lien refusé (403) : erreur claire qui mentionne Referer et Origin"
+  );
+  remoteRes = await admin1.request("POST", "/upload-url", {
+    json: {
+      url: `${remoteBase}/page`,
+      referer: remoteRequiredReferer,
+      origin: remoteRequiredOrigin,
+    },
+  });
+  check(
+    remoteRes.status === 502 && /HTML/i.test(remoteRes.data?.error || ""),
+    "Page HTML refusée avec une erreur claire"
+  );
+
+  const remoteVideoId = crypto.randomUUID();
+  remoteRes = await admin1.request("POST", "/upload-url", {
+    json: {
+      id: remoteVideoId,
+      seg: 2,
+      url: `${remoteBase}/video.mp4`,
+      referer: remoteRequiredReferer,
+      origin: remoteRequiredOrigin,
+    },
+  });
+  check(
+    remoteRes.status === 202 && remoteRes.data?.jobId === remoteVideoId,
+    "Téléchargement par lien accepté (HTTP 202) avec Referer et Origin"
+  );
+  const remoteVideoJob = await waitJob(admin1, remoteVideoId);
+  check(
+    remoteVideoJob.status === "done" && remoteVideoJob.segmentsTotal >= 1,
+    "Vidéo MP4 téléchargée par lien convertie comme un envoi habituel"
+  );
+  check(
+    remoteVideoJob.name === "source-video.mp4",
+    "Nom du fichier repris depuis le lien source"
+  );
+
+  const remoteRedirectId = crypto.randomUUID();
+  remoteRes = await admin1.request("POST", "/upload-url", {
+    json: {
+      id: remoteRedirectId,
+      seg: 2,
+      url: `${remoteBase}/redirect.mp4`,
+      referer: remoteRequiredReferer,
+      origin: remoteRequiredOrigin,
+    },
+  });
+  check(
+    remoteRes.status === 202 && remoteRes.data?.jobId === remoteRedirectId,
+    "Redirection du lien suivie pour le téléchargement"
+  );
+  const remoteRedirectJob = await waitJob(admin1, remoteRedirectId);
+  eq(remoteRedirectJob.status, "done", "Vidéo derrière une redirection convertie");
+
+  const remoteHlsId = crypto.randomUUID();
+  remoteRes = await admin1.request("POST", "/upload-url", {
+    json: {
+      id: remoteHlsId,
+      seg: 2,
+      url: `${remoteBase}/hls/index.m3u8`,
+      referer: remoteRequiredReferer,
+      origin: remoteRequiredOrigin,
+    },
+  });
+  check(
+    remoteRes.status === 202 && remoteRes.data?.jobId === remoteHlsId,
+    "Playlist M3U8 acceptée avec Referer et Origin (HTTP 202)"
+  );
+  const remoteHlsJob = await waitJob(admin1, remoteHlsId);
+  check(
+    remoteHlsJob.status === "done" && remoteHlsJob.segmentsTotal >= 1,
+    "Playlist M3U8 téléchargée puis convertie comme un envoi habituel"
+  );
+
+  const remoteMediaRes = await admin1.request("GET", "/api/media");
+  const remoteMediaIds = new Set((remoteMediaRes.data?.items || []).map((item) => item.id));
+  check(
+    [remoteVideoId, remoteRedirectId, remoteHlsId].every((id) => remoteMediaIds.has(id)),
+    "Les médias ajoutés par lien suivent le stockage et l'interface habituels"
+  );
+  const remoteContentsRes = await admin1.request("GET", "/api/contents");
+  check(
+    (remoteContentsRes.data?.contents || []).some(
+      (content) => content.id === remoteVideoId && content.status === "done"
+    ),
+    "Le média ajouté par lien apparaît prêt dans Contenus"
+  );
+
+  const remoteIndexHtml = fs.readFileSync(path.join(ROOT, "public", "index.html"), "utf8");
+  const remoteAppJs = fs.readFileSync(path.join(ROOT, "public", "js", "app.js"), "utf8");
+  check(
+    remoteIndexHtml.includes('id="mediaUrlInput"') &&
+      remoteIndexHtml.includes('id="mediaRefererInput"') &&
+      remoteIndexHtml.includes('id="mediaOriginInput"'),
+    "Formulaire Convertir : champs lien, Referer et Origin présents"
+  );
+  check(
+    /\/upload-url/.test(remoteAppJs) && /referer/i.test(remoteAppJs) && /origin/i.test(remoteAppJs),
+    "Interface : le lien, le Referer et l'Origin sont envoyés à /upload-url"
+  );
+
   console.log("8. Vérification finale des journaux et du stockage local");
   const allLogs = [...mongooseLogs(mock.logs), ...serverLogs].join("\n");
   check(!allLogs.includes(ADMIN_PASS) && !allLogs.includes(BOB_PASS), "Aucun mot de passe en clair dans les journaux");
@@ -3920,6 +4149,10 @@ try {
   await stopServer(server9);
   await stopServer(server10);
   await stopServer(server12);
+  if (remoteSourceServer) {
+    remoteSourceServer.close();
+    remoteSourceServer.closeAllConnections?.();
+  }
   try {
     mock.child.kill("SIGTERM");
   } catch {
