@@ -514,6 +514,58 @@ const PUBLIC_STATIC_PATHS = new Set([
   "/vendor/hls.min.js",
 ]);
 
+// ---------- CORS du player public (sites externes autorisés) ----------
+
+// Seules les routes publiques du player acceptent l'origine d'un autre site
+// (liste CORS_ORIGINS, https://alpha-visionary.xo.je par défaut). L'origine
+// est renvoyée telle quelle quand elle est autorisée, jamais « * » : ces
+// routes manipulent un jeton de lecture éphémère. Les routes privées
+// (/api/media, /api/contents, /api/jobs, /api/status, /hls, /key) restent
+// sans CORS et sans changement. Le préflight OPTIONS est traité ici, avant le
+// contrôle de session : il ne demande jamais d'authentification.
+const CORS_PUBLIC_PLAYER_PATHS = new Set([
+  "/player.html",
+  "/style.css",
+  "/sw.js",
+  "/js/player.js",
+  "/js/png-payload.js",
+  "/vendor/hls.min.js",
+]);
+const CORS_ORIGINS = new Set(config.corsOrigins);
+const CORS_ALLOWED_METHODS = "GET, OPTIONS";
+const CORS_ALLOWED_HEADERS =
+  "Accept, Cache-Control, Content-Type, If-Modified-Since, If-None-Match, Pragma, Range";
+const CORS_EXPOSED_HEADERS =
+  "Accept-Ranges, Cache-Control, Content-Length, Content-Range, Content-Type, Pragma";
+
+function isPublicPlayerCorsPath(pathname) {
+  return (
+    CORS_PUBLIC_PLAYER_PATHS.has(pathname) || pathname.startsWith("/api/public/player/")
+  );
+}
+
+app.use((req, res, next) => {
+  if (!isPublicPlayerCorsPath(req.path)) return next();
+  res.vary("Origin");
+  const origin = typeof req.headers.origin === "string" ? req.headers.origin.trim() : "";
+  const allowed = Boolean(origin) && CORS_ORIGINS.has(origin);
+  if (req.method === "OPTIONS") {
+    res.setHeader("Cache-Control", "no-store");
+    if (!origin) return res.status(204).end();
+    if (!allowed) return res.status(403).end();
+    res.setHeader("Access-Control-Allow-Origin", origin);
+    res.setHeader("Access-Control-Allow-Methods", CORS_ALLOWED_METHODS);
+    res.setHeader("Access-Control-Allow-Headers", CORS_ALLOWED_HEADERS);
+    res.setHeader("Access-Control-Max-Age", "600");
+    return res.status(204).end();
+  }
+  if (allowed) {
+    res.setHeader("Access-Control-Allow-Origin", origin);
+    res.setHeader("Access-Control-Expose-Headers", CORS_EXPOSED_HEADERS);
+  }
+  next();
+});
+
 app.use((req, res, next) => {
   if (req.method === "GET" && PUBLIC_STATIC_PATHS.has(req.path)) return next();
   if (req.method === "GET" && req.path === "/login.html") return res.redirect(302, "/login");
@@ -3013,6 +3065,11 @@ await startWorkerManager({ runLocalJob: runQueuedLocalJob }).catch((err) => {
 
 app.listen(config.port, config.host, () => {
   console.log(`Serveur démarré sur http://${config.host}:${config.port} (données : ${config.dataDir})`);
+  console.log(
+    config.corsOrigins.length > 0
+      ? `CORS du player public autorisé pour : ${config.corsOrigins.join(", ")}`
+      : "CORS du player public : aucune origine autorisée (CORS_ORIGINS vide ou invalide)."
+  );
   if (config.workers.distributedSetting === "on") {
     console.log(
       `File distribuée active (WORKER_DISTRIBUTED=on), worker local ${config.workers.localEnabled ? "activé" : "désactivé"}.`

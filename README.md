@@ -83,6 +83,49 @@ La page publique d'un dossier permet de partager des vidéos avec des personnes 
 - Réinitialiser puis désactiver le partage : l'ancien lien doit répondre 404 et une lecture déjà ouverte depuis ce partage doit être refusée (403).
 - Après une sauvegarde/restauration Dropbox (`Récupérer depuis Dropbox`), vérifier que le même lien de dossier fonctionne et que le badge **Partagé** est toujours présent.
 
+## Lire un média depuis Visionary (CORS et Cloudflare)
+
+Visionary (`https://alpha-visionary.xo.je`) lit un média tk-cdn dans son propre lecteur : il ouvre le lien public `https://tk.visionary.qzz.io/player.html?job=<id>&t=<jeton>` dans le navigateur du visiteur, lit le jeton de lecture éphémère injecté dans la page (lié à l'IP du visiteur, 4 h), puis charge la playlist publique `/api/public/player/<id>/master.m3u8?t=<jeton>` et la clé `/api/public/player/<id>/key?t=<jeton>`. Les segments restent lus directement sur le CDN TikTok.
+
+### CORS (côté tk-cdn)
+
+- **Origines autorisées** : variable `CORS_ORIGINS` (liste séparée par des virgules). Par défaut : `https://alpha-visionary.xo.je`, `http://localhost:3000`, `http://127.0.0.1:3000`, `http://localhost:5173` et `http://127.0.0.1:5173`. Pour n'autoriser que Visionary en production : `CORS_ORIGINS=https://alpha-visionary.xo.je`. Une entrée `*` (ou contenant `*`) est ignorée ; le serveur ne renvoie jamais `Access-Control-Allow-Origin: *`.
+- **Routes concernées** (GET et préflight OPTIONS uniquement) : `/player.html`, `/api/public/player/<id>/master.m3u8`, `/api/public/player/<id>/key`, ainsi que les fichiers statiques publics du lecteur (`/style.css`, `/sw.js`, `/js/player.js`, `/js/png-payload.js`, `/vendor/hls.min.js`). La clé privée `/key/<id>` n'est pas concernée.
+- **Réponse** : si l'en-tête `Origin` est exactement dans la liste, `Access-Control-Allow-Origin` renvoie cette origine, avec `Vary: Origin` et `Access-Control-Expose-Headers` (type, longueur, cache, plage). Sinon, aucun en-tête CORS n'est ajouté : le navigateur bloque la lecture de la réponse.
+- **Préflight `OPTIONS`** : traité avant le contrôle de session, sans authentification. Origine autorisée : `204` avec `Access-Control-Allow-Methods: GET, OPTIONS`, `Access-Control-Allow-Headers` (`Accept`, `Cache-Control`, `Content-Type`, `If-Modified-Since`, `If-None-Match`, `Pragma`, `Range`) et `Access-Control-Max-Age: 600`. Origine inconnue : `403` sans en-tête CORS.
+- **Protection inchangée** : le jeton éphémère reste lié au média et à l'IP du visiteur (`403` depuis une autre IP), TTL 4 h (`410` expiré), jeton stable du lien de partage refusé (`403`). `/api/media`, `/api/contents`, `/api/jobs`, `/api/status`, `/hls/<id>` et `/key/<id>` restent `401` sans session, sans en-tête CORS et avec un préflight `OPTIONS` refusé (`401`). Aucun cookie n'est utilisé par ces routes CORS publiques.
+
+### Cloudflare (défi sur `tk.visionary.qzz.io`)
+
+Quand le domaine est proxifié par Cloudflare (nuage orange), un challenge (règle WAF, Super Bot Fight Mode, Security Level…) peut répondre `403` ou une page HTML à la place de tk-cdn pour les requêtes `fetch`/`XHR` du navigateur. Le dépôt ne peut pas l'empêcher, car Cloudflare répond avant Railway. Réglage à faire dans le tableau de bord Cloudflare (zone contenant `tk.visionary.qzz.io`), sans changer le domaine ni le proxy :
+
+1. Ouvrir **Security rules** (ancien tableau de bord : **Security → WAF → Custom rules**) → **Create rule** → **Custom rules**.
+2. Nom : `Visionary - player public sans challenge`.
+3. **When incoming requests match** → **Edit expression** :
+   ```
+   (http.host eq "tk.visionary.qzz.io" and (http.request.uri.path eq "/player.html" or starts_with(http.request.uri.path, "/api/public/player/") or http.request.uri.path eq "/style.css" or http.request.uri.path eq "/sw.js" or http.request.uri.path eq "/js/player.js" or http.request.uri.path eq "/js/png-payload.js" or http.request.uri.path eq "/vendor/hls.min.js"))
+   ```
+4. **Then take action** → **Skip**. Cocher ce qui bloque aujourd'hui : au minimum **All managed rules**, **All Super Bot Fight Mode rules** et **Security Level** (ajouter **Browser Integrity Check** si le challenge persiste). Placer la règle **avant** toute règle personnalisée *Managed Challenge* (les règles personnalisées s'exécutent dans l'ordre).
+5. Déployer. Si un challenge venait d'une règle *Custom rules* `Managed Challenge` qui couvre tout le domaine, alternative : modifier son expression avec `and not (http.request.uri.path eq "/player.html" or starts_with(http.request.uri.path, "/api/public/player/"))`.
+6. **Bot Fight Mode** (offre Free, **Security → Bots**) ne peut pas être ignoré par une règle Skip (limite documentée par Cloudflare) : s'il est activé et qu'il challenge ces requêtes, le désactiver ou passer à Super Bot Fight Mode (qui, lui, peut être ignoré par la règle Skip).
+7. Ne pas créer de règle Cache « Cache Everything » ni de règle Transform qui ajoute `Access-Control-Allow-Origin` sur ces chemins : tk-cdn envoie déjà les en-têtes CORS et `Cache-Control: no-store` ; un en-tête CORS en double ferait échouer le navigateur.
+8. Vérifier dans **Security Events** que les requêtes vers `/api/public/player/...` ont l'action *Skip* (pas *Managed Challenge*), puis dans la console du navigateur sur `https://alpha-visionary.xo.je` :
+   ```js
+   const r = await fetch("https://tk.visionary.qzz.io/player.html?job=<id>&t=<jeton>", { mode: "cors" });
+   r.ok && r.headers.get("access-control-allow-origin");
+   ```
+   La playlist et la clé doivent se charger dans l'onglet Réseau, sans requête de segment vers `tk.visionary.qzz.io`.
+
+### Vérifier sur Railway
+
+- Redéployer le service Dashboard (les fichiers statiques et `server.js` ont changé). Si `CORS_ORIGINS` n'est pas défini, la liste par défaut inclut Visionary ; pour restreindre en production, ajouter `CORS_ORIGINS=https://alpha-visionary.xo.je`.
+- Depuis un terminal (le préflight doit répondre `204` et contenir `Access-Control-Allow-Origin: https://alpha-visionary.xo.je`, ou renvoyer le challenge Cloudflare tant que la règle Cloudflare n'est pas en place) :
+  ```bash
+  curl -i -X OPTIONS "https://tk.visionary.qzz.io/api/public/player/<id>/master.m3u8" \
+    -H "Origin: https://alpha-visionary.xo.je" -H "Access-Control-Request-Method: GET"
+  ```
+- Ouvrir le lien public d'un média prêt depuis Visionary : la lecture doit démarrer ; le jeton éphémère reste lié à l'IP du visiteur et les segments viennent du CDN TikTok.
+
 ## Workers FFmpeg (file distribuée)
 
 > **Guide complet de mise en place d'un worker : [WORKERS.md](WORKERS.md)** (schéma, toutes les variables, création du jeton, déploiement Railway et local Windows/Linux/macOS, FFmpeg, sécurité, vérifications, pannes et dépannage détaillé).

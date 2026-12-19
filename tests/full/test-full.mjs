@@ -763,6 +763,132 @@ try {
     "Jeton de la deuxième visite A fonctionnel"
   );
 
+  console.log("2b-2. CORS du player public (Visionary)");
+  const VISIONARY_ORIGIN = "https://alpha-visionary.xo.je";
+  const CORS_LOCAL_ORIGIN = "http://localhost:3000";
+  const UNKNOWN_ORIGIN = "https://evil.example";
+  const playlistUrlA = `/api/public/player/${idA}/master.m3u8?t=${encodeURIComponent(playA1.token)}`;
+  const keyUrlA = `/api/public/player/${idA}/key?t=${encodeURIComponent(playA1.token)}`;
+  const playerPageUrlA = `/player.html?job=${idA}&t=${encodeURIComponent(tokenA)}`;
+  const withOrigin = (origin, headers = {}) => ({ headers: { Origin: origin, ...headers } });
+
+  const corsPage = await anon.request("GET", playerPageUrlA, withOrigin(VISIONARY_ORIGIN));
+  check(
+    corsPage.status === 200 &&
+      corsPage.headers.get("access-control-allow-origin") === VISIONARY_ORIGIN &&
+      String(corsPage.headers.get("vary") || "")
+        .toLowerCase()
+        .split(",")
+        .map((value) => value.trim())
+        .includes("origin"),
+    "CORS : page du player autorisée pour Visionary (origine exacte, Vary: Origin)"
+  );
+  const corsPlaylist = await anon.request("GET", playlistUrlA, withOrigin(VISIONARY_ORIGIN));
+  check(
+    corsPlaylist.status === 200 &&
+      corsPlaylist.headers.get("access-control-allow-origin") === VISIONARY_ORIGIN,
+    "CORS : playlist publique autorisée pour Visionary"
+  );
+  const corsKey = await anon.request("GET", keyUrlA, withOrigin(VISIONARY_ORIGIN));
+  check(
+    corsKey.status === 200 && corsKey.headers.get("access-control-allow-origin") === VISIONARY_ORIGIN,
+    "CORS : clé AES publique autorisée pour Visionary"
+  );
+  const corsLocal = await anon.request("GET", playlistUrlA, withOrigin(CORS_LOCAL_ORIGIN));
+  check(
+    corsLocal.status === 200 && corsLocal.headers.get("access-control-allow-origin") === CORS_LOCAL_ORIGIN,
+    "CORS : origine locale autorisée par défaut"
+  );
+  const corsUnknown = await anon.request("GET", playlistUrlA, withOrigin(UNKNOWN_ORIGIN));
+  check(
+    corsUnknown.status === 200 && !corsUnknown.headers.get("access-control-allow-origin"),
+    "CORS : origine inconnue refusée (aucun en-tête Access-Control-Allow-Origin)"
+  );
+  for (const [label, target] of [
+    ["page du player", playerPageUrlA],
+    ["playlist publique", playlistUrlA],
+    ["clé AES publique", keyUrlA],
+  ]) {
+    const preflight = await anon.request(
+      "OPTIONS",
+      target,
+      withOrigin(VISIONARY_ORIGIN, {
+        "Access-Control-Request-Method": "GET",
+        "Access-Control-Request-Headers": "range",
+      })
+    );
+    const allowOrigin = preflight.headers.get("access-control-allow-origin") || "";
+    check(
+      preflight.status === 204 &&
+        allowOrigin === VISIONARY_ORIGIN &&
+        !allowOrigin.includes("*") &&
+        /(^|,\s*)GET(\s*,|$)/.test(preflight.headers.get("access-control-allow-methods") || "") &&
+        /range/i.test(preflight.headers.get("access-control-allow-headers") || ""),
+      `CORS : préflight OPTIONS ${label} accepté sans session (204)`
+    );
+  }
+  const preflightUnknown = await anon.request(
+    "OPTIONS",
+    playlistUrlA,
+    withOrigin(UNKNOWN_ORIGIN, { "Access-Control-Request-Method": "GET" })
+  );
+  check(
+    preflightUnknown.status === 403 && !preflightUnknown.headers.get("access-control-allow-origin"),
+    "CORS : préflight OPTIONS d'une origine inconnue refusé (403, sans en-tête CORS)"
+  );
+  const corsOtherIp = await anonOtherIp.request("GET", playlistUrlA, withOrigin(VISIONARY_ORIGIN));
+  check(
+    corsOtherIp.status === 403 && /IP/i.test(String(corsOtherIp.data)),
+    "CORS : jeton de lecture toujours lié à l'IP (403 depuis une autre IP malgré l'origine autorisée)"
+  );
+  const corsOtherIpKey = await anonOtherIp.request("GET", keyUrlA, withOrigin(VISIONARY_ORIGIN));
+  check(
+    corsOtherIpKey.status === 403,
+    "CORS : clé AES toujours liée à l'IP (403 depuis une autre IP)"
+  );
+  const corsPrivateMedia = await anon.request("GET", "/api/media", withOrigin(VISIONARY_ORIGIN));
+  check(
+    corsPrivateMedia.status === 401 && !corsPrivateMedia.headers.get("access-control-allow-origin"),
+    "CORS : /api/media reste privé (401) et sans en-tête CORS"
+  );
+  const corsPrivateHls = await anon.request("GET", `/hls/${idA}/master.m3u8`, withOrigin(VISIONARY_ORIGIN));
+  check(
+    corsPrivateHls.status === 401 && !corsPrivateHls.headers.get("access-control-allow-origin"),
+    "CORS : /hls/<id> reste privé (401) et sans en-tête CORS"
+  );
+  const corsPrivateKey = await anon.request(
+    "GET",
+    `/key/${idA}?k=${encodeURIComponent(playA1.token)}`,
+    withOrigin(VISIONARY_ORIGIN)
+  );
+  check(
+    corsPrivateKey.status === 401 && !corsPrivateKey.headers.get("access-control-allow-origin"),
+    "CORS : /key/<id> reste privé (401) et sans en-tête CORS"
+  );
+  const corsPrivatePreflight = await anon.request(
+    "OPTIONS",
+    "/api/media",
+    withOrigin(VISIONARY_ORIGIN, { "Access-Control-Request-Method": "GET" })
+  );
+  check(
+    corsPrivatePreflight.status === 401 && !corsPrivatePreflight.headers.get("access-control-allow-origin"),
+    "CORS : préflight OPTIONS sur /api/media reste refusé (401)"
+  );
+  const wildcardProbe = spawnSync(
+    process.execPath,
+    [
+      "--input-type=module",
+      "-e",
+      "import { pathToFileURL } from 'node:url'; const { config } = await import(pathToFileURL(process.cwd() + '/lib/config.js').href); console.log(JSON.stringify(config.corsOrigins));",
+    ],
+    { cwd: ROOT, env: { ...process.env, CORS_ORIGINS: "*" }, encoding: "utf8" }
+  );
+  const wildcardOrigins = wildcardProbe.status === 0 ? JSON.parse(wildcardProbe.stdout.trim() || "null") : null;
+  check(
+    Array.isArray(wildcardOrigins) && wildcardOrigins.length === 0,
+    "CORS : joker « * » ignoré dans CORS_ORIGINS (aucune origine autorisée)"
+  );
+
   // Le jeton stable du lien de partage n'est jamais accepté pour la lecture.
   eq(
     (await anon.request("GET", `/api/public/player/${idA}/master.m3u8?t=${encodeURIComponent(tokenA)}`)).status,
@@ -1920,7 +2046,10 @@ try {
   check(mediaAfterReupload.items.find((item) => item.id === idA)?.coverMissing === false, "Fiche A : couverture de nouveau marquée disponible");
 
   console.log("7b. Expiration du jeton de lecture éphémère et nouvelle visite");
-  server4 = await startServer(DIR4, 3314, { PUBLIC_PLAY_TTL_SECONDS: "2" });
+  server4 = await startServer(DIR4, 3314, {
+    PUBLIC_PLAY_TTL_SECONDS: "2",
+    CORS_ORIGINS: "https://visionary-test.example",
+  });
   const admin4 = makeClient(server4.base);
   eq((await admin4.login(ADMIN_USER, ADMIN_PASS)).status, 200, "Connexion admin sur le serveur 4 (TTL court)");
   res = await admin4.request("POST", "/api/contents/dropbox/restore");
@@ -1937,6 +2066,26 @@ try {
     `/api/public/player/${idA}/master.m3u8?t=${encodeURIComponent(play4.token)}`
   );
   check(shortPlaylist.status === 200, "Jeton court : playlist accessible avant expiration");
+  const customCorsPlaylist = await anon4.request(
+    "GET",
+    `/api/public/player/${idA}/master.m3u8?t=${encodeURIComponent(play4.token)}`,
+    { headers: { Origin: "https://visionary-test.example" } }
+  );
+  check(
+    customCorsPlaylist.status === 200 &&
+      customCorsPlaylist.headers.get("access-control-allow-origin") === "https://visionary-test.example",
+    "CORS_ORIGINS personnalisé : l'origine configurée est autorisée"
+  );
+  const overriddenCorsPlaylist = await anon4.request(
+    "GET",
+    `/api/public/player/${idA}/master.m3u8?t=${encodeURIComponent(play4.token)}`,
+    { headers: { Origin: "https://alpha-visionary.xo.je" } }
+  );
+  check(
+    overriddenCorsPlaylist.status === 200 &&
+      !overriddenCorsPlaylist.headers.get("access-control-allow-origin"),
+    "CORS_ORIGINS personnalisé : la liste remplace les origines par défaut"
+  );
   const shortDirectSegment = await readDirectSegment(String(shortPlaylist.data));
   check(
     shortDirectSegment.status === 200 &&
