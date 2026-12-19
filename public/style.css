@@ -317,6 +317,12 @@ body::before {
   color: #b9f5e6;
 }
 
+.callout.info {
+  background: rgba(139, 124, 255, 0.08);
+  border-color: rgba(139, 124, 255, 0.3);
+  color: #d9d4ff;
+}
+
 #libMessage,
 #contentMessage,
 #statusMessage {
@@ -4119,6 +4125,29 @@ body.login-page {
   gap: 0.4rem;
 }
 
+.workers-dropbox {
+  margin-bottom: 1.4rem;
+}
+
+.workers-dropbox .card-head {
+  margin-bottom: 0;
+}
+
+.workers-dropbox-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+
+#workersDropboxMessage {
+  margin: 0.9rem 0 0;
+}
+
+.workers-dropbox .hint {
+  margin-top: 0.65rem;
+}
+
 .workers-list {
   display: flex;
   flex-direction: column;
@@ -4293,7 +4322,8 @@ body.login-page {
   }
 
   .worker-form .btn,
-  .worker-actions .btn {
+  .worker-actions .btn,
+  .workers-dropbox-actions .btn {
     width: 100%;
     justify-content: center;
   }

@@ -493,6 +493,36 @@
 
         <div id="workersSummary" class="workers-summary"></div>
 
+        <section class="card workers-dropbox" aria-labelledby="workersDropboxTitle">
+          <div class="card-head">
+            <div>
+              <h2 id="workersDropboxTitle">Sauvegarde Dropbox</h2>
+              <p class="muted">
+                <strong>Tout envoyer</strong> sauvegarde maintenant sur Dropbox tout l'état du
+                Dashboard (<code>tkcdn-state.zip</code>) : comptes, dossiers et médias,
+                couvertures, fiches des contenus et configuration des workers (empreintes des
+                jetons uniquement). Les archives vidéo restent gérées par contenu dans
+                <strong>Contenus</strong> ou par l'envoi automatique.
+              </p>
+              <p class="muted">
+                <strong>Tout récupérer</strong> restaure depuis Dropbox cet état complet (comptes,
+                dossiers et médias, couvertures, fiches, configuration des workers) ainsi que les
+                archives vidéo absentes localement. Les comptes, médias et workers locaux sont
+                remplacés par la sauvegarde.
+              </p>
+            </div>
+            <div class="workers-dropbox-actions">
+              <button type="button" id="workersDropboxBackup" class="btn secondary btn-sm" title="Sauvegarder tout l'état du Dashboard sur Dropbox maintenant">Tout envoyer</button>
+              <button type="button" id="workersDropboxRestore" class="btn secondary btn-sm" title="Restaurer tout l'état depuis Dropbox (confirmation demandée)">Tout récupérer</button>
+            </div>
+          </div>
+          <p id="workersDropboxMessage" class="callout" hidden></p>
+          <p class="hint">
+            Réservé à l'administrateur. Sans configuration Dropbox, un message explique quelles
+            variables ajouter.
+          </p>
+        </section>
+
         <section class="card workers-create">
           <div class="card-head">
             <div>
@@ -693,6 +723,27 @@
         <div class="dialog-actions">
           <button type="button" class="btn secondary" id="workerTokenCopy">Copier la configuration</button>
           <button type="button" class="btn primary" id="workerTokenClose">Fermer</button>
+        </div>
+      </div>
+    </dialog>
+
+    <dialog id="workerDropboxRestoreDialog" class="dialog" aria-labelledby="workerDropboxRestoreTitle">
+      <div class="dialog-body">
+        <div class="dialog-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 17a4.5 4.5 0 0 1-.9-8.9 6 6 0 0 1 11.6 1.4A3.8 3.8 0 0 1 17 17H7Zm5-5v7m0 0-2.5-2.5M12 19l2.5-2.5" /></svg>
+        </div>
+        <h2 id="workerDropboxRestoreTitle">Tout récupérer depuis Dropbox ?</h2>
+        <p class="muted" id="workerDropboxRestoreText">
+          Les comptes, dossiers et médias locaux, ainsi que la configuration des workers, sont
+          remplacés par la sauvegarde Dropbox <code>tkcdn-state.zip</code>. Les couvertures, les
+          fiches des contenus et les archives vidéo absentes localement sont aussi récupérées.
+        </p>
+        <p class="dialog-warn">
+          Les modifications locales non encore sauvegardées sur Dropbox seront perdues.
+        </p>
+        <div class="dialog-actions">
+          <button type="button" class="btn ghost" id="workerDropboxRestoreCancel">Annuler</button>
+          <button type="button" class="btn primary" id="workerDropboxRestoreOk">Récupérer tout</button>
         </div>
       </div>
     </dialog>

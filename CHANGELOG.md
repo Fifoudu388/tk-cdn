@@ -2,6 +2,14 @@
 
 ## Non publié — 19 décembre 2026
 
+### Boutons « Tout envoyer » et « Tout récupérer » dans l'onglet Workers
+
+- L'onglet **Workers** contient une carte **Sauvegarde Dropbox** avec deux boutons réservés à l'administrateur : **Tout envoyer** lance immédiatement la sauvegarde de tout l'état (`tkcdn-state.zip` : comptes, dossiers et médias, couvertures, fiches des contenus, configuration des workers) et affiche la date/heure, les compteurs et le fichier ; **Tout récupérer** demande confirmation avant de remplacer les données locales, puis restaure tout l'état et les archives vidéo absentes localement.
+- Les erreurs sont affichées clairement dans la carte (Dropbox non configuré, échec Dropbox, droits insuffisants).
+- `GET /api/workers` expose `dropboxConfigured` et `tiktokConfigured` pour guider les boutons.
+- Tests ajoutés : succès et erreur des deux actions, contrôle admin (`403`), Dropbox non configuré (`503`), confirmation avant récupération (dialogue non court-circuité).
+- `README.md` et `WORKERS.md` mis à jour.
+
 ### Sauvegarde Dropbox de la configuration des workers
 
 - `tkcdn-state.zip` sur Dropbox contient maintenant `workers.json` (nom, capacité, empreinte SHA-256 du jeton, version du worker, demande de mise à jour). Aucun jeton en clair n'est sauvegardé.

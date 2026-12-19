@@ -10,6 +10,12 @@
   const badgeEl = $("workersBadge");
   const refreshBtn = $("workersRefresh");
   const updateAllBtn = $("workersUpdateAll");
+  const dropboxBackupBtn = $("workersDropboxBackup");
+  const dropboxRestoreBtn = $("workersDropboxRestore");
+  const dropboxMessageEl = $("workersDropboxMessage");
+  const dropboxRestoreDialog = $("workerDropboxRestoreDialog");
+  const dropboxRestoreCancel = $("workerDropboxRestoreCancel");
+  const dropboxRestoreOk = $("workerDropboxRestoreOk");
   const messageEl = $("workerMessage");
   const form = $("workerForm");
   const nameInput = $("workerNameInput");
@@ -36,6 +42,7 @@
     lastUpdated: null,
     pendingDelete: null,
     deleting: false,
+    dropboxBusy: false,
   };
 
   // Rafraîchissement automatique de l'état des workers (statut, dernier
@@ -43,6 +50,15 @@
   const AUTO_REFRESH_MS = 60_000;
 
   const timeFmt = new Intl.DateTimeFormat("fr-FR", {
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+  });
+
+  const dateTimeFmt = new Intl.DateTimeFormat("fr-FR", {
+    day: "2-digit",
+    month: "2-digit",
+    year: "numeric",
     hour: "2-digit",
     minute: "2-digit",
     second: "2-digit",
@@ -73,6 +89,136 @@
   function showMessage(text) {
     messageEl.textContent = text || "";
     messageEl.hidden = !text;
+  }
+
+  const DROPBOX_NOT_CONFIGURED =
+    "Dropbox n'est pas configuré sur le serveur : ajoute DROPBOX_APP_KEY, DROPBOX_APP_SECRET et DROPBOX_REFRESH_TOKEN dans les variables d'environnement, puis redémarre le serveur.";
+
+  function showDropboxMessage(text, kind = "ok") {
+    if (!dropboxMessageEl) return;
+    dropboxMessageEl.textContent = text || "";
+    dropboxMessageEl.className = `callout ${kind}`;
+    dropboxMessageEl.dataset.kind = kind;
+    dropboxMessageEl.hidden = !text;
+  }
+
+  function formatDateTime(ms) {
+    const date = ms ? new Date(ms) : new Date();
+    return Number.isNaN(date.getTime()) ? dateTimeFmt.format(new Date()) : dateTimeFmt.format(date);
+  }
+
+  function setDropboxBusy(busy, active = "") {
+    state.dropboxBusy = busy;
+    if (dropboxBackupBtn) {
+      dropboxBackupBtn.disabled = busy;
+      dropboxBackupBtn.textContent = busy && active === "backup" ? "Envoi…" : "Tout envoyer";
+    }
+    if (dropboxRestoreBtn) {
+      dropboxRestoreBtn.disabled = busy;
+      dropboxRestoreBtn.textContent = busy && active === "restore" ? "Récupération…" : "Tout récupérer";
+    }
+    if (dropboxRestoreOk) {
+      dropboxRestoreOk.disabled = busy;
+      dropboxRestoreOk.textContent = busy && active === "restore" ? "Récupération…" : "Récupérer tout";
+    }
+  }
+
+  async function sendAllToDropbox() {
+    if (state.dropboxBusy) return;
+    if (state.data && state.data.dropboxConfigured === false) {
+      showDropboxMessage(DROPBOX_NOT_CONFIGURED, "error");
+      toast("Tout envoyer impossible : Dropbox n'est pas configuré.", "error");
+      return;
+    }
+    setDropboxBusy(true, "backup");
+    showDropboxMessage("Envoi de tout l'état vers Dropbox en cours…", "info");
+    try {
+      const response = await fetch("/api/dropbox/backup", { method: "POST" });
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(payload.error || `Erreur HTTP ${response.status}`);
+      const info = payload.state && typeof payload.state === "object" ? payload.state : {};
+      const summary = info.summary && typeof info.summary === "object" ? info.summary : {};
+      const warnings = Array.isArray(info.warnings) ? info.warnings : [];
+      const when = formatDateTime(info.uploadedAt);
+      const filename = info.filename || "tkcdn-state.zip";
+      const size = Number(info.size) > 0 ? ` (${Number(info.size)} octets)` : "";
+      const counts = `${Number(summary.users) || 0} compte(s), ${Number(summary.folders) || 0} dossier(s), ${Number(summary.items) || 0} média(s), ${Number(summary.covers) || 0} couverture(s), ${Number(summary.jobs) || 0} contenu(s), ${Number(summary.workers) || 0} worker(s)`;
+      const details = warnings.length > 0 ? `\n${warnings.join("\n")}` : "";
+      showDropboxMessage(
+        `Tout envoyé sur Dropbox le ${when} : ${counts}. Fichier ${filename}${size}.${details}`,
+        warnings.length > 0 ? "warning" : "ok"
+      );
+      toast("Tout l'état envoyé sur Dropbox.", "ok");
+    } catch (err) {
+      showDropboxMessage(`Envoi impossible : ${err.message}`, "error");
+      toast(`Envoi impossible : ${err.message}`, "error");
+    } finally {
+      setDropboxBusy(false);
+    }
+  }
+
+  function openDropboxRestoreDialog() {
+    if (state.dropboxBusy) return;
+    if (state.data && state.data.dropboxConfigured === false) {
+      showDropboxMessage(DROPBOX_NOT_CONFIGURED, "error");
+      toast("Tout récupérer impossible : Dropbox n'est pas configuré.", "error");
+      return;
+    }
+    dropboxRestoreDialog?.showModal();
+  }
+
+  async function restoreAllFromDropbox() {
+    if (state.dropboxBusy) return;
+    if (state.data && state.data.dropboxConfigured === false) {
+      dropboxRestoreDialog?.close();
+      showDropboxMessage(DROPBOX_NOT_CONFIGURED, "error");
+      toast("Tout récupérer impossible : Dropbox n'est pas configuré.", "error");
+      return;
+    }
+    dropboxRestoreDialog?.close();
+    setDropboxBusy(true, "restore");
+    showDropboxMessage("Récupération de tout l'état depuis Dropbox en cours…", "info");
+    try {
+      const response = await fetch("/api/contents/dropbox/restore", { method: "POST" });
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(payload.error || `Erreur HTTP ${response.status}`);
+      const recovered = Array.isArray(payload.recovered) ? payload.recovered : [];
+      const skipped = Array.isArray(payload.skipped) ? payload.skipped : [];
+      const failed = Array.isArray(payload.failed) ? payload.failed : [];
+      const warnings = Array.isArray(payload.warnings) ? payload.warnings : [];
+      const restored = payload.stateRestored && typeof payload.stateRestored === "object" ? payload.stateRestored : null;
+      const total = Number(payload.total) || 0;
+      const when = formatDateTime();
+      const stateText = restored
+        ? ` Comptes : ${Number(restored.users) || 0}, dossiers : ${Number(restored.folders) || 0}, médias : ${Number(restored.items) || 0}, couvertures : ${Number(restored.covers) || 0}, contenus : ${Number(restored.jobs) || 0}, workers : ${Number(restored.workers) || 0}.`
+        : " Aucune sauvegarde d'état trouvée dans Dropbox.";
+      const archivesText = ` Archives vidéo : ${recovered.length} récupérée(s), ${skipped.length} déjà présente(s), ${failed.length} en échec sur ${total}.`;
+      const details = [];
+      for (const failure of failed) {
+        details.push(`Échec${failure.file ? ` (${failure.file})` : ""} : ${failure.error}`);
+      }
+      for (const warning of warnings) details.push(warning);
+      const extra = details.length > 0 ? `\n${details.join("\n")}` : "";
+      showDropboxMessage(
+        `Tout récupéré depuis Dropbox le ${when}.${stateText}${archivesText}${extra}`,
+        failed.length > 0 ? "error" : warnings.length > 0 || !restored ? "warning" : "ok"
+      );
+      if (failed.length > 0) {
+        toast(`Récupération terminée avec ${failed.length} échec(s).`, "error");
+      } else {
+        toast("Tout l'état récupéré depuis Dropbox.", "ok");
+      }
+      window.TkStatus?.refresh?.();
+      window.TkLibrary?.refreshIfLoaded?.();
+      window.TkMedia?.refreshIfLoaded?.();
+      window.TkContents?.refreshIfLoaded?.();
+      await load({ silent: true });
+    } catch (err) {
+      showDropboxMessage(`Récupération impossible : ${err.message}`, "error");
+      toast(`Récupération impossible : ${err.message}`, "error");
+    } finally {
+      setDropboxBusy(false);
+    }
   }
 
   function pluralJobs(n) {
@@ -383,6 +529,13 @@
   });
   refreshBtn?.addEventListener("click", () => load().finally(schedule));
   updateAllBtn?.addEventListener("click", () => requestUpdate({ all: true }));
+  dropboxBackupBtn?.addEventListener("click", () => sendAllToDropbox());
+  dropboxRestoreBtn?.addEventListener("click", () => openDropboxRestoreDialog());
+  dropboxRestoreCancel?.addEventListener("click", () => dropboxRestoreDialog?.close());
+  dropboxRestoreDialog?.addEventListener("click", (event) => {
+    if (event.target === dropboxRestoreDialog) dropboxRestoreDialog.close();
+  });
+  dropboxRestoreOk?.addEventListener("click", () => restoreAllFromDropbox());
   listEl?.addEventListener("click", (event) => {
     const updateButton = event.target.closest("[data-action='update']");
     if (updateButton) {

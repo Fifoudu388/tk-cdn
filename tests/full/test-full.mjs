@@ -26,6 +26,7 @@ const DIR6 = path.join(FULL_DIR, "run6");
 const DIR7 = path.join(FULL_DIR, "run7");
 const DIR8 = path.join(FULL_DIR, "run8");
 const DIR9 = path.join(FULL_DIR, "run9");
+const DIR10 = path.join(FULL_DIR, "run10");
 const DIR5_WORKER = path.join(FULL_DIR, "worker5");
 const DIR7_WORKER = path.join(FULL_DIR, "worker7");
 const DIR8_WORKER = path.join(FULL_DIR, "worker8");
@@ -553,6 +554,7 @@ let server6 = null;
 let server7 = null;
 let server8 = null;
 let server9 = null;
+let server10 = null;
 let worker5 = null;
 let worker7 = null;
 let worker8 = null;
@@ -573,6 +575,7 @@ try {
   fs.mkdirSync(DIR7, { recursive: true });
   fs.mkdirSync(DIR8, { recursive: true });
   fs.mkdirSync(DIR9, { recursive: true });
+  fs.mkdirSync(DIR10, { recursive: true });
   fs.mkdirSync(DIR5_WORKER, { recursive: true });
   const samplePath = path.join(FULL_DIR, "sample.mp4");
   const cover1Path = path.join(FULL_DIR, "cover1.png");
@@ -3372,6 +3375,129 @@ try {
       !restoredAgainRaw.includes(tokenFresh),
     "Après restauration : workers.json local réécrit avec le seul worker conservé (empreintes seulement)"
   );
+  await stopServer(server9);
+  server9 = null;
+
+  console.log("7i. Boutons Tout envoyer et Tout récupérer de l'onglet Workers");
+  res = await admin7.request("GET", "/api/workers");
+  check(
+    res.status === 200 && res.data?.dropboxConfigured === true && res.data?.tiktokConfigured === true,
+    "GET /api/workers expose l'état Dropbox et TikTok pour les actions de sauvegarde"
+  );
+  const dir7WorkersCount = JSON.parse(
+    fs.readFileSync(path.join(DIR7, "data", "workers.json"), "utf8")
+  ).workers.length;
+  res = await bob7.request("POST", "/api/dropbox/backup");
+  eq(res.status, 403, "Tout envoyer refusé à un compte non-admin (403)");
+  res = await bob7.request("POST", "/api/contents/dropbox/restore");
+  eq(res.status, 403, "Tout récupérer refusé à un compte non-admin (403)");
+
+  const beforeSendAll = Date.now();
+  res = await admin7.request("POST", "/api/dropbox/backup");
+  const sendAllState = res.data?.state || {};
+  check(
+    res.status === 200 && res.data?.ok && sendAllState.status === "sent" &&
+      Number.isFinite(sendAllState.uploadedAt) && sendAllState.uploadedAt >= beforeSendAll - 1000 &&
+      sendAllState.path === "/tk-cdn/tkcdn-state.zip" &&
+      !sendAllState.error &&
+      Number(sendAllState.summary?.workers) === dir7WorkersCount &&
+      Number(sendAllState.summary?.users) >= 1,
+    "Tout envoyer : sauvegarde complète immédiate de l'état (comptes, médias, workers) avec date"
+  );
+  const remoteAfterSendAll = await readRemoteWorkerState();
+  check(
+    remoteAfterSendAll.parsed?.workers?.length === dir7WorkersCount &&
+      !remoteAfterSendAll.raw.includes(tokenBox) &&
+      !remoteAfterSendAll.raw.includes(tokenAuto),
+    "Tout envoyer : workers.json présent dans tkcdn-state.zip, empreintes seulement"
+  );
+
+  await mockConfig({ dropboxFail: true });
+  res = await admin7.request("POST", "/api/dropbox/backup");
+  check(
+    res.status >= 500 && /Dropbox/i.test(res.data?.error || ""),
+    "Tout envoyer : erreur claire si Dropbox échoue"
+  );
+  res = await admin7.request("POST", "/api/contents/dropbox/restore");
+  check(
+    res.status >= 500 && /Dropbox/i.test(res.data?.error || ""),
+    "Tout récupérer : erreur claire si Dropbox échoue"
+  );
+  await mockConfig({ dropboxFail: false });
+
+  res = await admin7.request("POST", "/api/contents/dropbox/restore");
+  check(
+    res.status === 200 && res.data?.ok &&
+      res.data?.stateRestored?.workers === dir7WorkersCount &&
+      Number.isFinite(Number(res.data?.stateRestored?.users)) &&
+      Number.isFinite(Number(res.data?.stateRestored?.jobs)) &&
+      Array.isArray(res.data?.recovered),
+    "Tout récupérer : restauration complète depuis Dropbox (comptes, médias, workers, archives)"
+  );
+
+  check(
+    !fs.existsSync(path.join(DIR10, "data", "workers.json")),
+    "Serveur 10 (sans Dropbox) : aucune configuration locale avant démarrage"
+  );
+  server10 = await startServer(DIR10, 3320, {
+    DROPBOX_APP_KEY: "",
+    DROPBOX_APP_SECRET: "",
+    DROPBOX_REFRESH_TOKEN: "",
+  });
+  const admin10 = makeClient(server10.base);
+  eq((await admin10.login(ADMIN_USER, ADMIN_PASS)).status, 200, "Connexion admin sur le serveur 10 (sans Dropbox)");
+  res = await admin10.request("GET", "/api/workers");
+  check(
+    res.status === 200 && res.data?.dropboxConfigured === false,
+    "Sans Dropbox : GET /api/workers signale Dropbox non configuré"
+  );
+  res = await admin10.request("POST", "/api/dropbox/backup");
+  check(
+    res.status === 503 && /Dropbox n'est pas configuré/i.test(res.data?.error || ""),
+    "Tout envoyer sans Dropbox : erreur claire (503)"
+  );
+  res = await admin10.request("POST", "/api/contents/dropbox/restore");
+  check(
+    res.status === 503 && /Dropbox n'est pas configuré/i.test(res.data?.error || ""),
+    "Tout récupérer sans Dropbox : erreur claire (503)"
+  );
+
+  const workersUiJs8 = fs.readFileSync(path.join(ROOT, "public", "js", "workers.js"), "utf8");
+  const indexHtml8 = fs.readFileSync(path.join(ROOT, "public", "index.html"), "utf8");
+  const uiCss8 = fs.readFileSync(path.join(ROOT, "public", "style.css"), "utf8");
+  check(
+    /id="workersDropboxBackup"[^>]*>Tout envoyer</.test(indexHtml8) &&
+      /id="workersDropboxRestore"[^>]*>Tout récupérer</.test(indexHtml8) &&
+      /id="workersDropboxMessage"/.test(indexHtml8) &&
+      /id="workerDropboxRestoreDialog"/.test(indexHtml8) &&
+      /comptes, dossiers et médias/.test(indexHtml8) &&
+      /configuration des workers/.test(indexHtml8) &&
+      /workers-dropbox/.test(uiCss8) && /\.callout\.info/.test(uiCss8),
+    "Onglet Workers : boutons Tout envoyer et Tout récupérer, zone de résultat et dialogue de confirmation"
+  );
+  check(
+    /fetch\("\/api\/dropbox\/backup", \{ method: "POST" \}\)/.test(workersUiJs8) &&
+      /fetch\("\/api\/contents\/dropbox\/restore", \{ method: "POST" \}\)/.test(workersUiJs8) &&
+      /dropboxRestoreBtn\?\.addEventListener\("click", \(\) => openDropboxRestoreDialog\(\)\)/.test(workersUiJs8) &&
+      /dropboxRestoreDialog\?\.showModal\(\)/.test(workersUiJs8) &&
+      /dropboxRestoreOk\?\.addEventListener\("click", \(\) => restoreAllFromDropbox\(\)\)/.test(workersUiJs8),
+    "Onglet Workers : confirmation obligatoire avant Tout récupérer, appels aux API existantes"
+  );
+  const restoreBtnBlock = (workersUiJs8.match(/function openDropboxRestoreDialog\(\)[\s\S]*?\n  \}/) || [""])[0];
+  check(
+    /showModal\(\)/.test(restoreBtnBlock) && !/fetch\(/.test(restoreBtnBlock),
+    "Onglet Workers : le clic sur Tout récupérer ouvre la confirmation sans lancer la restauration"
+  );
+  check(
+    /Tout envoyé sur Dropbox le/.test(workersUiJs8) &&
+      /Tout récupéré depuis Dropbox le/.test(workersUiJs8) &&
+      /dateTimeFmt/.test(workersUiJs8) &&
+      /DROPBOX_NOT_CONFIGURED/.test(workersUiJs8) &&
+      /Dropbox n'est pas configuré sur le serveur/.test(workersUiJs8) &&
+      /workers : \$\{Number\(restored\.workers\) \|\| 0\}/.test(workersUiJs8) &&
+      /Number\(summary\.workers\)/.test(workersUiJs8),
+    "Onglet Workers : résultat daté, compteur de workers restaurés et erreur si Dropbox n'est pas configuré"
+  );
   }
 
   console.log("8. Vérification finale des journaux et du stockage local");
@@ -3393,6 +3519,7 @@ try {
     ...(server7?.logs || []),
     ...(server8?.logs || []),
     ...(server9?.logs || []),
+    ...(server10?.logs || []),
   ];
   await stopProcess(worker5?.child);
   await stopProcess(worker7?.child);
@@ -3410,6 +3537,7 @@ try {
   await stopServer(server7);
   await stopServer(server8);
   await stopServer(server9);
+  await stopServer(server10);
   try {
     mock.child.kill("SIGTERM");
   } catch {
