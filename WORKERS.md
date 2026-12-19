@@ -98,7 +98,7 @@ Réponses d'authentification et de claim contiennent aussi `leaseSeconds`, `hear
 
 Le worker fait uniquement des requêtes **sortantes** en HTTPS vers :
 
-- l'adresse publique du Dashboard (`WORKER_SERVER_URL`) : `POST /api/workers/heartbeat`, `POST /api/workers/claim`, `GET /api/workers/jobs/:id/source`, `POST /api/workers/jobs/:id/progress`, `POST /api/workers/jobs/:id/segment`, `POST /api/workers/jobs/:id/fail`, `POST /api/workers/jobs/:id/complete` ;
+- l'adresse publique du Dashboard (`WORKER_SERVER_URL`) : `POST /api/workers/heartbeat`, `POST /api/workers/claim`, `GET /api/workers/jobs/:id/source`, `POST /api/workers/jobs/:id/progress`, `POST /api/workers/jobs/:id/segment`, `POST /api/workers/jobs/:id/fail`, `POST /api/workers/jobs/:id/complete`, et pour la mise à jour `GET /api/workers/package` et `GET /api/workers/package/download` ;
 - les domaines TikTok Business nécessaires à l'envoi des images (`uploadPng`).
 
 Le Dashboard, lui, sert la vidéo source aux workers et doit donc être joignable publiquement en HTTPS.
@@ -157,7 +157,7 @@ Puis redéploie/redémarre le Dashboard pour que les variables soient prises en 
 | Valeur inconnue | — | Retombe sur `auto` | — |
 
 - `WORKER_DISTRIBUTED=off` : les workers externes peuvent toujours s'authentifier et envoyer des heartbeats (ils apparaissent dans l'interface), mais aucun nouveau job n'est mis en file ; ils n'ont donc rien à convertir.
-- Un worker externe n'est « vu récemment » que pendant une fenêtre de `max(3 s, min(20 s, 2 × WORKER_LEASE_SECONDS))`. Avec le bail par défaut de 30 s, cela fait **20 s** : un worker arrêté reste affiché « En ligne » jusqu'à environ 20 s avant de passer « Hors ligne ».
+- Un worker externe n'est « vu récemment » que pendant une fenêtre de `min(bail, max(3 s, 2 × heartbeat + 5 s))`, où `heartbeat = min(60 s, max(200 ms, bail / 3))`. Avec le bail par défaut de 180 s et un heartbeat de 60 s, cela fait **125 s** : un worker qui contacte le Dashboard toutes les 60 s reste vu « En ligne » même s'il rate un contact ; un worker arrêté passe « Hors ligne » au plus tard à l'expiration de son bail (180 s).
 
 ---
 
@@ -187,7 +187,7 @@ Puis redéploie/redémarre le Dashboard pour que les variables soient prises en 
 | `WORKER_NAME` | Nom affiché du worker local (côté serveur) | `Serveur principal` | Non | Sur le worker externe, cette variable a un autre rôle : son nom d'instance |
 | `WORKER_CONCURRENCY` | Jobs simultanés du worker local | `1` | Non | Borné entre 1 et 8 |
 | `WORKER_TOKEN` | Jeton **partagé** accepté pour des workers externes | Vide (aucun jeton partagé) | Non | Alternative aux jetons dédiés ; voir Sécurité |
-| `WORKER_LEASE_SECONDS` | Durée du bail avant remise en file | `30` | Non | Borné entre 2 et 600 secondes |
+| `WORKER_LEASE_SECONDS` | Durée du bail avant remise en file | `180` | Non | Borné entre 2 et 600 secondes. Le heartbeat imposé au worker est `bail / 3`, plafonné à 60 s (60 s par défaut) |
 | `WORKER_MAX_ATTEMPTS` | Nombre maximal d'essais d'un job | `3` | Non | Borné entre 1 et 10 |
 
 ### 3.2 Variables du worker externe (`node worker.js`)
@@ -198,8 +198,8 @@ Puis redéploie/redémarre le Dashboard pour que les variables soient prises en 
 | `WORKER_TOKEN` | Jeton du worker (dédié créé dans Workers, ou jeton partagé du serveur) | — | **Oui** | À stocker dans les variables Railway ou un gestionnaire de secrets |
 | `WORKER_NAME` | Nom de l'instance, envoyé dans l'en-tête `X-Worker-Name` et utilisé dans les journaux | Nom d'hôte de la machine (`os.hostname()`), sinon `Worker FFmpeg` | Non | Avec un jeton dédié, le nom affiché dans l'interface reste celui du worker créé. Avec un jeton partagé, ce nom **identifie** le worker : doit être unique |
 | `WORKER_CONCURRENCY` | Nombre de jobs simultanés demandés | `1` | Non | Borné entre 1 et 8, puis plafonné par la capacité du worker enregistré (jeton dédié) |
-| `WORKER_POLL_MS` | Intervalle entre deux demandes de job (`claim`) | `1200` ms | Non | Borné entre 100 et 60000 ms |
-| `WORKER_HEARTBEAT_MS` | Intervalle entre deux heartbeats | `5000` ms | Non | Borné entre 200 et 60000 ms. Si non défini, le serveur impose `min(5000, max(200, bail/3))` |
+| `WORKER_POLL_MS` | Intervalle entre deux demandes de job (`claim`) | `60000` ms (une fois par minute) | Non | Borné entre 100 et 300000 ms |
+| `WORKER_HEARTBEAT_MS` | Intervalle entre deux heartbeats | `60000` ms | Non | Borné entre 200 et 300000 ms. Si non défini, le serveur impose `min(60000, max(200, bail/3))` (60 s avec le bail par défaut de 180 s) |
 | `DATA_DIR` | Dossier de travail du worker | `os.tmpdir()/tkcdn-worker` en local ; `/data` dans l'image Docker | Non | Exemple local : `D:\tkcdn-worker` ou `/var/tmp/tkcdn-worker` ; doit avoir de la place pour source + segments |
 | `FFMPEG_PATH` | Chemin du binaire FFmpeg | Vide → `ffmpeg-static` | Non | Dans l'image Docker : `/usr/bin/ffmpeg` (déjà défini) |
 | `TIKTOK_ORG_ID` | Identifiant TikTok propre au worker | Vide → reçu du serveur | Non | S'il est défini avec `TIKTOK_COOKIE`, il est prioritaire sur celui du serveur |
@@ -267,7 +267,7 @@ Mentions de source :
 
 Le bouton **Révoquer** n'existe que pour les jetons dédiés. Pour un jeton partagé, change `WORKER_TOKEN` sur le Dashboard et redéploie le serveur.
 
-**Mise à jour automatique** : l'onglet **Workers** interroge `GET /api/workers` toutes les 60 s (sans clic ni rechargement) et affiche l'heure de dernière mise à jour (`… · actualisé à HH:MM:SS`), le statut, le dernier contact (avec son ancienneté, par exemple `il y a 3 s`) et les jobs en cours. Il se rafraîchit aussi immédiatement à l'ouverture de l'onglet et quand la page redevient visible. Côté worker, le heartbeat part toutes les 5 s environ (`WORKER_LEASE_SECONDS / 3`, plafonné à 5 s) : le serveur met à jour `lastSeen` et l'interface n'a rien à demander au worker.
+**Mise à jour automatique** : l'onglet **Workers** interroge `GET /api/workers` toutes les 60 s (sans clic ni rechargement) et affiche l'heure de dernière mise à jour (`… · actualisé à HH:MM:SS`), le statut, le dernier contact (avec son ancienneté, par exemple `il y a 3 s`) et les jobs en cours. Il se rafraîchit aussi immédiatement à l'ouverture de l'onglet et quand la page redevient visible. Côté worker, le heartbeat part toutes les 60 s environ (`WORKER_LEASE_SECONDS / 3`, plafonné à 60 s) et les demandes de job toutes les 60 s (`WORKER_POLL_MS`) : le serveur met à jour `lastSeen` et l'interface n'a rien à demander au worker.
 
 ---
 
@@ -428,7 +428,35 @@ Ne commite jamais ce fichier : `.env` est dans `.gitignore`. Si le même dossier
 
 ### Lancer le worker en service
 
-Pour un fonctionnement permanent, utilise le même dossier et la même commande `node worker.js` dans un service (systemd, PM2, tâche planifiée Windows, conteneur Docker avec `docker run ... node worker.js`). Le worker se reconnecte tout seul si le réseau ou le Dashboard est temporairement indisponible.
+Pour un fonctionnement permanent, utilise le même dossier et la même commande `node worker.js` dans un service (systemd, PM2, tâche planifiée Windows, conteneur Docker avec `docker run ... node worker.js`). Le worker se reconnecte tout seul si le réseau ou le Dashboard est temporairement indisponible. Avec systemd, utilise `Restart=on-failure` (pas `always`) : lors d'une mise à jour, le worker relance lui-même le nouveau processus et quitte avec le code 0.
+
+### Installer `tk` et mettre à jour le worker sans git ni GitHub
+
+Le Dashboard sert le paquet du worker (source + version + empreinte SHA-256) sur `GET /api/workers/package` et `GET /api/workers/package/download`, protégés par le jeton worker. Le paquet ne contient que les fichiers du worker (`worker.js`, `package.json`, `package-lock.json`, `bin/tk.mjs`, `scripts/install-tk.sh` et les modules `lib/*` nécessaires) : aucun `.env`, aucune donnée, aucun jeton.
+
+Sur la box (Linux), une seule installation de la commande `tk` :
+
+```bash
+cd ~/tk-cdn
+bash scripts/install-tk.sh        # lien dans /usr/local/bin, sinon ~/.local/bin
+# équivalent npm : npm link
+hash -r                           # recharge le PATH du shell si besoin
+tk version                        # affiche la version installée du worker
+```
+
+Ensuite, pour mettre à jour le code du worker depuis le Dashboard :
+
+```bash
+tk update          # vérifie la version, télécharge, contrôle l'empreinte, remplace et relance
+tk update --force  # réinstalle la même version
+```
+
+- `tk update` lit `WORKER_SERVER_URL`, `WORKER_TOKEN`, `WORKER_NAME`, `DATA_DIR` dans les variables d'environnement ou dans le `.env` du dossier du worker. Il n'utilise ni git ni GitHub.
+- Il vérifie que le paquet est plus récent que la version installée (empreinte calculée sur le contenu des fichiers), contrôle l'empreinte SHA-256 du ZIP, remplace les fichiers source de façon atomique (`.tmp` puis renommage), sans toucher à `.env`, `users.json` ni aux données.
+- S'il trouve `<DATA_DIR>/worker.pid` (écrit par le worker au démarrage) et que ce PID est bien un processus `worker.js`, il l'arrête (`SIGTERM`, puis `SIGKILL` après 8 s), applique la mise à jour et relance `node worker.js` en arrière-plan. Sinon il applique la mise à jour et demande de démarrer le worker avec `node worker.js`.
+- `tk update` met à jour les fichiers source, pas `node_modules` : lancer `npm ci` seulement si `package-lock.json` a changé.
+- **Depuis le Dashboard** : l'onglet **Workers** affiche la version de chaque worker et le bouton **Mettre à jour** (ou **Tout mettre à jour**). Le worker marqué reçoit la demande à son prochain heartbeat ou claim (au plus ~60 s par défaut), ne prend pas de nouveau job, termine d'abord ses jobs en cours, télécharge le paquet, vérifie l'empreinte et la version, remplace ses fichiers, relance un nouveau processus `node worker.js` (même `WORKER_TOKEN`, même `DATA_DIR`) et renvoie sa nouvelle version. Le serveur efface alors la demande. Le worker local (« Serveur principal ») n'est pas concerné : il suit le déploiement du Dashboard.
+- **Compatibilité avec les anciens workers** : un worker qui exécute encore le code d'avant cette version n'envoie pas de version. Il continue de fonctionner normalement (heartbeat, claim, jobs) et le Dashboard l'affiche avec « Version inconnue ». Le bouton **Mettre à jour** le marque, mais ce code ignore la demande. Pour le passer une fois sur la nouvelle version : lancer `tk update` sur la box (ou récupérer le nouveau code une fois) puis redémarrer le worker ; à partir de là, il envoie sa version et le bouton du Dashboard fonctionne pour les mises à jour suivantes.
 
 ---
 
@@ -547,19 +575,19 @@ Fais ces vérifications dans l'ordre, avec les résultats attendus.
 
 ### 9.4 Arrêter un worker en plein job et vérifier la reprise
 
-Pour un test contrôlé, utilise `WORKER_LEASE_SECONDS=5` ou `10` sur le Dashboard (minimum 2), puis remets `30` ensuite. Avec le réglage par défaut, le test prend environ 30 secondes.
+Pour un test contrôlé, utilise `WORKER_LEASE_SECONDS=5` ou `10` sur le Dashboard (minimum 2), puis remets la valeur par défaut `180` (ou ta valeur) ensuite. Avec le réglage par défaut, le test prend jusqu'à 3 minutes.
 
 1. Lance une conversion assez longue sur un worker externe.
 2. Pendant la conversion, arrête le worker (bouton Stop/Arrêt du service Railway, ou `Ctrl+C` en local). Le worker affiche `[worker] arrêt (SIGTERM).` ou `[worker] arrêt (SIGINT).` et ne signale pas d'échec au serveur.
 3. Dans **Status**, le job porte encore le nom de l'ancien worker pendant l'attente. Dans les **Logs** du Dashboard, après expiration du bail (plus environ 1 seconde), tu vois :
    ```text
-   [workers <id>] remis en file (essai 1/3) : Le worker « <nom> » ne répond plus (délai de 30 s dépassé).
+   [workers <id>] remis en file (essai 1/3) : Le worker « <nom> » ne répond plus (délai de 180 s dépassé).
    ```
 4. Le job réapparaît **En attente d'un worker** (si aucun autre worker n'est disponible), **ou** il est immédiatement pris par un autre worker externe, ou par le worker local si `WORKER_LOCAL=1`.
 5. Quand un worker reprend le job, **Status** affiche le nom du nouveau worker et le pourcentage repart ; la vidéo se termine normalement. Les anciens segments TikTok du job sont nettoyés avant le nouvel essai.
 6. Si le nombre maximal d'essais est atteint, le job passe en **Échec** avec un message clair ; il reste « Reprendre » dans **Contenus**.
 
-> L'interface **Workers** peut continuer à afficher l'ancien worker **En ligne** jusqu'à environ 20 s après son arrêt (fenêtre de détection `max(3 s, min(20 s, 2 × bail))`). Le job, lui, est remis en file dès l'expiration du bail.
+> L'interface **Workers** peut continuer à afficher l'ancien worker **En ligne** jusqu'à l'expiration du bail (fenêtre de détection `min(bail, max(3 s, 2 × heartbeat + 5 s))`, soit 125 s avec les valeurs par défaut). Le job, lui, est remis en file dès l'expiration du bail.
 
 ### 9.5 Vérifier les journaux
 
@@ -574,15 +602,15 @@ Pour un test contrôlé, utilise `WORKER_LEASE_SECONDS=5` ou `10` sur le Dashboa
 ### Un worker s'arrête (crédit Railway coupé, crash, redéploiement, arrêt manuel)
 
 1. Le worker ne répond plus aux heartbeats.
-2. Son bail sur le job en cours expire après `WORKER_LEASE_SECONDS` (30 s par défaut). Le serveur vérifie les baux environ une fois par seconde au plus.
+2. Son bail sur le job en cours expire après `WORKER_LEASE_SECONDS` (180 s par défaut). Le serveur vérifie les baux environ une fois par seconde au plus.
 3. Le Dashboard libère le bail et remet le job en file (**En attente d'un worker**) tant que des essais restent et que la source est présente :
    - essais utilisés : `attempts` est incrémenté à chaque claim ; le job est remis en file si `attempts < WORKER_MAX_ATTEMPTS` (3 par défaut) ;
    - anciens segments TikTok du job : marqués à nettoyer, supprimés avant le prochain essai (uniquement les images préfixées par `<id>-seg_`) ;
    - **la vidéo source reste sur le Dashboard** dans `outputs/<id>/source`, avec `enc.key` et `job.json`.
 4. **Reprise automatique** : dès qu'un worker est disponible (un autre worker, le même qui redémarre, ou le worker local si `WORKER_LOCAL=1`), il réclame le job automatiquement. Le worker redémarre et se reconnecte tout seul ; il n'y a rien à cliquer.
 5. **Échecs définitifs** : si `WORKER_MAX_ATTEMPTS` est atteint, ou si la vidéo source a disparu, le job passe en **Échec** (`error`) avec un message clair. Exemples de messages :
-   - `Le worker « <nom> » ne répond plus (délai de 30 s dépassé). Échec après 3 essai(s) du worker.`
-   - `Le worker « <nom> » ne répond plus (délai de 30 s dépassé). La vidéo source est introuvable sur le serveur.`
+   - `Le worker « <nom> » ne répond plus (délai de 180 s dépassé). Échec après 3 essai(s) du worker.`
+   - `Le worker « <nom> » ne répond plus (délai de 180 s dépassé). La vidéo source est introuvable sur le serveur.`
    - `Worker « <nom> » révoqué pendant le traitement. Échec après N essai(s) du worker.`
 6. **Bouton Reprendre** (onglet **Contenus**) : pour un job distribué en échec dont la source est toujours sur le Dashboard, **Reprendre** supprime les anciens segments TikTok portant le préfixe `<id>-seg_`, efface les fichiers temporaires (`seg_*.ts`, `master.m3u8`, `enc.keyinfo`), génère une nouvelle clé AES, remet le job en file et remet `attempts` à zéro. Le prochain worker le reprend.
    - Si la source n'existe plus : `Impossible de reprendre : la vidéo source n'est plus disponible sur le serveur. Supprime ce contenu et renvoie la vidéo.` (HTTP 409).
@@ -689,7 +717,7 @@ Le worker télécharge la source complète dans son propre dossier de travail :
 | Job bloqué sur « En attente d'un worker » | Mode distribué actif mais aucun worker disponible : tous hors ligne, `WORKER_LOCAL=0`, ou tous les workers sont saturés | Vérifier dans **Workers** : workers en ligne, statut, `X / Y jobs simultanés`, compteur `En attente`. Démarrer un worker ou augmenter sa capacité (ou remettre `WORKER_LOCAL=1`). | Status : étape `En attente d'un worker`, texte `La vidéo est en file : un worker FFmpeg disponible va la prendre en charge` ; compteur `En attente` > 0. |
 | Job bloqué et le worker local est **Désactivé** | `WORKER_LOCAL=0` sur le Dashboard | Si tu veux que le serveur principal participe, mettre `WORKER_LOCAL=1` et redéployer. Si tu veux uniquement des workers externes, démarrer un worker externe. | Carte worker local : statut **Désactivé** ; `WORKER_LOCAL=0` |
 | Le worker local prend les jobs alors que tu voulais seulement les workers externes | `WORKER_LOCAL=1` (défaut) et `WORKER_DISTRIBUTED=on` | Mettre `WORKER_LOCAL=0` et redéployer le Dashboard | Carte **Serveur principal** / **Ce serveur** |
-| Le job reste attribué à un worker arrêté et ne revient pas tout de suite | Le bail n'est pas encore expiré ; l'interface garde le worker en ligne jusqu'à la fenêtre de détection | Attendre `WORKER_LEASE_SECONDS` (30 s par défaut) + environ 1 s. Pour tester plus vite, baisser `WORKER_LEASE_SECONDS` sur le Dashboard (minimum 2) et redéployer. Ne pas supprimer le job pendant ce temps. | Log Dashboard après expiration : `[workers <id>] remis en file (essai 1/3) : Le worker « ... » ne répond plus (délai de 30 s dépassé).` |
+| Le job reste attribué à un worker arrêté et ne revient pas tout de suite | Le bail n'est pas encore expiré ; l'interface garde le worker en ligne jusqu'à la fenêtre de détection | Attendre `WORKER_LEASE_SECONDS` (180 s par défaut) + environ 1 s. Pour tester plus vite, baisser `WORKER_LEASE_SECONDS` sur le Dashboard (minimum 2) et redéployer. Ne pas supprimer le job pendant ce temps. | Log Dashboard après expiration : `[workers <id>] remis en file (essai 1/3) : Le worker « ... » ne répond plus (délai de 180 s dépassé).` |
 | Le job passe en **Échec** après plusieurs essais | Le worker s'arrête ou perd le bail à répétition, ou la source est introuvable | Vérifier les logs worker, le disque, la stabilité du service. Si la source existe, cliquer sur **Reprendre** dans **Contenus**. | `Échec après N essai(s) du worker.` ou `La vidéo source est introuvable sur le serveur.` |
 | **Reprendre** refuse le job | Source supprimée, ou job déjà actif, ou nettoyage TikTok impossible | Vérifier que `<DATA_DIR>/outputs/<id>/source` existe ; sinon supprimer le contenu et renvoyer la vidéo | `Impossible de reprendre : la vidéo source n'est plus disponible sur le serveur. Supprime ce contenu et renvoie la vidéo.` (409) ; `Conversion déjà en cours pour ce contenu.` (409) |
 | Message `409` dans les logs du worker | Le bail a expiré, le job a été repris par un autre worker, ou le job a été révoqué/remis en file | Normal après une coupure ou une révocation : le worker arrête son job local. Vérifier qu'un autre worker termine le job. S'il n'y en a pas, attendre la reprise ou **Reprendre**. | `Réservation invalide : ce traitement appartient à un autre worker ou a été repris.`, `Réservation expirée.`, `Ce traitement n'est plus actif.` |
@@ -747,7 +775,7 @@ Coche chaque ligne avant de considérer l'installation terminée.
 - [ ] Un upload en mode distribué affiche **En attente d'un worker** dans **Status** s'il attend un worker, puis `Worker : <nom>` et un pourcentage qui avance (un worker disponible peut prendre le job en quelques secondes).
 - [ ] La conversion se termine en **Terminé**, la carte du worker redevient **Disponible**, et la vidéo se lit normalement (player privé et, si utilisé, lien public).
 - [ ] La source disparaît de `<DATA_DIR>/outputs/<id>/source` sur le Dashboard après réussite, et le dossier du job disparaît sur le worker.
-- [ ] Un arrêt volontaire du worker en plein job : après expiration du bail (`WORKER_LEASE_SECONDS`, 30 s par défaut), le job est remis en file et terminé par un autre worker, par le worker redémarré, ou par le worker local si `WORKER_LOCAL=1`.
+- [ ] Un arrêt volontaire du worker en plein job : après expiration du bail (`WORKER_LEASE_SECONDS`, 180 s par défaut), le job est remis en file et terminé par un autre worker, par le worker redémarré, ou par le worker local si `WORKER_LOCAL=1`.
 - [ ] Un job qui échoue définitivement laisse la source sur le Dashboard et propose **Reprendre** dans **Contenus** ; **Reprendre** remet le job en file.
 - [ ] Les journaux du Dashboard et du worker ne contiennent ni `WORKER_TOKEN`, ni cookie TikTok, ni clé AES en clair.
 - [ ] Tu as testé qu'un worker révoqué reçoit `401` et s'arrête.
@@ -780,7 +808,7 @@ DROPBOX_REFRESH_TOKEN=<ton_refresh_token>
 DATA_DIR=/data
 WORKER_DISTRIBUTED=on
 WORKER_LOCAL=0
-WORKER_LEASE_SECONDS=30
+WORKER_LEASE_SECONDS=180
 WORKER_MAX_ATTEMPTS=3
 ```
 
@@ -802,7 +830,7 @@ WORKER_DISTRIBUTED=auto
 WORKER_LOCAL=1
 WORKER_NAME=Serveur principal
 WORKER_CONCURRENCY=1
-WORKER_LEASE_SECONDS=30
+WORKER_LEASE_SECONDS=180
 WORKER_MAX_ATTEMPTS=3
 ```
 
@@ -822,8 +850,8 @@ WORKER_CONCURRENCY=1
 Optionnel :
 
 ```text
-WORKER_POLL_MS=1200
-WORKER_HEARTBEAT_MS=5000
+WORKER_POLL_MS=60000
+WORKER_HEARTBEAT_MS=60000
 DATA_DIR=/data
 ```
 

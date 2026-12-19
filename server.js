@@ -98,16 +98,19 @@ import {
   createManagedWorker,
   deleteManagedWorker,
   failWorkerJob,
+  heartbeatIntervalMs,
   heartbeatWorker,
   isDistributedMode,
   listWorkersView,
   progressWorkerJob,
   progressWorkerSegmentSource,
+  requestWorkerUpdate,
   startWorkerManager,
   validateWorkerLease,
   WorkerError,
   workerAuthFromRequest,
 } from "./lib/workers.js";
+import { getWorkerPackage, workerPackageInfo } from "./lib/worker-package.js";
 import { deleteImages, listLibrary, resolveImageUrls, uploadPng } from "./lib/tiktok.js";
 import {
   applyUsersSnapshot,
@@ -386,6 +389,38 @@ app.post("/api/workers/claim", express.json(), async (req, res) => {
   } catch (err) {
     console.error("[workers claim]", err.message);
     res.status(500).json({ error: "Erreur interne du serveur." });
+  }
+});
+
+// Paquet de mise à jour du worker (source + version + empreinte SHA-256).
+// Authentifié par le jeton worker ; aucun secret n'est inclus dans le paquet.
+app.get("/api/workers/package", (req, res) => {
+  const auth = requireWorkerAuth(req, res);
+  if (!auth) return;
+  res.setHeader("Cache-Control", "no-store");
+  try {
+    res.json({ ok: true, ...workerPackageInfo({ root: config.root }) });
+  } catch (err) {
+    console.error("[workers package]", err.message);
+    res.status(500).json({ error: "Paquet worker indisponible." });
+  }
+});
+
+app.get("/api/workers/package/download", (req, res) => {
+  const auth = requireWorkerAuth(req, res);
+  if (!auth) return;
+  try {
+    const pkg = getWorkerPackage({ root: config.root });
+    res.setHeader("Cache-Control", "no-store");
+    res.setHeader("Content-Type", "application/zip");
+    res.setHeader("Content-Length", String(pkg.buffer.length));
+    res.setHeader("X-Worker-Version", pkg.version);
+    res.setHeader("X-Worker-Checksum", pkg.checksum);
+    res.setHeader("Content-Disposition", `attachment; filename="tk-worker-${pkg.version}.zip"`);
+    res.send(pkg.buffer);
+  } catch (err) {
+    console.error("[workers package download]", err.message);
+    res.status(500).json({ error: "Paquet worker indisponible." });
   }
 });
 
@@ -1721,6 +1756,26 @@ app.delete("/api/workers/:id", async (req, res) => {
       return res.status(err.statusCode).json({ error: err.userMessage || err.message });
     }
     console.error("[workers delete]", err.message);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// Demande la mise à jour d'un worker (id) ou de tous (all: true). Le worker
+// concerné applique le paquet à son prochain contact puis renvoie sa version.
+app.post("/api/workers/update", express.json(), async (req, res) => {
+  res.setHeader("Cache-Control", "no-store");
+  if (!isAdminUser(req.user)) {
+    return res.status(403).json({ error: "La gestion des workers est réservée à l'administrateur." });
+  }
+  try {
+    const body = req.body && typeof req.body === "object" ? req.body : {};
+    const result = await requestWorkerUpdate({ id: body.id, all: body.all === true });
+    res.json(result);
+  } catch (err) {
+    if (err instanceof WorkerError) {
+      return res.status(err.statusCode).json({ error: err.userMessage || err.message });
+    }
+    console.error("[workers update]", err.message);
     res.status(500).json({ error: err.message });
   }
 });
@@ -3070,6 +3125,14 @@ app.listen(config.port, config.host, () => {
       ? `CORS du player public autorisé pour : ${config.corsOrigins.join(", ")}`
       : "CORS du player public : aucune origine autorisée (CORS_ORIGINS vide ou invalide)."
   );
+  try {
+    const pkg = workerPackageInfo({ root: config.root });
+    console.log(
+      `Paquet worker prêt : version ${pkg.version} (${pkg.size} octets), bail de ${config.workers.leaseSeconds} s, heartbeat toutes les ${Math.round(heartbeatIntervalMs() / 1000)} s.`
+    );
+  } catch (err) {
+    console.warn(`Paquet worker indisponible : ${err.message}`);
+  }
   if (config.workers.distributedSetting === "on") {
     console.log(
       `File distribuée active (WORKER_DISTRIBUTED=on), worker local ${config.workers.localEnabled ? "activé" : "désactivé"}.`

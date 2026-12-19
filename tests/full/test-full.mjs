@@ -10,6 +10,8 @@ import { createZip, readZip } from "../../lib/archive.js";
 import { createPublicPlayToken } from "../../lib/media.js";
 import { extractSegment } from "../../lib/png.js";
 import { validateWorkerPlaylist } from "../../lib/workers.js";
+import { WORKER_PACKAGE_FILES, computeInstalledWorkerVersion } from "../../lib/worker-package.js";
+import { verifyWorkerPackage } from "../../lib/worker-update.js";
 
 const ROOT = process.cwd();
 const FULL_DIR = "/tmp/tkcdn-full";
@@ -21,7 +23,10 @@ const DIR3 = path.join(FULL_DIR, "run3");
 const DIR4 = path.join(FULL_DIR, "run4");
 const DIR5 = path.join(FULL_DIR, "run5");
 const DIR6 = path.join(FULL_DIR, "run6");
+const DIR7 = path.join(FULL_DIR, "run7");
 const DIR5_WORKER = path.join(FULL_DIR, "worker5");
+const DIR7_WORKER = path.join(FULL_DIR, "worker7");
+const DIR8_WORKER = path.join(FULL_DIR, "worker8");
 const IP_A = "203.0.113.10";
 const IP_B = "198.51.100.20";
 const FFMPEG = path.join(ROOT, "node_modules", "ffmpeg-static", "ffmpeg");
@@ -356,11 +361,12 @@ function makeWorkerEnv(dir, extra = {}) {
   };
 }
 
-async function startWorkerProcess(dir, extra = {}) {
+async function startWorkerProcess(dir, extra = {}, options = {}) {
+  const root = options.root || ROOT;
   const child = spawn(
     process.execPath,
-    ["--import", path.join(ROOT, "tests/full/hook.mjs"), "worker.js"],
-    { cwd: ROOT, env: makeWorkerEnv(dir, extra), stdio: ["ignore", "pipe", "pipe"] }
+    ["--import", path.join(ROOT, "tests/full/hook.mjs"), path.join(root, "worker.js")],
+    { cwd: root, env: makeWorkerEnv(dir, extra), stdio: ["ignore", "pipe", "pipe"] }
   );
   const logs = [];
   child.stdout.on("data", (d) => logs.push(d.toString()));
@@ -392,6 +398,78 @@ async function stopProcess(child) {
       clearTimeout(timer);
       resolve();
     });
+  });
+}
+
+async function stopPid(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return;
+  try {
+    process.kill(pid, "SIGTERM");
+  } catch {
+    return;
+  }
+  const start = Date.now();
+  while (Date.now() - start < 3000) {
+    try {
+      process.kill(pid, 0);
+    } catch {
+      return;
+    }
+    await sleep(100);
+  }
+  try {
+    process.kill(pid, "SIGKILL");
+  } catch {
+    // déjà arrêté
+  }
+}
+
+function readPidFile(pidPath) {
+  try {
+    const pid = Number(fs.readFileSync(pidPath, "utf8").trim());
+    return Number.isInteger(pid) && pid > 0 ? pid : null;
+  } catch {
+    return null;
+  }
+}
+
+function copyWorkerInstall(dest) {
+  fs.rmSync(dest, { recursive: true, force: true });
+  for (const rel of WORKER_PACKAGE_FILES) {
+    const target = path.join(dest, rel);
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    fs.copyFileSync(path.join(ROOT, rel), target);
+  }
+  fs.chmodSync(path.join(dest, "bin", "tk.mjs"), 0o755);
+  fs.chmodSync(path.join(dest, "scripts", "install-tk.sh"), 0o755);
+  // Les dépendances npm (ffmpeg-static) restent celles du dossier du projet.
+  const modules = path.join(dest, "node_modules");
+  if (!fs.existsSync(modules)) fs.symlinkSync(path.join(ROOT, "node_modules"), modules, "dir");
+}
+
+function runCommand(command, args, { cwd = ROOT, env = process.env, timeoutMs = 30_000 } = {}) {
+  return new Promise((resolve) => {
+    const child = spawn(command, args, { cwd, env, stdio: ["ignore", "pipe", "pipe"] });
+    const chunks = [];
+    let done = false;
+    let timer = setTimeout(() => {
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        // déjà arrêté
+      }
+    }, timeoutMs);
+    const finish = (status, signal) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      // Laisse arriver la fin de la sortie déjà envoyée.
+      setTimeout(() => resolve({ status, signal, output: chunks.join("") }), 150);
+    };
+    child.stdout.on("data", (d) => chunks.push(d.toString()));
+    child.stderr.on("data", (d) => chunks.push(d.toString()));
+    child.on("error", () => finish(1, null));
+    child.on("exit", (code, signal) => finish(code, signal));
   });
 }
 
@@ -470,7 +548,10 @@ let server3 = null;
 let server4 = null;
 let server5 = null;
 let server6 = null;
+let server7 = null;
 let worker5 = null;
+let worker7 = null;
+let worker8 = null;
 let workerLogs = [];
 let serverLogs = [];
 try {
@@ -485,6 +566,7 @@ try {
   fs.mkdirSync(DIR4, { recursive: true });
   fs.mkdirSync(DIR5, { recursive: true });
   fs.mkdirSync(DIR6, { recursive: true });
+  fs.mkdirSync(DIR7, { recursive: true });
   fs.mkdirSync(DIR5_WORKER, { recursive: true });
   const samplePath = path.join(FULL_DIR, "sample.mp4");
   const cover1Path = path.join(FULL_DIR, "cover1.png");
@@ -2654,6 +2736,381 @@ try {
 
   }
 
+  {
+  console.log("7g. Cadence lente, paquet worker, mise à jour à distance et commande tk update");
+  server7 = await startServer(DIR7, 3317, {
+    WORKER_LOCAL: "0",
+    WORKER_DISTRIBUTED: "on",
+    WORKER_LEASE_SECONDS: "6",
+  });
+  createUserInDir(DIR7, BOB_USER, BOB_PASS);
+  const admin7 = makeClient(server7.base);
+  const bob7 = makeClient(server7.base);
+  eq((await admin7.login(ADMIN_USER, ADMIN_PASS)).status, 200, "Connexion admin sur le serveur 7 (mise à jour worker)");
+  eq((await bob7.login(BOB_USER, BOB_PASS)).status, 200, "Connexion de bob sur le serveur 7 (mise à jour worker)");
+
+  res = await admin4.request("GET", "/api/workers");
+  check(
+    res.status === 200 && res.data?.leaseSeconds === 180 && res.data?.heartbeatMs === 60000,
+    "Dashboard par défaut : bail de 180 s et heartbeat toutes les 60 s"
+  );
+  check(
+    res.data?.offlineWindowMs === 125000,
+    "Fenêtre en ligne par défaut cohérente : 125 s (2 heartbeats + 5 s, plafonnée au bail)"
+  );
+  const cfgSource7 = fs.readFileSync(path.join(ROOT, "lib", "config.js"), "utf8");
+  const runnerSource7 = fs.readFileSync(path.join(ROOT, "lib", "worker-runner.js"), "utf8");
+  const workersSource7 = fs.readFileSync(path.join(ROOT, "lib", "workers.js"), "utf8");
+  check(
+    /intEnv\("WORKER_LEASE_SECONDS", 180, 2, 600\)/.test(cfgSource7) &&
+      /intEnv\("WORKER_POLL_MS", 60_000, 100, 300_000\)/.test(runnerSource7) &&
+      /intEnv\("WORKER_HEARTBEAT_MS", 60_000, 200, 300_000\)/.test(runnerSource7),
+    "Défauts worker : bail 180 s, poll 60 000 ms, heartbeat 60 000 ms"
+  );
+  check(
+    /Math\.min\(60_000, Math\.max\(200, Math\.floor\(leaseMs\(\) \/ 3\)\)\)/.test(workersSource7) &&
+      /heartbeatIntervalMs\(\) \* 2 \+ 5000/.test(workersSource7),
+    "Cadence serveur : heartbeat plafonné à 60 s et fenêtre en ligne dérivée du heartbeat"
+  );
+
+  res = await admin7.request("POST", "/api/workers", { json: { name: "Worker maj", concurrency: 1 } });
+  const token7 = res.data?.token || "";
+  const workerId7 = res.data?.worker?.id || "";
+  check(res.status === 201 && Boolean(token7) && UUID_RE_TEST(workerId7), "Worker dédié créé sur le serveur 7");
+
+  const workerApi7 = async (authToken, pathname, { method = "POST", body, headers = {} } = {}) => {
+    const h = { ...headers };
+    if (authToken) h.Authorization = `Bearer ${authToken}`;
+    if (body !== undefined) h["Content-Type"] = "application/json";
+    const response = await fetch(`${server7.base}${pathname}`, {
+      method,
+      headers: h,
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+    });
+    const data = await response.json().catch(() => null);
+    return { status: response.status, data, headers: response.headers };
+  };
+
+  let pkgRes = await workerApi7("", "/api/workers/package", { method: "GET" });
+  eq(pkgRes.status, 401, "Paquet worker sans jeton refusé (401)");
+  pkgRes = await workerApi7("jeton-faux", "/api/workers/package/download", { method: "GET" });
+  eq(pkgRes.status, 401, "Téléchargement du paquet avec un mauvais jeton refusé (401)");
+  pkgRes = await workerApi7(token7, "/api/workers/package", { method: "GET" });
+  const pkgInfo = pkgRes.data || {};
+  check(
+    pkgRes.status === 200 && pkgRes.data?.ok && /^[0-9a-f]{12}$/.test(pkgInfo.version || "") &&
+      /^[0-9a-f]{64}$/.test(pkgInfo.checksum || "") && Number(pkgInfo.size) > 1000 &&
+      Array.isArray(pkgInfo.files) && pkgInfo.files.includes("worker.js") &&
+      pkgInfo.files.includes("bin/tk.mjs") && pkgInfo.files.includes("lib/worker-runner.js") &&
+      pkgInfo.files.includes("lib/worker-update.js"),
+    "Paquet worker : version, empreinte SHA-256, taille et liste des fichiers exposées"
+  );
+  check(
+    !pkgInfo.files.includes(".env") && !pkgInfo.files.includes("users.json") &&
+      !pkgInfo.files.includes("server.js") && !pkgInfo.files.includes("README.md"),
+    "Paquet worker : aucun fichier de configuration, secret ou serveur inclus"
+  );
+  const pkgDownload = await fetch(`${server7.base}/api/workers/package/download`, {
+    headers: { Authorization: `Bearer ${token7}` },
+  });
+  const pkgBuffer = Buffer.from(await pkgDownload.arrayBuffer());
+  const pkgSha = crypto.createHash("sha256").update(pkgBuffer).digest("hex");
+  check(
+    pkgDownload.status === 200 && pkgSha === pkgInfo.checksum &&
+      pkgDownload.headers.get("x-worker-checksum") === pkgInfo.checksum &&
+      pkgDownload.headers.get("x-worker-version") === pkgInfo.version &&
+      pkgBuffer.length === pkgInfo.size,
+    "Téléchargement du paquet : empreinte et version conformes aux en-têtes et à l'annonce"
+  );
+  const pkgEntries = readZip(pkgBuffer);
+  check(
+    pkgEntries.length === WORKER_PACKAGE_FILES.length &&
+      pkgEntries.every((entry) => WORKER_PACKAGE_FILES.includes(entry.name)) &&
+      pkgEntries.every((entry) => !entry.data.includes(Buffer.from(token7))) &&
+      pkgEntries.every((entry) => !entry.data.includes(Buffer.from("test-session"))),
+    "Paquet ZIP : uniquement les fichiers source du worker, aucun jeton ni secret"
+  );
+  const verifiedPkg = verifyWorkerPackage(pkgBuffer, {
+    checksum: pkgInfo.checksum,
+    version: pkgInfo.version,
+  });
+  check(
+    verifiedPkg.version === pkgInfo.version && verifiedPkg.files.size === WORKER_PACKAGE_FILES.length,
+    "Paquet vérifié localement : version recalculée identique"
+  );
+  const tamperedPkg = Buffer.from(pkgBuffer);
+  tamperedPkg[tamperedPkg.length - 1] ^= 0xff;
+  let tamperError = null;
+  try {
+    verifyWorkerPackage(tamperedPkg, { checksum: pkgInfo.checksum, version: pkgInfo.version });
+  } catch (err) {
+    tamperError = err;
+  }
+  check(Boolean(tamperError) && /empreinte/i.test(tamperError.message), "Empreinte invalide : paquet altéré refusé");
+  let versionMismatchError = null;
+  try {
+    verifyWorkerPackage(pkgBuffer, { checksum: pkgInfo.checksum, version: "000000000000" });
+  } catch (err) {
+    versionMismatchError = err;
+  }
+  check(
+    Boolean(versionMismatchError) && /version annoncée/i.test(versionMismatchError.message),
+    "Paquet d'une autre version : refusé"
+  );
+
+  res = await bob7.request("POST", "/api/workers/update", { json: { id: workerId7 } });
+  eq(res.status, 403, "Demande de mise à jour refusée à un compte non-admin (403)");
+  res = await admin7.request("POST", "/api/workers/update", { json: { id: "00000000-0000-4000-8000-000000000000" } });
+  eq(res.status, 404, "Demande de mise à jour d'un worker inconnu refusée (404)");
+
+  // File d'attente de mise à jour : worker jamais connecté (ancien code, sans version).
+  res = await admin7.request("POST", "/api/workers/update", { json: { id: workerId7 } });
+  check(
+    res.status === 200 && res.data?.ok && res.data?.latestVersion === pkgInfo.version &&
+      Array.isArray(res.data?.workers) && res.data.workers.some((w) => w.id === workerId7),
+    "Dashboard : worker marqué à mettre à jour"
+  );
+  res = await admin7.request("GET", "/api/workers");
+  let view7 = res.data?.workers?.find((w) => w.id === workerId7);
+  check(
+    view7?.updateRequested === true && view7?.version === null &&
+      res.data?.workerPackage?.version === pkgInfo.version,
+    "Onglet Workers : paquet exposé et demande de mise à jour visible"
+  );
+  let claim7 = await workerApi7(token7, "/api/workers/claim", {
+    body: { name: "Worker maj", concurrency: 1 },
+  });
+  check(
+    claim7.status === 200 && claim7.data?.job === null && claim7.data?.update?.requested === false,
+    "Ancien worker sans version : continue de fonctionner, pas de mise à jour forcée"
+  );
+  res = await admin7.request("POST", "/api/workers/update", { json: { all: true } });
+  check(
+    res.status === 200 && res.data?.ok && Array.isArray(res.data?.workers) &&
+      res.data.workers.some((w) => w.id === workerId7),
+    "Dashboard : « Tout mettre à jour » marque les workers"
+  );
+  let hb7 = await workerApi7(token7, "/api/workers/heartbeat", {
+    body: { name: "Worker maj", concurrency: 1, version: pkgInfo.version },
+  });
+  check(
+    hb7.status === 200 && hb7.data?.leaseSeconds === 6 && hb7.data?.heartbeatMs === 2000 &&
+      hb7.data?.worker?.version === pkgInfo.version && hb7.data?.update?.requested === false,
+    "Heartbeat : bail 6 s → heartbeat 2 s, version enregistrée, demande effacée si à jour"
+  );
+  res = await admin7.request("GET", "/api/workers");
+  view7 = res.data?.workers?.find((w) => w.id === workerId7);
+  check(
+    view7?.version === pkgInfo.version && view7?.updateRequested === false && view7?.updateAvailable === false,
+    "Worker à jour : version affichée, aucune mise à jour en attente"
+  );
+  res = await admin7.request("POST", "/api/workers/update", { json: { id: workerId7 } });
+  hb7 = await workerApi7(token7, "/api/workers/heartbeat", {
+    body: { name: "Worker maj", concurrency: 1, version: "aaaaaaaaaaaa" },
+  });
+  check(
+    hb7.status === 200 && hb7.data?.update?.requested === true && hb7.data?.update?.version === pkgInfo.version,
+    "Ancienne version (empreinte différente) : mise à jour proposée au prochain contact"
+  );
+  claim7 = await workerApi7(token7, "/api/workers/claim", {
+    body: { name: "Worker maj", concurrency: 1, version: "aaaaaaaaaaaa" },
+  });
+  check(
+    claim7.status === 200 && claim7.data?.job === null && claim7.data?.update?.requested === true,
+    "Worker marqué à mettre à jour : aucun nouveau job réservé avant la mise à jour"
+  );
+  res = await admin7.request("DELETE", `/api/workers/${workerId7}`);
+  check(res.status === 200 && res.data?.ok, "Worker « Worker maj » révoqué après les tests de file d'attente");
+
+  // Mise à jour automatique depuis le Dashboard : le worker applique le paquet et redémarre.
+  res = await admin7.request("POST", "/api/workers", { json: { name: "Worker auto", concurrency: 1 } });
+  const tokenAuto = res.data?.token || "";
+  const workerIdAuto = res.data?.worker?.id || "";
+  copyWorkerInstall(DIR7_WORKER);
+  fs.appendFileSync(path.join(DIR7_WORKER, "lib", "worker-runner.js"), "\n// version de test (avant mise à jour)\n");
+  const tamperedVersion = computeInstalledWorkerVersion(DIR7_WORKER);
+  check(
+    /^[0-9a-f]{12}$/.test(tamperedVersion || "") && tamperedVersion !== pkgInfo.version,
+    `Installation locale modifiée : version distincte du paquet (${tamperedVersion})`
+  );
+  worker7 = await startWorkerProcess(
+    DIR7_WORKER,
+    {
+      WORKER_SERVER_URL: server7.base,
+      WORKER_TOKEN: tokenAuto,
+      WORKER_NAME: "Worker auto",
+      WORKER_CONCURRENCY: "1",
+      WORKER_POLL_MS: "300",
+      WORKER_HEARTBEAT_MS: "400",
+    },
+    { root: DIR7_WORKER }
+  );
+  await waitFor(
+    async () => {
+      const response = await admin7.request("GET", "/api/workers");
+      const view = response.data?.workers?.find((w) => w.id === workerIdAuto);
+      return view && view.online && view.version === tamperedVersion;
+    },
+    10_000,
+    "connexion du worker local à sa version de test"
+  );
+  res = await admin7.request("GET", "/api/workers");
+  view7 = res.data?.workers?.find((w) => w.id === workerIdAuto);
+  check(
+    view7?.online && view7?.version === tamperedVersion && view7?.updateAvailable === true &&
+      view7?.updateRequested === false,
+    "Onglet Workers : version du worker affichée et mise à jour disponible"
+  );
+  const oldPid = readPidFile(path.join(DIR7_WORKER, "worker.pid"));
+  check(Boolean(oldPid) && oldPid === worker7.child.pid, "Worker local : fichier worker.pid écrit avec son PID");
+  res = await admin7.request("POST", "/api/workers/update", { json: { id: workerIdAuto } });
+  check(res.status === 200 && res.data?.ok, "Dashboard : clic « Mettre à jour » envoyé pour le worker");
+  await waitFor(
+    async () => {
+      const response = await admin7.request("GET", "/api/workers");
+      const view = response.data?.workers?.find((w) => w.id === workerIdAuto);
+      return (
+        view && view.online && view.version === pkgInfo.version &&
+        view.updateRequested === false && view.updateAvailable === false
+      );
+    },
+    20_000,
+    "mise à jour automatique du worker et nouvelle version"
+  );
+  res = await admin7.request("GET", "/api/workers");
+  view7 = res.data?.workers?.find((w) => w.id === workerIdAuto);
+  check(
+    view7?.version === pkgInfo.version && view7?.updateRequested === false && view7?.updateAvailable === false,
+    "Worker mis à jour depuis le Dashboard : nouvelle version renvoyée et demande effacée"
+  );
+  check(
+    fs.readFileSync(path.join(DIR7_WORKER, "lib", "worker-runner.js"), "utf8") ===
+      fs.readFileSync(path.join(ROOT, "lib", "worker-runner.js"), "utf8") &&
+      computeInstalledWorkerVersion(DIR7_WORKER) === pkgInfo.version,
+    "Fichiers du worker remplacés par ceux du paquet vérifié"
+  );
+  await waitFor(async () => worker7.child.exitCode !== null, 8000, "arrêt de l'ancien processus worker");
+  const newPid = readPidFile(path.join(DIR7_WORKER, "worker.pid"));
+  check(Boolean(newPid) && newPid !== oldPid, "Worker relancé par la mise à jour avec un nouveau PID");
+  await stopPid(newPid);
+
+  // Commande tk update sur une box + cadence lente (heartbeat imposé par le serveur).
+  res = await admin7.request("POST", "/api/workers", { json: { name: "Worker box", concurrency: 1 } });
+  const tokenBox = res.data?.token || "";
+  const workerIdBox = res.data?.worker?.id || "";
+  copyWorkerInstall(DIR8_WORKER);
+  fs.appendFileSync(path.join(DIR8_WORKER, "lib", "config.js"), "\n// version de test (box)\n");
+  const boxVersion = computeInstalledWorkerVersion(DIR8_WORKER);
+  check(boxVersion !== pkgInfo.version, "Installation box modifiée : version différente du paquet");
+  const tkBin = path.join(DIR8_WORKER, "bin", "tk.mjs");
+  check((fs.statSync(tkBin).mode & 0o111) !== 0, "Commande tk : fichier exécutable installé dans bin/");
+  const boxEnv = makeWorkerEnv(DIR8_WORKER, {
+    WORKER_SERVER_URL: server7.base,
+    WORKER_TOKEN: tokenBox,
+    WORKER_NAME: "Worker box",
+    WORKER_CONCURRENCY: "1",
+    WORKER_POLL_MS: "2000",
+  });
+  const tkHelp = await runCommand(process.execPath, [tkBin, "help"], { cwd: DIR8_WORKER, env: boxEnv });
+  check(tkHelp.status === 0 && /tk update/.test(tkHelp.output), "Commande tk : aide disponible");
+  const tkVersion = await runCommand(process.execPath, [tkBin, "version"], { cwd: DIR8_WORKER, env: boxEnv });
+  check(tkVersion.status === 0 && tkVersion.output.includes(boxVersion), "Commande tk : version installée affichée");
+  worker8 = await startWorkerProcess(
+    DIR8_WORKER,
+    {
+      WORKER_SERVER_URL: server7.base,
+      WORKER_TOKEN: tokenBox,
+      WORKER_NAME: "Worker box",
+      WORKER_CONCURRENCY: "1",
+      WORKER_POLL_MS: "2000",
+    },
+    { root: DIR8_WORKER }
+  );
+  await waitFor(
+    async () => {
+      const response = await admin7.request("GET", "/api/workers");
+      const view = response.data?.workers?.find((w) => w.id === workerIdBox);
+      return view && view.online && view.version === boxVersion;
+    },
+    10_000,
+    "connexion du worker box à cadence lente"
+  );
+  await sleep(6800);
+  res = await admin7.request("GET", "/api/workers");
+  view7 = res.data?.workers?.find((w) => w.id === workerIdBox);
+  check(view7?.online === true, "Cadence lente : le worker qui contacte toutes les 2 s reste vu en ligne");
+
+  const cliUpdate = await runCommand(process.execPath, [tkBin, "update"], {
+    cwd: DIR8_WORKER,
+    env: boxEnv,
+  });
+  check(
+    cliUpdate.status === 0 && /Mise à jour du worker/.test(cliUpdate.output) &&
+      cliUpdate.output.includes(pkgInfo.version),
+    "tk update : télécharge, vérifie et applique le paquet depuis le Dashboard"
+  );
+  check(
+    computeInstalledWorkerVersion(DIR8_WORKER) === pkgInfo.version &&
+      fs.readFileSync(path.join(DIR8_WORKER, "lib", "config.js"), "utf8") ===
+        fs.readFileSync(path.join(ROOT, "lib", "config.js"), "utf8"),
+    "tk update : fichiers installés remplacés par la version du paquet"
+  );
+  await waitFor(async () => worker8.child.exitCode !== null, 8000, "arrêt de l'ancien worker box par tk update");
+  const boxNewPid = readPidFile(path.join(DIR8_WORKER, "worker.pid"));
+  check(Boolean(boxNewPid) && boxNewPid !== worker8.child.pid, "tk update : worker relancé avec un nouveau PID");
+  await waitFor(
+    async () => {
+      const response = await admin7.request("GET", "/api/workers");
+      const view = response.data?.workers?.find((w) => w.id === workerIdBox);
+      return view && view.online && view.version === pkgInfo.version;
+    },
+    15_000,
+    "nouvelle version du worker box visible après tk update"
+  );
+  check(true, "Worker relancé par tk update : nouvelle version visible dans l'onglet Workers");
+  const cliAgain = await runCommand(process.execPath, [tkBin, "update"], {
+    cwd: DIR8_WORKER,
+    env: boxEnv,
+  });
+  check(cliAgain.status === 0 && /déjà à jour/i.test(cliAgain.output), "tk update : deuxième lancement indique déjà à jour");
+
+  // Fenêtre en ligne : toujours en ligne avant le bail, hors ligne à son expiration.
+  const stoppedAt = Date.now();
+  await stopPid(boxNewPid);
+  await sleep(3300);
+  res = await admin7.request("GET", "/api/workers");
+  view7 = res.data?.workers?.find((w) => w.id === workerIdBox);
+  check(view7?.online === true, "Fenêtre en ligne : worker encore vu en ligne juste après son arrêt");
+  await waitFor(
+    async () => {
+      const response = await admin7.request("GET", "/api/workers");
+      const view = response.data?.workers?.find((w) => w.id === workerIdBox);
+      return view && view.online === false && view.status === "offline";
+    },
+    4500,
+    "passage hors ligne à l'expiration du bail"
+  );
+  check(
+    Date.now() - stoppedAt < 10_000,
+    "Fenêtre en ligne plafonnée au bail : worker arrêté vu hors ligne en moins de 10 s"
+  );
+
+  const workersUiJs7 = fs.readFileSync(path.join(ROOT, "public", "js", "workers.js"), "utf8");
+  const indexHtml7 = fs.readFileSync(path.join(ROOT, "public", "index.html"), "utf8");
+  check(
+    /\/api\/workers\/update/.test(workersUiJs7) && /data-action="update"/.test(workersUiJs7) &&
+      /worker-version/.test(workersUiJs7) &&
+      /id="workersUpdateAll"/.test(indexHtml7),
+    "Onglet Workers : version par worker, bouton Mettre à jour et Tout mettre à jour"
+  );
+  const installScript7 = fs.readFileSync(path.join(ROOT, "scripts", "install-tk.sh"), "utf8");
+  const pkgJson7 = JSON.parse(fs.readFileSync(path.join(ROOT, "package.json"), "utf8"));
+  check(
+    /ln -sfn/.test(installScript7) && /tk\.mjs/.test(installScript7) && pkgJson7.bin?.tk === "./bin/tk.mjs",
+    "Installation de tk : bin npm et script d'installation dans le PATH"
+  );
+  }
+
   console.log("8. Vérification finale des journaux et du stockage local");
   const allLogs = [...mongooseLogs(mock.logs), ...serverLogs].join("\n");
   check(!allLogs.includes(ADMIN_PASS) && !allLogs.includes(BOB_PASS), "Aucun mot de passe en clair dans les journaux");
@@ -2662,7 +3119,7 @@ try {
   failures.push(`Erreur inattendue : ${err.message}`);
   console.error("ERREUR TEST :", err);
 } finally {
-  workerLogs.push(...(worker5?.logs || []));
+  workerLogs.push(...(worker5?.logs || []), ...(worker7?.logs || []), ...(worker8?.logs || []));
   serverLogs = [
     ...(server1?.logs || []),
     ...(server2?.logs || []),
@@ -2670,14 +3127,22 @@ try {
     ...(server4?.logs || []),
     ...(server5?.logs || []),
     ...(server6?.logs || []),
+    ...(server7?.logs || []),
   ];
   await stopProcess(worker5?.child);
+  await stopProcess(worker7?.child);
+  await stopProcess(worker8?.child);
+  for (const dir of [DIR7_WORKER, DIR8_WORKER]) {
+    const pid = readPidFile(path.join(dir, "worker.pid"));
+    if (pid) await stopPid(pid);
+  }
   await stopServer(server1);
   await stopServer(server2);
   await stopServer(server3);
   await stopServer(server4);
   await stopServer(server5);
   await stopServer(server6);
+  await stopServer(server7);
   try {
     mock.child.kill("SIGTERM");
   } catch {

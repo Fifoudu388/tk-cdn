@@ -9,6 +9,7 @@
   const countEl = $("workersCount");
   const badgeEl = $("workersBadge");
   const refreshBtn = $("workersRefresh");
+  const updateAllBtn = $("workersUpdateAll");
   const messageEl = $("workerMessage");
   const form = $("workerForm");
   const nameInput = $("workerNameInput");
@@ -122,6 +123,7 @@
     const envNote = data.envTokenConfigured
       ? " Un jeton partagé WORKER_TOKEN est aussi accepté sur le serveur."
       : "";
+    const packageVersion = data.workerPackage?.version || "";
     summaryEl.innerHTML = `
       <div class="workers-mode ${distributed ? "is-distributed" : ""}">
         <div>
@@ -138,7 +140,7 @@
       <p class="workers-note">
         Le serveur principal garde les comptes, les médias, les clés et Dropbox. Un worker a besoin
         de <code>WORKER_SERVER_URL</code>, <code>WORKER_TOKEN</code> et de FFmpeg ; il reçoit la
-        configuration TikTok du serveur.${escapeHtml(envNote)}
+        configuration TikTok du serveur.${escapeHtml(envNote)}${packageVersion ? ` Version du paquet worker : <code>${escapeHtml(packageVersion)}</code>.` : ""}
       </p>`;
   }
 
@@ -162,6 +164,22 @@
             .join("")}</div>`
         : `<p class="worker-idle">${worker.online ? "Aucun job en cours." : "Aucun contact récent avec le serveur."}</p>`;
 
+    const latestVersion = state.data?.workerPackage?.version || "";
+    const versionLabel =
+      worker.source === "local"
+        ? "Serveur"
+        : worker.version
+          ? `Version ${worker.version}${worker.updateAvailable && latestVersion ? ` (paquet ${latestVersion})` : ""}`
+          : "Version inconnue";
+    const updateControl =
+      worker.source === "local"
+        ? ""
+        : worker.updateRequested
+          ? `<span class="worker-update-pending">Mise à jour demandée</span>`
+          : `<button type="button" class="btn ghost btn-sm" data-action="update" data-id="${escapeHtml(worker.id)}"${worker.version && !worker.updateAvailable ? " disabled" : ""}${
+              worker.version ? "" : ' title="Ancienne version : lance « tk update » une fois sur la box"'
+            }>Mettre à jour</button>`;
+
     const actions = worker.managed
       ? `<button type="button" class="btn danger btn-sm" data-action="delete" data-id="${escapeHtml(worker.id)}">Révoquer</button>`
       : worker.source === "env"
@@ -184,10 +202,11 @@
             </div>
             <div class="worker-meta">
               <span>${Number(worker.activeJobs?.length) || 0} / ${Number(worker.concurrency) || 1} ${Number(worker.concurrency) > 1 ? "jobs simultanés" : "job simultané"}</span>
+              <span class="worker-version">${escapeHtml(versionLabel)}</span>
               <span>${escapeHtml(lastSeenText)}</span>
             </div>
           </div>
-          <div class="worker-actions">${actions}</div>
+          <div class="worker-actions">${updateControl}${actions}</div>
         </div>
         ${jobsHtml}
       </article>`;
@@ -289,6 +308,29 @@
     }
   }
 
+  async function requestUpdate(payload) {
+    try {
+      const response = await fetch("/api/workers/update", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(data.error || `Erreur HTTP ${response.status}`);
+      const count = Array.isArray(data.workers) ? data.workers.length : 1;
+      toast(
+        payload.all
+          ? `Mise à jour demandée pour ${count} worker(s).`
+          : "Mise à jour demandée : appliquée au prochain contact du worker.",
+        "ok"
+      );
+      await load({ silent: true });
+    } catch (err) {
+      showMessage(`Mise à jour impossible : ${err.message}`);
+      toast(`Mise à jour impossible : ${err.message}`, "error");
+    }
+  }
+
   async function revokeWorker() {
     const worker = state.pendingDelete;
     if (!worker || state.deleting) return;
@@ -340,7 +382,13 @@
     createWorker();
   });
   refreshBtn?.addEventListener("click", () => load().finally(schedule));
+  updateAllBtn?.addEventListener("click", () => requestUpdate({ all: true }));
   listEl?.addEventListener("click", (event) => {
+    const updateButton = event.target.closest("[data-action='update']");
+    if (updateButton) {
+      if (!updateButton.disabled) requestUpdate({ id: updateButton.dataset.id });
+      return;
+    }
     const button = event.target.closest("[data-action='delete']");
     if (!button) return;
     const workers = Array.isArray(state.data?.workers) ? state.data.workers : [];

@@ -1,12 +1,17 @@
 {
   "name": "tk-cdn",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "private": true,
   "type": "module",
   "description": "Convertit une vidéo en HLS chiffré AES-128, caché dans des PNG hébergés sur le CDN de TikTok.",
+  "bin": {
+    "tk": "./bin/tk.mjs"
+  },
   "scripts": {
     "start": "node server.js",
     "worker": "node worker.js",
+    "tk": "node bin/tk.mjs",
+    "install:tk": "bash scripts/install-tk.sh",
     "dropbox:auth": "node scripts/dropbox-auth.mjs"
   },
   "dependencies": {

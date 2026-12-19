@@ -4202,7 +4202,17 @@ body.login-page {
   flex: 0 0 auto;
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 0.5rem;
+}
+
+.worker-version {
+  color: var(--faint);
+}
+
+.worker-update-pending {
+  font-size: 0.78rem;
+  color: var(--accent-soft);
 }
 
 .worker-hint-inline {
