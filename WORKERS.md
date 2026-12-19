@@ -415,7 +415,7 @@ npm run worker
 
 ### Fichier `.env` local (facultatif)
 
-Le worker charge un fichier `.env` à la racine du projet s'il existe. Pour un worker local, tu peux donc mettre les variables dans `.env` (format `.env`, avec guillemets pour les valeurs contenant des espaces) :
+Au démarrage, `node worker.js` charge le fichier `.env` du **dossier du worker** (le dossier qui contient `worker.js`, résolu par rapport au script et non au dossier courant) avant de lire les variables et d'importer la configuration. Il suffit donc de lancer `node worker.js` : inutile d'ajouter `--env-file` ni d'exporter les variables à la main. Pour un worker local, tu peux mettre les variables dans `.env` (format `.env`, avec guillemets pour les valeurs contenant des espaces, commentaires `#`, lignes vides et préfixe `export` acceptés) :
 
 ```env
 WORKER_SERVER_URL=https://tk-cdn-production.up.railway.app
@@ -424,7 +424,12 @@ WORKER_NAME="Mon PC"
 WORKER_CONCURRENCY=1
 ```
 
-Ne commite jamais ce fichier : `.env` est dans `.gitignore`. Si le même dossier contient aussi le `.env` du Dashboard avec `TIKTOK_ORG_ID` et `TIKTOK_COOKIE`, le worker les lira et les utilisera en priorité (c'est le comportement prévu pour une configuration TikTok propre). Les variables d'environnement du shell restent prioritaires sur `.env`.
+- Le worker utilise `process.loadEnvFile` de Node s'il existe, sinon un analyseur `.env` intégré (utile avec les Node 20 antérieurs à 20.12).
+- Quand le `.env` est chargé, le worker l'indique sans aucune valeur : `[worker] fichier .env chargé depuis /chemin/.env (N variable(s)).`
+- **Les variables déjà définies dans l'environnement restent prioritaires** sur le fichier (shell, `export`, unité systemd `Environment=`/`EnvironmentFile=`, variables Railway). Si un comportement inattendu persiste, vérifier avec `printenv WORKER_SERVER_URL` que le shell ou le service ne définit pas déjà l'ancienne valeur.
+- Les valeurs ne sont jamais affichées dans les journaux (ni `WORKER_TOKEN`, ni les autres).
+- `tk` (`tk update`, `tk version`) charge le même `.env` de la même façon. Après `tk update`, le worker relancé hérite des variables du processus parent et relit de toute façon le `.env` du dossier.
+- Ne commite jamais ce fichier : `.env` est dans `.gitignore`. Si le même dossier contient aussi le `.env` du Dashboard avec `TIKTOK_ORG_ID` et `TIKTOK_COOKIE`, le worker les lira et les utilisera en priorité (c'est le comportement prévu pour une configuration TikTok propre).
 
 ### Lancer le worker en service
 
@@ -451,7 +456,7 @@ tk update          # vérifie la version, télécharge, contrôle l'empreinte, r
 tk update --force  # réinstalle la même version
 ```
 
-- `tk update` lit `WORKER_SERVER_URL`, `WORKER_TOKEN`, `WORKER_NAME`, `DATA_DIR` dans les variables d'environnement ou dans le `.env` du dossier du worker. Il n'utilise ni git ni GitHub.
+- `tk update` lit `WORKER_SERVER_URL`, `WORKER_TOKEN`, `WORKER_NAME`, `DATA_DIR` dans les variables d'environnement ou dans le `.env` du dossier du worker (même chargement que `node worker.js` : chemin depuis le dossier du script, shell prioritaire, aucune valeur loguée). Il n'utilise ni git ni GitHub.
 - Il vérifie que le paquet est plus récent que la version installée (empreinte calculée sur le contenu des fichiers), contrôle l'empreinte SHA-256 du ZIP, remplace les fichiers source de façon atomique (`.tmp` puis renommage), sans toucher à `.env`, `users.json` ni aux données.
 - S'il trouve `<DATA_DIR>/worker.pid` (écrit par le worker au démarrage) et que ce PID est bien un processus `worker.js`, il l'arrête (`SIGTERM`, puis `SIGKILL` après 8 s), applique la mise à jour et relance `node worker.js` en arrière-plan. Sinon il applique la mise à jour et demande de démarrer le worker avec `node worker.js`.
 - `tk update` met à jour les fichiers source, pas `node_modules` : lancer `npm ci` seulement si `package-lock.json` a changé.
@@ -718,6 +723,7 @@ Le worker télécharge la source complète dans son propre dossier de travail :
 |---|---|---|---|
 | Le worker ne démarre pas et s'arrête tout de suite | Variables obligatoires manquantes | Renseigner `WORKER_SERVER_URL` et `WORKER_TOKEN` sur le service worker | `Démarrage refusé : WORKER_SERVER_URL et WORKER_TOKEN sont obligatoires pour lancer un worker FFmpeg.` |
 | Le worker s'arrête au démarrage | URL mal formée | Vérifier qu'il n'y a pas d'espace, de faute de frappe ou de caractère interdit ; ne pas mettre `/api` ni `/login` | `Démarrage refusé : WORKER_SERVER_URL n'est pas une adresse valide.` |
+| Le worker ignore le `.env` et utilise une autre URL ou un autre nom | `.env` absent du dossier de `worker.js`, ou variable déjà définie dans l'environnement (shell, service, Railway) qui reste prioritaire | Vérifier que `.env` est dans le dossier qui contient `worker.js` ; lancer `printenv WORKER_SERVER_URL WORKER_NAME` et retirer les variables du shell ou du service ; vérifier que la box exécute le code corrigé (`tk update` après redéploiement du Dashboard, journal `[worker] fichier .env chargé depuis ...`) | `[worker] fichier .env chargé depuis /chemin/.env (N variable(s)).` (absent si le fichier n'est pas trouvé ni lu) |
 | Le worker s'arrête au démarrage | HTTP au lieu de HTTPS vers un serveur distant | Mettre l'URL publique `https://...` du Dashboard ; `http://localhost` est accepté uniquement en local | `Démarrage refusé : WORKER_SERVER_URL doit utiliser HTTPS (HTTP est accepté uniquement vers localhost). Le jeton worker et la clé AES ne doivent pas circuler en clair.` |
 | Le worker s'arrête peu après `prêt` avec `HTTP 401` | Jeton faux, révoqué, ou recopié avec des guillemets/espaces | Recopier le jeton exact depuis Railway, recréer le worker dans **Workers** si le jeton est perdu, redéployer | `[worker] Jeton refusé par le serveur (HTTP 401). Vérifie WORKER_TOKEN (ou recrée le worker dans l'interface admin). Arrêt du worker.` |
 | Le worker boucle sur des erreurs `HTTP 429` | Trop d'échecs d'authentification depuis la même IP (30 en 15 min) | Corriger le jeton puis attendre 10 minutes, ou redéployer depuis une autre IP | Serveur : `Trop de tentatives d'authentification worker. Réessaie plus tard.` Worker : `[worker] heartbeat : ...` / `[worker] file de jobs : ...` |
@@ -880,7 +886,7 @@ Rappels pour ce service :
 
 ### 14.4 Worker local — fichier `.env`
 
-À placer à la racine d'une copie locale du projet (fichier `.env`, ignoré par Git) :
+À placer dans le dossier du worker (à la racine d'une copie locale du projet, fichier `.env`, ignoré par Git) :
 
 ```env
 WORKER_SERVER_URL=https://tk-cdn-production.up.railway.app
@@ -889,12 +895,14 @@ WORKER_NAME="Mon PC"
 WORKER_CONCURRENCY=1
 ```
 
-Puis lancer :
+Puis lancer (le `.env` est lu automatiquement, sans `--env-file` ni `export`) :
 
 ```bash
 npm install
-npm run worker
+node worker.js
 ```
+
+Vérifier au démarrage la ligne `[worker] fichier .env chargé depuis /chemin/.env (4 variable(s)).` puis `Worker FFmpeg « Mon PC » prêt ... : serveur https://tk-cdn-production.up.railway.app`. Si le shell ou le service définit déjà `WORKER_SERVER_URL` ou `WORKER_TOKEN`, ces valeurs restent prioritaires : les retirer (`unset WORKER_SERVER_URL`) ou corriger le service.
 
 ### 14.5 Worker local — PowerShell Windows
 

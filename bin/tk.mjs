@@ -6,16 +6,22 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { loadEnvFile } from "../lib/env.js";
 
 const BIN_PATH = fs.realpathSync(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(path.dirname(BIN_PATH), "..");
+
+// Charge le .env du dossier du worker (résolu depuis le script, pas depuis le
+// dossier courant) avant de lire les variables. Le shell reste prioritaire et
+// aucune valeur n'est loguée.
+loadEnvFile(ROOT);
 
 // Même dossier de travail par défaut que worker.js (fichier worker.pid).
 if (!process.env.DATA_DIR) {
   process.env.DATA_DIR = path.join(os.tmpdir(), "tkcdn-worker");
 }
 
-const { config } = await import("../lib/config.js"); // charge aussi le .env du dossier
+const { config } = await import("../lib/config.js");
 const { computeInstalledWorkerVersion } = await import("../lib/worker-package.js");
 const {
   WorkerUpdateError,

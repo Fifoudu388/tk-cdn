@@ -2,6 +2,14 @@
 
 ## Non publié — 19 décembre 2026
 
+### Le worker et `tk` chargent vraiment leur fichier `.env`
+
+- `worker.js` charge désormais le `.env` de son dossier (chemin résolu par rapport au script, pas au dossier courant) au tout début du démarrage, avant de lire les variables et d'importer la configuration. Il utilise `process.loadEnvFile` si disponible, sinon un analyseur `.env` intégré (guillemets, commentaires, lignes vides, préfixe `export`). Les variables déjà définies dans l'environnement (shell, service, Railway) restent prioritaires. Aucune valeur n'est journalisée.
+- Nouveau module partagé `lib/env.js` (ajouté au paquet worker) utilisé par `worker.js`, `bin/tk.mjs` et `lib/config.js` : `tk update` et `tk version` lisent le même `.env`, et le worker relancé après mise à jour hérite des variables puis relit le `.env`.
+- Journal au démarrage du worker : `[worker] fichier .env chargé depuis /chemin/.env (N variable(s)).` (chemin et nombre seulement).
+- Tests d'intégration ajoutés : worker lancé hors de son dossier avec `.env` (URL, jeton et nom lus dans le fichier), priorité des variables du shell (`WORKER_NAME`, `WORKER_TOKEN`, `WORKER_SERVER_URL`), `tk update` avec `.env` seul et avec jeton du shell prioritaire, analyseur `.env` local.
+- `WORKERS.md` mis à jour (chargement du `.env`, dépannage, section 14.4).
+
 ### Boutons « Tout envoyer » et « Tout récupérer » dans l'onglet Workers
 
 - L'onglet **Workers** contient une carte **Sauvegarde Dropbox** avec deux boutons réservés à l'administrateur : **Tout envoyer** lance immédiatement la sauvegarde de tout l'état (`tkcdn-state.zip` : comptes, dossiers et médias, couvertures, fiches des contenus, configuration des workers) et affiche la date/heure, les compteurs et le fichier ; **Tout récupérer** demande confirmation avant de remplacer les données locales, puis restaure tout l'état et les archives vidéo absentes localement.

@@ -9,6 +9,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { createZip, readZip } from "../../lib/archive.js";
 import { createPublicPlayToken } from "../../lib/media.js";
 import { extractSegment } from "../../lib/png.js";
+import { parseEnvContent } from "../../lib/env.js";
 import { validateWorkerPlaylist } from "../../lib/workers.js";
 import { WORKER_PACKAGE_FILES, computeInstalledWorkerVersion } from "../../lib/worker-package.js";
 import { verifyWorkerPackage } from "../../lib/worker-update.js";
@@ -30,6 +31,7 @@ const DIR10 = path.join(FULL_DIR, "run10");
 const DIR5_WORKER = path.join(FULL_DIR, "worker5");
 const DIR7_WORKER = path.join(FULL_DIR, "worker7");
 const DIR8_WORKER = path.join(FULL_DIR, "worker8");
+const DIR11_WORKER = path.join(FULL_DIR, "worker11");
 const IP_A = "203.0.113.10";
 const IP_B = "198.51.100.20";
 const FFMPEG = path.join(ROOT, "node_modules", "ffmpeg-static", "ffmpeg");
@@ -558,6 +560,9 @@ let server10 = null;
 let worker5 = null;
 let worker7 = null;
 let worker8 = null;
+let worker11 = null;
+let worker11Shell = null;
+let worker11Url = null;
 let workerLogs = [];
 let serverLogs = [];
 try {
@@ -3500,6 +3505,151 @@ try {
   );
   }
 
+  console.log("7j. Le worker lit son fichier .env (dossier du script, shell prioritaire)");
+  const parsedEnvTest = parseEnvContent(
+    '# commentaire\nA=simple\nB="avec espaces et # dièse"\nC=\'guillemets simples\'\nexport D=exporte\nE=valeur # commentaire de fin\n\n'
+  );
+  check(
+    parsedEnvTest.A === "simple" &&
+      parsedEnvTest.B === "avec espaces et # dièse" &&
+      parsedEnvTest.C === "guillemets simples" &&
+      parsedEnvTest.D === "exporte" &&
+      parsedEnvTest.E === "valeur",
+    "Analyseur .env local : guillemets, commentaires, lignes vides et export"
+  );
+  const admin7env = makeClient(server7.base);
+  eq((await admin7env.login(ADMIN_USER, ADMIN_PASS)).status, 200, "Connexion admin sur le serveur 7 pour le test du fichier .env");
+  res = await admin7env.request("POST", "/api/workers", { json: { name: "Worker env fichier", concurrency: 1 } });
+  const tokenEnvFile = res.data?.token || "";
+  const workerIdEnvFile = res.data?.worker?.id || "";
+  check(
+    res.status === 201 && Boolean(tokenEnvFile) && UUID_RE_TEST(workerIdEnvFile),
+    "Worker dédié créé pour le test du fichier .env"
+  );
+  copyWorkerInstall(DIR11_WORKER);
+  const workerDataDir11 = path.join(FULL_DIR, "worker11-data");
+  const workerDataDir11Shell = path.join(FULL_DIR, "worker11-data-shell");
+  const workerDataDir11Url = path.join(FULL_DIR, "worker11-data-url");
+  fs.writeFileSync(
+    path.join(DIR11_WORKER, ".env"),
+    [
+      "# configuration locale du worker",
+      `WORKER_SERVER_URL=${server7.base}`,
+      `WORKER_TOKEN=${tokenEnvFile}`,
+      'WORKER_NAME="Worker env fichier"',
+      "export WORKER_CONCURRENCY=1",
+      "WORKER_POLL_MS=300",
+      "WORKER_HEARTBEAT_MS=400",
+      "",
+    ].join("\n"),
+    { mode: 0o600 }
+  );
+  const workerEnvWithoutFileVars = (dir) => {
+    const env = makeWorkerEnv(dir);
+    for (const key of [
+      "WORKER_SERVER_URL",
+      "WORKER_TOKEN",
+      "WORKER_NAME",
+      "WORKER_CONCURRENCY",
+      "WORKER_POLL_MS",
+      "WORKER_HEARTBEAT_MS",
+    ]) {
+      delete env[key];
+    }
+    return env;
+  };
+  const spawnEnvWorker = (env, cwd = FULL_DIR) => {
+    const child = spawn(
+      process.execPath,
+      ["--import", path.join(ROOT, "tests/full/hook.mjs"), path.join(DIR11_WORKER, "worker.js")],
+      { cwd, env, stdio: ["ignore", "pipe", "pipe"] }
+    );
+    const logs = [];
+    child.stdout.on("data", (d) => logs.push(d.toString()));
+    child.stderr.on("data", (d) => logs.push(d.toString()));
+    return { child, logs, output: () => logs.join("") };
+  };
+  // 1) Variables absentes du shell : tout vient du .env, lancé hors du dossier du worker.
+  worker11 = spawnEnvWorker(workerEnvWithoutFileVars(workerDataDir11));
+  await waitFor(
+    async () => worker11.child.exitCode === null && worker11.output().includes("prêt"),
+    15_000,
+    "démarrage du worker avec fichier .env"
+  );
+  check(
+    worker11.output().includes("[worker] fichier .env chargé") &&
+      worker11.output().includes(`serveur ${server7.base}`) &&
+      worker11.output().includes("« Worker env fichier »"),
+    "Worker lancé hors de son dossier : WORKER_SERVER_URL, WORKER_TOKEN et WORKER_NAME lus dans .env"
+  );
+  await waitFor(
+    async () => {
+      const response = await admin7env.request("GET", "/api/workers");
+      const view = response.data?.workers?.find((w) => w.id === workerIdEnvFile);
+      return view && view.online;
+    },
+    10_000,
+    "connexion du worker configuré par .env"
+  );
+  check(true, "Worker configuré par .env reconnu en ligne par le Dashboard");
+  // 2) Variables déjà dans l'environnement : elles priment sur le .env.
+  worker11Shell = spawnEnvWorker({
+    ...workerEnvWithoutFileVars(workerDataDir11Shell),
+    WORKER_SERVER_URL: server7.base,
+    WORKER_TOKEN: "jeton-du-shell-invalide",
+    WORKER_NAME: "Worker env shell",
+  });
+  await waitFor(
+    async () =>
+      worker11Shell.child.exitCode !== null || worker11Shell.output().includes("Jeton refusé"),
+    15_000,
+    "worker avec variables d'environnement prioritaires"
+  );
+  check(
+    worker11Shell.output().includes("« Worker env shell »") &&
+      worker11Shell.output().includes(`serveur ${server7.base}`) &&
+      worker11Shell.output().includes("Jeton refusé") &&
+      !worker11Shell.output().includes("« Worker env fichier »"),
+    "Priorité à l'environnement : WORKER_NAME et WORKER_TOKEN du shell priment sur .env"
+  );
+  await stopProcess(worker11Shell.child);
+  worker11Url = spawnEnvWorker({
+    ...workerEnvWithoutFileVars(workerDataDir11Url),
+    WORKER_SERVER_URL: "http://127.0.0.1:9",
+  });
+  await waitFor(
+    async () => worker11Url.child.exitCode !== null || worker11Url.output().includes("prêt"),
+    15_000,
+    "worker avec WORKER_SERVER_URL prioritaire"
+  );
+  check(
+    worker11Url.output().includes("serveur http://127.0.0.1:9") &&
+      !worker11Url.output().includes(`serveur ${server7.base}`),
+    "Priorité à l'environnement : WORKER_SERVER_URL du shell prime sur .env"
+  );
+  await stopProcess(worker11Url.child);
+  // 3) La commande tk lit le même .env (sans variables dans l'environnement).
+  const tkEnvFileOnly = workerEnvWithoutFileVars(path.join(FULL_DIR, "worker11-tk-data"));
+  const tkEnvOnly = await runCommand(
+    process.execPath,
+    [path.join(DIR11_WORKER, "bin", "tk.mjs"), "update"],
+    { cwd: FULL_DIR, env: tkEnvFileOnly }
+  );
+  check(
+    tkEnvOnly.status === 0 && /déjà à jour/i.test(tkEnvOnly.output) &&
+      tkEnvOnly.output.includes(computeInstalledWorkerVersion(DIR11_WORKER)),
+    "tk update lit WORKER_SERVER_URL et WORKER_TOKEN dans le .env du dossier du worker"
+  );
+  const tkEnvPriority = await runCommand(
+    process.execPath,
+    [path.join(DIR11_WORKER, "bin", "tk.mjs"), "update"],
+    { cwd: FULL_DIR, env: { ...tkEnvFileOnly, WORKER_TOKEN: "jeton-du-shell-invalide" } }
+  );
+  check(
+    tkEnvPriority.status !== 0 && /Jeton refusé/i.test(tkEnvPriority.output),
+    "tk update : WORKER_TOKEN du shell prioritaire sur le .env"
+  );
+
   console.log("8. Vérification finale des journaux et du stockage local");
   const allLogs = [...mongooseLogs(mock.logs), ...serverLogs].join("\n");
   check(!allLogs.includes(ADMIN_PASS) && !allLogs.includes(BOB_PASS), "Aucun mot de passe en clair dans les journaux");
@@ -3508,7 +3658,14 @@ try {
   failures.push(`Erreur inattendue : ${err.message}`);
   console.error("ERREUR TEST :", err);
 } finally {
-  workerLogs.push(...(worker5?.logs || []), ...(worker7?.logs || []), ...(worker8?.logs || []));
+  workerLogs.push(
+    ...(worker5?.logs || []),
+    ...(worker7?.logs || []),
+    ...(worker8?.logs || []),
+    ...(worker11?.logs || []),
+    ...(worker11Shell?.logs || []),
+    ...(worker11Url?.logs || [])
+  );
   serverLogs = [
     ...(server1?.logs || []),
     ...(server2?.logs || []),
@@ -3524,7 +3681,18 @@ try {
   await stopProcess(worker5?.child);
   await stopProcess(worker7?.child);
   await stopProcess(worker8?.child);
+  await stopProcess(worker11?.child);
+  await stopProcess(worker11Shell?.child);
+  await stopProcess(worker11Url?.child);
   for (const dir of [DIR7_WORKER, DIR8_WORKER]) {
+    const pid = readPidFile(path.join(dir, "worker.pid"));
+    if (pid) await stopPid(pid);
+  }
+  for (const dir of [
+    path.join(FULL_DIR, "worker11-data"),
+    path.join(FULL_DIR, "worker11-data-shell"),
+    path.join(FULL_DIR, "worker11-data-url"),
+  ]) {
     const pid = readPidFile(path.join(dir, "worker.pid"));
     if (pid) await stopPid(pid);
   }
