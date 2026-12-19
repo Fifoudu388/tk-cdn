@@ -28,6 +28,7 @@ const DIR7 = path.join(FULL_DIR, "run7");
 const DIR8 = path.join(FULL_DIR, "run8");
 const DIR9 = path.join(FULL_DIR, "run9");
 const DIR10 = path.join(FULL_DIR, "run10");
+const DIR12 = path.join(FULL_DIR, "run12");
 const DIR5_WORKER = path.join(FULL_DIR, "worker5");
 const DIR7_WORKER = path.join(FULL_DIR, "worker7");
 const DIR8_WORKER = path.join(FULL_DIR, "worker8");
@@ -557,6 +558,7 @@ let server7 = null;
 let server8 = null;
 let server9 = null;
 let server10 = null;
+let server12 = null;
 let worker5 = null;
 let worker7 = null;
 let worker8 = null;
@@ -581,6 +583,7 @@ try {
   fs.mkdirSync(DIR8, { recursive: true });
   fs.mkdirSync(DIR9, { recursive: true });
   fs.mkdirSync(DIR10, { recursive: true });
+  fs.mkdirSync(DIR12, { recursive: true });
   fs.mkdirSync(DIR5_WORKER, { recursive: true });
   const samplePath = path.join(FULL_DIR, "sample.mp4");
   const cover1Path = path.join(FULL_DIR, "cover1.png");
@@ -2455,7 +2458,21 @@ try {
   await waitFor(
     async () => {
       const response = await admin5.request("GET", `/api/jobs/${id5}`);
-      return response.data?.status === "queued";
+      if (response.data?.status !== "queued") return false;
+      // La remise en file met à jour la mémoire puis écrit job.json : attendre
+      // les deux pour éviter une lecture disque juste avant l'écriture.
+      try {
+        const disk = JSON.parse(fs.readFileSync(path.join(DIR5, "outputs", id5, "job.json"), "utf8"));
+        return(
+          disk.status === "queued" &&
+          disk.attempts === 1 &&
+          disk.leaseId === null &&
+          disk.workerId === null &&
+          disk.workerName === null
+        );
+      } catch {
+        return false;
+      }
     },
     10_000,
     "remise en file après expiration du bail"
@@ -3650,6 +3667,201 @@ try {
     "tk update : WORKER_TOKEN du shell prioritaire sur le .env"
   );
 
+  console.log("7k. Ordre de priorité des workers : préféré, repli, persistance et nettoyage");
+  server12 = await startServer(DIR12, 3321, {
+    WORKER_LOCAL: "0",
+    WORKER_DISTRIBUTED: "on",
+    WORKER_LEASE_SECONDS: "2",
+    WORKER_MAX_ATTEMPTS: "2",
+    DROPBOX_APP_KEY: "",
+    DROPBOX_APP_SECRET: "",
+    DROPBOX_REFRESH_TOKEN: "",
+  });
+  createUserInDir(DIR12, BOB_USER, BOB_PASS);
+  const admin12 = makeClient(server12.base);
+  const bob12 = makeClient(server12.base);
+  const anon12 = makeClient(server12.base);
+  eq((await admin12.login(ADMIN_USER, ADMIN_PASS)).status, 200, "Connexion admin sur le serveur 12 (priorité des workers)");
+  eq((await bob12.login(BOB_USER, BOB_PASS)).status, 200, "Connexion de bob sur le serveur 12 (priorité des workers)");
+  let res12 = await admin12.request("POST", "/api/workers", { json: { name: "Worker alpha", concurrency: 2 } });
+  const tokenAlpha = res12.data?.token || "";
+  const workerIdAlpha = res12.data?.worker?.id || "";
+  check(res12.status === 201 && Boolean(tokenAlpha) && UUID_RE_TEST(workerIdAlpha), "Création du worker alpha (2 jobs simultanés)");
+  res12 = await admin12.request("POST", "/api/workers", { json: { name: "Worker beta", concurrency: 1 } });
+  const tokenBeta = res12.data?.token || "";
+  const workerIdBeta = res12.data?.worker?.id || "";
+  check(res12.status === 201 && Boolean(tokenBeta) && UUID_RE_TEST(workerIdBeta), "Création du worker beta (1 job simultané)");
+  res12 = await admin12.request("GET", "/api/workers");
+  const viewAlpha12 = res12.data?.workers?.find((worker) => worker.id === workerIdAlpha);
+  const viewBeta12 = res12.data?.workers?.find((worker) => worker.id === workerIdBeta);
+  check(
+    res12.status === 200 &&
+      Array.isArray(res12.data?.priority) &&
+      res12.data.priority[0] === workerIdAlpha &&
+      res12.data.priority[1] === workerIdBeta &&
+      res12.data.preferredWorkerId === workerIdAlpha &&
+      viewAlpha12?.priorityRank === 1 && viewAlpha12?.preferred === true &&
+      viewBeta12?.priorityRank === 2 && viewBeta12?.preferred === false,
+    "Ordre de priorité par défaut : workers dédiés classés dans leur ordre de création"
+  );
+  check(
+    !res12.data.priority.includes("local") &&
+      res12.data.workers.find((worker) => worker.source === "local")?.priorityRank === null,
+    "Le serveur principal (worker local) n'entre pas dans l'ordre de priorité"
+  );
+  eq(
+    (await anon12.request("POST", "/api/workers/priority", { json: { order: [workerIdBeta, workerIdAlpha] } })).status,
+    401,
+    "POST /api/workers/priority sans session refusé (401)"
+  );
+  eq(
+    (await bob12.request("POST", "/api/workers/priority", { json: { order: [workerIdBeta, workerIdAlpha] } })).status,
+    403,
+    "POST /api/workers/priority refusé à un compte non-admin (403)"
+  );
+  eq(
+    (await admin12.request("POST", "/api/workers/priority", { json: { order: "pas-une-liste" } })).status,
+    400,
+    "Ordre de priorité invalide refusé (400)"
+  );
+  eq(
+    (await admin12.request("POST", "/api/workers/priority", { json: { order: ["local", workerIdAlpha] } })).status,
+    400,
+    "Worker local refusé dans l'ordre de priorité (400)"
+  );
+  res12 = await admin12.request("POST", "/api/workers/priority", { json: { order: [workerIdBeta, workerIdAlpha] } });
+  check(
+    res12.status === 200 && res12.data?.ok &&
+      res12.data?.priority?.[0] === workerIdBeta && res12.data?.priority?.[1] === workerIdAlpha,
+    "Worker beta désigné comme worker préféré (\"Préféré\" / montée dans l'ordre)"
+  );
+  res12 = await admin12.request("GET", "/api/workers");
+  const externalOrder12 = (res12.data?.workers || [])
+    .filter((worker) => worker.source !== "local")
+    .map((worker) => worker.id);
+  check(
+    res12.data?.priority?.[0] === workerIdBeta &&
+      res12.data?.preferredWorkerId === workerIdBeta &&
+      res12.data.workers.find((worker) => worker.id === workerIdBeta)?.preferred === true &&
+      res12.data.workers.find((worker) => worker.id === workerIdAlpha)?.priorityRank === 2 &&
+      externalOrder12[0] === workerIdBeta && externalOrder12[1] === workerIdAlpha,
+    "Interface admin : ordre de priorité, préféré et rangs exposés, workers triés par priorité"
+  );
+  const store12 = JSON.parse(fs.readFileSync(path.join(DIR12, "data", "workers.json"), "utf8"));
+  check(
+    Array.isArray(store12.priority) &&
+      store12.priority[0] === workerIdBeta && store12.priority[1] === workerIdAlpha,
+    "Ordre de priorité enregistré dans workers.json"
+  );
+  const workerApi12 = async (authToken, pathname, body) => {
+    const response = await fetch(`${server12.base}${pathname}`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${authToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify(body),
+    });
+    const data = await response.json().catch(() => null);
+    return { status: response.status, data };
+  };
+  await workerApi12(tokenAlpha, "/api/workers/heartbeat", { name: "Worker alpha", concurrency: 2 });
+  await workerApi12(tokenBeta, "/api/workers/heartbeat", { name: "Worker beta", concurrency: 1 });
+  const upPriority1 = await uploadOnly(admin12, server12.base, samplePath, "Priorite job 1.mp4", 2);
+  const jobPriority1 = upPriority1.id;
+  check(upPriority1.status === 202 && Boolean(jobPriority1), "Job 1 mis en file pour le test de priorité");
+  let claim12 = await workerApi12(tokenAlpha, "/api/workers/claim", { name: "Worker alpha", concurrency: 2 });
+  check(
+    claim12.status === 200 && claim12.data?.job === null,
+    "Worker moins prioritaire : aucun job tant que le worker préféré est en ligne et disponible"
+  );
+  res12 = await admin12.request("GET", `/api/jobs/${jobPriority1}`);
+  check(res12.data?.status === "queued", "Le job reste en attente pour le worker préféré");
+  const claimBeta = await workerApi12(tokenBeta, "/api/workers/claim", { name: "Worker beta", concurrency: 1 });
+  const leaseBeta1 = claimBeta.data?.job?.leaseId || "";
+  check(
+    claimBeta.status === 200 && claimBeta.data?.job?.id === jobPriority1 &&
+      Boolean(claimBeta.data?.job?.leaseId),
+    "Worker préféré : reçoit le job en premier"
+  );
+  const upPriority2 = await uploadOnly(admin12, server12.base, samplePath, "Priorite job 2.mp4", 2);
+  const jobPriority2 = upPriority2.id;
+  const claimAlpha2 = await workerApi12(tokenAlpha, "/api/workers/claim", { name: "Worker alpha", concurrency: 2 });
+  const leaseAlpha2 = claimAlpha2.data?.job?.leaseId || "";
+  check(
+    claimAlpha2.status === 200 && claimAlpha2.data?.job?.id === jobPriority2,
+    "Worker préféré saturé (concurrence atteinte) : le job passe au worker suivant"
+  );
+  await workerApi12(tokenBeta, `/api/workers/jobs/${jobPriority1}/fail`, {
+    leaseId: leaseBeta1,
+    error: "Test priorité : job libéré.",
+    retryable: false,
+  });
+  await workerApi12(tokenAlpha, `/api/workers/jobs/${jobPriority2}/fail`, {
+    leaseId: leaseAlpha2,
+    error: "Test priorité : job libéré.",
+    retryable: false,
+  });
+  const upPriority3 = await uploadOnly(admin12, server12.base, samplePath, "Priorite job 3.mp4", 2);
+  const jobPriority3 = upPriority3.id;
+  await sleep(2300);
+  await workerApi12(tokenAlpha, "/api/workers/heartbeat", { name: "Worker alpha", concurrency: 2 });
+  const claimOffline = await workerApi12(tokenAlpha, "/api/workers/claim", { name: "Worker alpha", concurrency: 2 });
+  check(
+    claimOffline.status === 200 && claimOffline.data?.job?.id === jobPriority3,
+    "Worker préféré hors ligne : le job va au worker suivant dans la liste"
+  );
+  const workersUiJs9 = fs.readFileSync(path.join(ROOT, "public", "js", "workers.js"), "utf8");
+  const indexHtml9 = fs.readFileSync(path.join(ROOT, "public", "index.html"), "utf8");
+  const uiCss9 = fs.readFileSync(path.join(ROOT, "public", "style.css"), "utf8");
+  check(
+    /\/api\/workers\/priority/.test(workersUiJs9) &&
+      /data-action="priority-up"/.test(workersUiJs9) &&
+      /data-action="priority-down"/.test(workersUiJs9) &&
+      /data-action="priority-preferred"/.test(workersUiJs9) &&
+      /currentPriorityOrder/.test(workersUiJs9),
+    "Onglet Workers : boutons monter, descendre et Préféré reliés à /api/workers/priority"
+  );
+  check(
+    /workers-priority-note/.test(indexHtml9) && /Ordre de priorité/.test(indexHtml9) &&
+      /\.worker-priority-tag/.test(uiCss9) && /\.worker-priority-controls/.test(uiCss9),
+    "Onglet Workers : note d'ordre de priorité et badges de priorité stylés"
+  );
+  await stopServer(server12);
+  server12 = null;
+  server12 = await startServer(DIR12, 3321, {
+    WORKER_LOCAL: "0",
+    WORKER_DISTRIBUTED: "on",
+    WORKER_LEASE_SECONDS: "2",
+    WORKER_MAX_ATTEMPTS: "2",
+    DROPBOX_APP_KEY: "",
+    DROPBOX_APP_SECRET: "",
+    DROPBOX_REFRESH_TOKEN: "",
+  });
+  const admin12b = makeClient(server12.base);
+  eq((await admin12b.login(ADMIN_USER, ADMIN_PASS)).status, 200, "Reconnexion admin après redémarrage du serveur 12");
+  res12 = await admin12b.request("GET", "/api/workers");
+  check(
+    res12.status === 200 &&
+      res12.data?.priority?.[0] === workerIdBeta &&
+      res12.data?.priority?.[1] === workerIdAlpha &&
+      res12.data?.preferredWorkerId === workerIdBeta,
+    "Redémarrage du serveur : ordre de priorité restauré depuis workers.json"
+  );
+  res12 = await admin12b.request("DELETE", `/api/workers/${workerIdBeta}`);
+  check(res12.status === 200 && res12.data?.ok, "Révocation du worker préféré");
+  res12 = await admin12b.request("GET", "/api/workers");
+  const storeAfterDelete12 = JSON.parse(fs.readFileSync(path.join(DIR12, "data", "workers.json"), "utf8"));
+  check(
+    Array.isArray(res12.data?.priority) &&
+      res12.data.priority.length === 1 &&
+      res12.data.priority[0] === workerIdAlpha &&
+      Array.isArray(storeAfterDelete12.priority) &&
+      storeAfterDelete12.priority.length === 1 &&
+      storeAfterDelete12.priority[0] === workerIdAlpha,
+    "Worker révoqué retiré de l'ordre de priorité (workers.json nettoyé)"
+  );
+
   console.log("8. Vérification finale des journaux et du stockage local");
   const allLogs = [...mongooseLogs(mock.logs), ...serverLogs].join("\n");
   check(!allLogs.includes(ADMIN_PASS) && !allLogs.includes(BOB_PASS), "Aucun mot de passe en clair dans les journaux");
@@ -3677,6 +3889,7 @@ try {
     ...(server8?.logs || []),
     ...(server9?.logs || []),
     ...(server10?.logs || []),
+    ...(server12?.logs || []),
   ];
   await stopProcess(worker5?.child);
   await stopProcess(worker7?.child);
@@ -3706,6 +3919,7 @@ try {
   await stopServer(server8);
   await stopServer(server9);
   await stopServer(server10);
+  await stopServer(server12);
   try {
     mock.child.kill("SIGTERM");
   } catch {

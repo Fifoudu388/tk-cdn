@@ -43,6 +43,7 @@
     pendingDelete: null,
     deleting: false,
     dropboxBusy: false,
+    priorityBusy: false,
   };
 
   // Rafraîchissement automatique de l'état des workers (statut, dernier
@@ -239,6 +240,66 @@
     return `il y a ${minutes} min`;
   }
 
+  // Ordre de priorité affiché : la liste du serveur, complétée par les workers
+  // externes présents mais pas encore classés. Le serveur principal est exclu.
+  function currentPriorityOrder(data) {
+    const workers = Array.isArray(data?.workers) ? data.workers : [];
+    const external = workers.filter((worker) => worker.source !== "local").map((worker) => worker.id);
+    const known = new Set(external);
+    const order = [];
+    for (const id of Array.isArray(data?.priority) ? data.priority : []) {
+      if (known.has(id) && !order.includes(id)) order.push(id);
+    }
+    for (const id of external) {
+      if (!order.includes(id)) order.push(id);
+    }
+    return order;
+  }
+
+  async function movePriority(action, id) {
+    if (state.priorityBusy || !state.data) return;
+    const order = currentPriorityOrder(state.data);
+    const index = order.indexOf(id);
+    if (index < 0) return;
+    const next = order.slice();
+    if (action === "priority-up" && index > 0) {
+      [next[index - 1], next[index]] = [next[index], next[index - 1]];
+    } else if (action === "priority-down" && index < order.length - 1) {
+      [next[index + 1], next[index]] = [next[index], next[index + 1]];
+    } else if (action === "priority-preferred" && index > 0) {
+      next.splice(index, 1);
+      next.unshift(id);
+    } else {
+      return;
+    }
+    state.priorityBusy = true;
+    try {
+      const response = await fetch("/api/workers/priority", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ order: next }),
+      });
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(payload.error || `Erreur HTTP ${response.status}`);
+      const target = (state.data.workers || []).find((worker) => worker.id === id);
+      const label = target?.name || "Worker";
+      toast(
+        action === "priority-preferred"
+          ? `« ${label} » est maintenant le worker préféré.`
+          : action === "priority-up"
+            ? `« ${label} » est monté dans l'ordre de priorité.`
+            : `« ${label} » est descendu dans l'ordre de priorité.`,
+        "ok"
+      );
+      await load({ silent: true });
+    } catch (err) {
+      showMessage(`Ordre de priorité non enregistré : ${err.message}`);
+      toast(`Ordre de priorité impossible : ${err.message}`, "error");
+    } finally {
+      state.priorityBusy = false;
+    }
+  }
+
   function statusInfo(worker) {
     if (worker.status === "busy") {
       return { label: "En cours", className: "live" };
@@ -292,6 +353,25 @@
 
   function workerCardHtml(worker) {
     const info = statusInfo(worker);
+    const priorityOrder = currentPriorityOrder(state.data);
+    const priorityIndex = worker.source === "local" ? -1 : priorityOrder.indexOf(worker.id);
+    const priorityRank = priorityIndex >= 0 ? priorityIndex + 1 : 0;
+    const priorityBadge =
+      worker.source === "local"
+        ? ""
+        : priorityRank === 1
+          ? `<span class="worker-priority-tag is-preferred">Préféré</span>`
+          : priorityRank > 0
+            ? `<span class="worker-priority-tag">Priorité ${priorityRank}</span>`
+            : "";
+    const priorityControls =
+      worker.source === "local"
+        ? ""
+        : `<div class="worker-priority-controls" role="group" aria-label="Ordre de priorité de ${escapeHtml(worker.name)}">
+            <button type="button" class="btn ghost btn-sm" data-action="priority-up" data-id="${escapeHtml(worker.id)}" title="Monter dans l'ordre de priorité" aria-label="Monter ${escapeHtml(worker.name)}"${priorityRank <= 1 ? " disabled" : ""}>↑</button>
+            <button type="button" class="btn ghost btn-sm" data-action="priority-down" data-id="${escapeHtml(worker.id)}" title="Descendre dans l'ordre de priorité" aria-label="Descendre ${escapeHtml(worker.name)}"${priorityRank === 0 || priorityRank >= priorityOrder.length ? " disabled" : ""}>↓</button>
+            <button type="button" class="btn ghost btn-sm" data-action="priority-preferred" data-id="${escapeHtml(worker.id)}" title="Utiliser ce worker en premier"${priorityRank === 1 ? " disabled" : ""}>Préféré</button>
+          </div>`;
     const activeJobs = Array.isArray(worker.activeJobs) ? worker.activeJobs : [];
     const jobsHtml =
       activeJobs.length > 0
@@ -345,6 +425,7 @@
               <h3 class="worker-name">${escapeHtml(worker.name)}</h3>
               <span class="status-tag ${info.className}">${escapeHtml(info.label)}</span>
               <span class="worker-source">${escapeHtml(sourceLabel(worker))}</span>
+              ${priorityBadge}
             </div>
             <div class="worker-meta">
               <span>${Number(worker.activeJobs?.length) || 0} / ${Number(worker.concurrency) || 1} ${Number(worker.concurrency) > 1 ? "jobs simultanés" : "job simultané"}</span>
@@ -352,7 +433,7 @@
               <span>${escapeHtml(lastSeenText)}</span>
             </div>
           </div>
-          <div class="worker-actions">${updateControl}${actions}</div>
+          <div class="worker-actions">${priorityControls}${updateControl}${actions}</div>
         </div>
         ${jobsHtml}
       </article>`;
@@ -537,6 +618,13 @@
   });
   dropboxRestoreOk?.addEventListener("click", () => restoreAllFromDropbox());
   listEl?.addEventListener("click", (event) => {
+    const priorityButton = event.target.closest(
+      "[data-action='priority-up'], [data-action='priority-down'], [data-action='priority-preferred']"
+    );
+    if (priorityButton) {
+      if (!priorityButton.disabled) movePriority(priorityButton.dataset.action, priorityButton.dataset.id);
+      return;
+    }
     const updateButton = event.target.closest("[data-action='update']");
     if (updateButton) {
       if (!updateButton.disabled) requestUpdate({ id: updateButton.dataset.id });

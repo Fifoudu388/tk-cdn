@@ -109,6 +109,7 @@ import {
   progressWorkerSegmentSource,
   requestWorkerUpdate,
   restoreWorkerStore,
+  setWorkerPriority,
   setWorkerStoreChangeHandler,
   startWorkerManager,
   validateWorkerLease,
@@ -1787,6 +1788,24 @@ app.post("/api/workers/update", express.json(), async (req, res) => {
       return res.status(err.statusCode).json({ error: err.userMessage || err.message });
     }
     console.error("[workers update]", err.message);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// Enregistre l'ordre de priorité des workers externes (worker préféré en tête).
+app.post("/api/workers/priority", express.json(), async (req, res) => {
+  res.setHeader("Cache-Control", "no-store");
+  if (!isAdminUser(req.user)) {
+    return res.status(403).json({ error: "La gestion des workers est réservée à l'administrateur." });
+  }
+  try {
+    const result = await setWorkerPriority(req.body?.order);
+    res.json(result);
+  } catch (err) {
+    if (err instanceof WorkerError) {
+      return res.status(err.statusCode).json({ error: err.userMessage || err.message });
+    }
+    console.error("[workers priority]", err.message);
     res.status(500).json({ error: err.message });
   }
 });

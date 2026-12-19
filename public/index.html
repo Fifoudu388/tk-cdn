@@ -569,6 +569,13 @@
           </div>
         </div>
 
+        <p class="workers-priority-note">
+          <strong>Ordre de priorité :</strong> le serveur confie chaque nouveau job au worker
+          le mieux classé qui est en ligne et sous sa capacité. S'il est hors ligne ou occupé,
+          le job va au worker suivant. Utilise les boutons ↑, ↓ ou <strong>Préféré</strong> sur
+          une carte pour changer l'ordre. Le serveur principal n'entre pas dans cet ordre.
+        </p>
+
         <div id="workersList" class="workers-list"></div>
         <div id="workersSkeleton" class="workers-list" hidden></div>
       </section>

@@ -4148,6 +4148,44 @@ body.login-page {
   margin-top: 0.65rem;
 }
 
+.workers-priority-note {
+  margin: 0 0 0.85rem;
+  color: var(--muted);
+  font-size: 0.84rem;
+  line-height: 1.5;
+}
+
+.worker-priority-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.08rem 0.45rem;
+  border-radius: 999px;
+  font-size: 0.68rem;
+  font-weight: 700;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+  color: var(--muted);
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid var(--border);
+}
+
+.worker-priority-tag.is-preferred {
+  color: #d9d3ff;
+  background: rgba(139, 124, 255, 0.22);
+  border-color: rgba(139, 124, 255, 0.42);
+}
+
+.worker-priority-controls {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+}
+
+.worker-priority-controls .btn {
+  padding: 0.25rem 0.55rem;
+}
+
 .workers-list {
   display: flex;
   flex-direction: column;
@@ -4329,6 +4367,10 @@ body.login-page {
   }
 
   .worker-actions {
+    width: 100%;
+  }
+
+  .worker-priority-controls {
     width: 100%;
   }
 }

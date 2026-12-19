@@ -2,6 +2,15 @@
 
 ## Non publié — 19 décembre 2026
 
+### Ordre de priorité des workers (worker préféré)
+
+- Nouvel ordre de priorité persisté dans `<DATA_DIR>/data/workers.json` (champ `priority`, inclus dans la sauvegarde Dropbox et restauré au démarrage). Par défaut, les workers dédiés sont classés dans leur ordre de création, puis les workers à jeton partagé. Un worker révoqué est retiré de l'ordre ; le serveur principal n'entre jamais dans l'ordre.
+- Attribution des jobs : le serveur confie un job en attente au worker externe le mieux classé qui est en ligne, sous sa capacité (`X / Y jobs simultanés`) et sans mise à jour en attente. Si le worker préféré est hors ligne ou saturé, le job passe au suivant dans la liste. Le worker local reste hors priorité.
+- Nouvelles routes API réservées à l'administrateur : `POST /api/workers/priority` (`{ "order": ["<id>", ...] }`, `401` sans session, `403` pour un compte non-admin, `400` pour une liste invalide ou contenant `local`) et `GET /api/workers` expose `priority`, `preferredWorkerId`, `priorityRank` et `preferred` par worker.
+- Onglet **Workers** : chaque carte de worker externe affiche un badge **Préféré** ou **Priorité N** et trois boutons : ↑ (monter), ↓ (descendre) et **Préféré** (placer en tête). L'ordre est enregistré immédiatement (`POST /api/workers/priority`) et déclenche la sauvegarde Dropbox. Les workers sont listés dans l'ordre de priorité.
+- Tests d'intégration ajoutés : ordre par défaut, désignation du préféré, contrôle `401`/`403`/`400`, worker non prioritaire qui ne prend rien tant que le préféré est disponible, passage au suivant quand le préféré est saturé puis hors ligne, persistance dans `workers.json`, restauration après redémarrage et nettoyage après révocation.
+- `WORKERS.md` mis à jour (section « Ordre de priorité des workers » et dépannage).
+
 ### Le worker et `tk` chargent vraiment leur fichier `.env`
 
 - `worker.js` charge désormais le `.env` de son dossier (chemin résolu par rapport au script, pas au dossier courant) au tout début du démarrage, avant de lire les variables et d'importer la configuration. Il utilise `process.loadEnvFile` si disponible, sinon un analyseur `.env` intégré (guillemets, commentaires, lignes vides, préfixe `export`). Les variables déjà définies dans l'environnement (shell, service, Railway) restent prioritaires. Aucune valeur n'est journalisée.
