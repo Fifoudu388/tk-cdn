@@ -4080,11 +4080,28 @@ try {
 
   const remoteIndexHtml = fs.readFileSync(path.join(ROOT, "public", "index.html"), "utf8");
   const remoteAppJs = fs.readFileSync(path.join(ROOT, "public", "js", "app.js"), "utf8");
+  const remoteCss = fs.readFileSync(path.join(ROOT, "public", "style.css"), "utf8");
   check(
     remoteIndexHtml.includes('id="mediaUrlInput"') &&
       remoteIndexHtml.includes('id="mediaRefererInput"') &&
       remoteIndexHtml.includes('id="mediaOriginInput"'),
     "Formulaire Convertir : champs lien, Referer et Origin présents"
+  );
+  check(
+    remoteIndexHtml.includes('placeholder="https://exemple.com/video.mp4"') &&
+      remoteIndexHtml.includes('placeholder="https://exemple.com/page"') &&
+      remoteIndexHtml.includes('placeholder="https://exemple.com"'),
+    "Formulaire Convertir : placeholders du lien, du Referer et de l'Origin présents"
+  );
+  const remoteOptionsCss = /\.remote-options\s*\{([^}]*)\}/.exec(remoteCss)?.[1] || "";
+  const remoteInputCss = /\.remote-input\s*\{([^}]*)\}/.exec(remoteCss)?.[1] || "";
+  check(
+    /display\s*:\s*flex/.test(remoteOptionsCss) &&
+      /flex-direction\s*:\s*column/.test(remoteOptionsCss) &&
+      !/repeat\(\s*2/.test(remoteOptionsCss) &&
+      /width\s*:\s*100%/.test(remoteOptionsCss) &&
+      /width\s*:\s*100%/.test(remoteInputCss),
+    "Formulaire Convertir : Referer et Origin sur leur propre ligne, pleine largeur (placeholders non coupés)"
   );
   check(
     /\/upload-url/.test(remoteAppJs) && /referer/i.test(remoteAppJs) && /origin/i.test(remoteAppJs),
