@@ -244,7 +244,7 @@ const upload = multer({
       cb(null);
     },
   },
-  limits: { fileSize: 4 * 1024 * 1024 * 1024, files: 1 }, // 4 Go
+  limits: { fileSize: 8 * 1024 * 1024 * 1024, files: 1 }, // 8 Go
 });
 
 // Archives de sauvegarde : petites, gardées en mémoire le temps de l'import.
@@ -3205,7 +3205,7 @@ app.use((err, req, res, next) => {
     }
     const message =
       err.code === "LIMIT_FILE_SIZE"
-        ? "La vidéo dépasse la limite de 4 Go."
+        ? "La vidéo dépasse la limite de 8 Go."
         : `Erreur d'envoi : ${err.message}`;
     return res.status(400).json({ error: message });
   }
@@ -3252,7 +3252,7 @@ await startWorkerManager({ runLocalJob: runQueuedLocalJob }).catch((err) => {
   console.warn("Gestionnaire de workers indisponible :", err.message);
 });
 
-app.listen(config.port, config.host, () => {
+const httpServer = app.listen(config.port, config.host, () => {
   console.log(`Serveur démarré sur http://${config.host}:${config.port} (données : ${config.dataDir})`);
   console.log(
     config.corsOrigins.length > 0
@@ -3293,3 +3293,7 @@ app.listen(config.port, config.host, () => {
     );
   }
 });
+// Un envoi de 5 à 8 Go peut dépasser 5 minutes. Le délai maximal de réception
+// d'une requête HTTP (300 s par défaut avec Node) est désactivé ; les en-têtes
+// restent protégés par headersTimeout (60 s par défaut).
+httpServer.requestTimeout = 0;

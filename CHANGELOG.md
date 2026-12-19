@@ -2,11 +2,19 @@
 
 ## Non publié — 19 décembre 2026
 
+### Limite des vidéos portée à 8 Go
+
+- La limite passe de 4 Go à 8 Go pour l'envoi local (`MAX_UPLOAD_BYTES` dans `lib/pipeline.js` et `multer` dans `server.js`), l'import par lien (`MAX_REMOTE_BYTES` dans `lib/remote-media.js`) et le téléchargement par le worker (`MAX_SOURCE_BYTES` dans `lib/worker-runner.js`).
+- Messages d'erreur, textes de l'interface (`public/index.html`, `public/js/app.js`), `README.md` et `WORKERS.md` mis à jour.
+- Espace disque : la taille réelle de la source est transmise au worker avant son téléchargement (lue sur le fichier du Dashboard et contrôlée aussi avec `Content-Length`), puis l'espace libre est vérifié après le téléchargement et avant la conversion. Le worker ne compte plus deux fois la source pendant FFmpeg (elle occupe déjà le disque) : un fichier de 5 à 8 Go n'est plus refusé à tort sur un disque juste dimensionné.
+- Délais : le délai maximal de réception d'une requête HTTP du serveur est désactivé (`requestTimeout = 0`) pour que l'envoi de 5 à 8 Go ne soit pas coupé après 5 minutes ; le téléchargement de la source par le worker passe de 10 à 60 minutes par tentative.
+- Tests ajoutés : limites à 8 Go, absence des anciens textes « 4 Go », taille réelle de la source envoyée au worker et contrôle disque sans double comptage, délais configurés.
+
 ### Ajouter un média par lien (Referer et Origin optionnels)
 
 - L'onglet **Convertir** accepte maintenant un lien HTTP(S) à la place d'un fichier : champ **Ou un lien vers une vidéo (MP4, M3U8, …)** et deux champs optionnels **Referer** et **Origin** pour les sites qui répondent `403` sans ces en-têtes. Les champs Referer et Origin sont affichés chacun sur leur propre ligne, en pleine largeur, comme le champ du lien.
 - Nouvelle route `POST /upload-url` (session requise, `202` avec `{ "jobId" }`) : le serveur télécharge le lien (redirections suivies, en-têtes `Referer` et `Origin` transmis), puis le média passe dans le pipeline habituel (`startJobFromStream` en conversion directe, `enqueueJobFromStream` en file distribuée), avec le même stockage `outputs/<id>/`, les mêmes envois TikTok et Dropbox et la même progression dans Status et Contenus.
-- Formats acceptés : fichier vidéo direct (MP4, MOV, WebM…) et playlist HLS `.m3u8` non chiffrée (variante de meilleure qualité choisie, segments et éventuel segment d'initialisation téléchargés à la suite avec les mêmes en-têtes ; playlist maître et relative URLs gérées). Limite de 4 Go.
+- Formats acceptés : fichier vidéo direct (MP4, MOV, WebM…) et playlist HLS `.m3u8` non chiffrée (variante de meilleure qualité choisie, segments et éventuel segment d'initialisation téléchargés à la suite avec les mêmes en-têtes ; playlist maître et relative URLs gérées). Limite de 8 Go.
 - Erreurs claires : lien absent ou invalide (`400`), lien source en `403` (message qui invite à ajouter un Referer ou un Origin), `404`/`410`, `401`, délai dépassé, page HTML au lieu d'une vidéo, playlist M3U8 chiffrée ou invalide (`502`/`413`).
 - Nouveau module `lib/remote-media.js` ; interface `public/index.html`, `public/js/app.js` et `public/style.css` mises à jour.
 - Tests d'intégration ajoutés : `401` sans session, lien non HTTP et lien invalide (`400`), `404` et `403` sans en-têtes avec message clair, refus d'une page HTML, téléchargement MP4 avec Referer et Origin puis conversion complète, redirection suivie, playlist M3U8 avec en-têtes transmis aux segments, présence dans Médias et Contenus, champs et envoi côté interface.

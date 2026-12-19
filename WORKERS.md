@@ -533,7 +533,7 @@ Le dispositif a été conçu pour qu'un worker compromis ou un jeton volé ne do
 - **Révocation d'un jeton partagé** : change `WORKER_TOKEN` sur le Dashboard, redéploie le serveur, puis mets à jour `WORKER_TOKEN` sur chaque worker et redéploie-les.
 - **Bail (lease)** : chaque job réclamé reçoit un bail unique. Un autre worker ne peut pas réclamer le même job. Toute requête du worker (progression, segment, source, fin, échec) vérifie le couple worker + bail. En cas de bail perdu ou expiré, le serveur répond `409` (`Réservation invalide : ce traitement appartient à un autre worker ou a été repris.` ou `Réservation expirée.`) et le worker arrête proprement son job sans écraser le travail d'un autre.
 - **Validation côté serveur** : le serveur vérifie la playlist renvoyée (balises HLS autorisées, une seule clé AES vers `/key/<id>?k=<jeton>`, segments exacts du job dans l'ordre, `ENDLIST` obligatoire), les noms d'images (`<id>-seg_xxxxx`), les URLs de segments et plafonne le nombre de segments. Un worker ne peut pas injecter d'URL externe ni rattacher ses segments à un autre contenu.
-- **Validation côté worker** : avant de télécharger, le worker vérifie que l'identifiant de job est un UUID, que le bail a un format valide, que `sourceUrl` et `keyUri` appartiennent bien à ce job et que `keyHex` fait 32 caractères hexadécimaux. La source est plafonnée à 4 Go et son téléchargement a un délai maximal de 10 minutes par tentative.
+- **Validation côté worker** : avant de télécharger, le worker vérifie que l'identifiant de job est un UUID, que le bail a un format valide, que `sourceUrl` et `keyUri` appartiennent bien à ce job et que `keyHex` fait 32 caractères hexadécimaux. La source est plafonnée à 8 Go et son téléchargement a un délai maximal de 60 minutes par tentative.
 
 ### Journaux
 
@@ -696,7 +696,8 @@ Fichiers associés :
 - **Contrôle avant upload** : le serveur vérifie l'espace pour la source et l'espace de travail avant d'accepter l'upload :
   - espace de travail : 2 segments estimés à 32 Mo + marge (max(64 Mo, 20 %)), soit environ **128 Mo** ;
   - `checkSpoolDiskSpace` : **taille de la source + environ 128 Mo**.
-- **Pendant l'upload** : l'espace est vérifié tous les **8 Mo** écrits, puis une dernière fois à la fin. La limite d'upload est de **4 Go**.
+  - Si la taille n'est pas connue avant l'envoi (envoi chunked, playlist HLS), l'espace est contrôlé pendant l'écriture, puis l'espace libre est vérifié à nouveau avant la conversion avec la source réellement écrite sur le disque.
+- **Pendant l'upload** : l'espace est vérifié tous les **8 Mo** écrits, puis une dernière fois à la fin. La limite d'upload est de **8 Go**.
 - **Messages d'erreur disque** (HTTP 507 ou message du job) :
   - `Espace disque insuffisant : X Mo libres, Y Mo nécessaires pour le travail en cours (segments et marge). Libère de l'espace sur le serveur puis réessaie.`
   - `Espace disque insuffisant pendant la conversion : X Mo libres, Y Mo nécessaires pour les segments en cours. La conversion a été arrêtée. Libère de l'espace sur le serveur puis reprends le contenu.`
@@ -712,16 +713,17 @@ Le worker télécharge la source complète dans son propre dossier de travail :
 
 ```text
 <DATA_DIR worker>/outputs/<id>/
-  source        (vidéo originale téléchargée, max 4 Go)
+  source        (vidéo originale téléchargée, max 8 Go)
   enc.key       (clé AES du job, écrite depuis keyHex)
   enc.keyinfo   (référence de clé pour FFmpeg)
   seg_*.ts      (un ou deux segments en cours : le pipeline met FFmpeg en pause quand 2 segments attendent)
   master.m3u8   (playlist produite par FFmpeg)
 ```
 
-- **Avant de commencer** : le worker vérifie l'espace libre pour l'espace de travail (≈ 128 Mo) puis pour la source + l'espace de travail (`checkSpoolDiskSpace(taille)`).
-- **Pendant FFmpeg** : il vérifie régulièrement que l'espace libre couvre `source + 2 segments (au moins 32 Mo chacun, ou la taille réelle observée) + réserve de 32 Mo`. En pratique, prévois au minimum **taille de la source + 150 Mo**, et davantage si les segments sont volumineux. En cas de manque de place, FFmpeg est arrêté proprement avec un message disque.
-- **Limites** : vidéo source plafonnée à **4 Go** ; téléchargement limité à **10 minutes** par tentative.
+- **Avant de télécharger** : le serveur envoie la taille réelle du fichier source (lue sur le Dashboard) ; le worker vérifie l'espace libre pour l'espace de travail (≈ 128 Mo) puis pour la source + l'espace de travail (`checkSpoolDiskSpace(taille)`). Il refait le contrôle avec l'en-tête `Content-Length` de la réponse avant d'écrire la source.
+- **Après le téléchargement** : il contrôle la taille réelle du fichier téléchargé (plafond 8 Go) puis l'espace de travail restant. L'espace libre mesuré tient déjà compte de la source qui occupe le disque.
+- **Pendant FFmpeg** : il vérifie régulièrement que l'espace libre couvre `2 segments (au moins 32 Mo chacun, ou la taille réelle observée) + réserve de 32 Mo`, sans compter une deuxième fois la source déjà présente. En pratique, prévois au minimum **taille de la source + 150 Mo**, et davantage si les segments sont volumineux. En cas de manque de place, FFmpeg est arrêté proprement avec un message disque.
+- **Limites** : vidéo source plafonnée à **8 Go** ; téléchargement limité à **60 minutes** par tentative.
 - **Nettoyage** : le dossier du job est supprimé après réussite, après échec signalé, ou après perte du bail. Il est aussi nettoyé au début du job suivant. Après un crash brutal répété, des dossiers `outputs/<uuid>` peuvent rester dans le `DATA_DIR` du worker : tu peux les supprimer à la main quand aucun job de ce worker ne tourne.
 - **Sur Railway** : l'image Docker définit `DATA_DIR=/data`. Sans volume, `/data` est sur le disque éphémère du conteneur. Vérifie que ce disque peut contenir ta plus grosse source + la marge. Un volume n'est pas obligatoire, mais il peut être utile si le disque temporaire est trop petit.
 - **En local** : par défaut `os.tmpdir()/tkcdn-worker` (par exemple `%TEMP%\tkcdn-worker` sous Windows, `/tmp/tkcdn-worker` sous Linux). Définis `DATA_DIR` vers un disque avec assez de place si besoin.
@@ -755,7 +757,7 @@ Le worker télécharge la source complète dans son propre dossier de travail :
 | **Reprendre** refuse le job | Source supprimée, ou job déjà actif, ou nettoyage TikTok impossible | Vérifier que `<DATA_DIR>/outputs/<id>/source` existe ; sinon supprimer le contenu et renvoyer la vidéo | `Impossible de reprendre : la vidéo source n'est plus disponible sur le serveur. Supprime ce contenu et renvoie la vidéo.` (409) ; `Conversion déjà en cours pour ce contenu.` (409) |
 | Message `409` dans les logs du worker | Le bail a expiré, le job a été repris par un autre worker, ou le job a été révoqué/remis en file | Normal après une coupure ou une révocation : le worker arrête son job local. Vérifier qu'un autre worker termine le job. S'il n'y en a pas, attendre la reprise ou **Reprendre**. | `Réservation invalide : ce traitement appartient à un autre worker ou a été repris.`, `Réservation expirée.`, `Ce traitement n'est plus actif.` |
 | Le worker reçoit `403` | Mauvais type d'authentification ou route admin appelée sans session | Le worker doit utiliser uniquement `Authorization: Bearer <WORKER_TOKEN>` sur `/api/workers/...` ; ne pas utiliser une session utilisateur | `Jeton refusé par le serveur (HTTP 403).` |
-| Le worker télécharge la source mais échoue | Lien interrompu, serveur lourd, source trop grosse, délai dépassé | Vérifier la connexion worker → Dashboard, la taille de la vidéo (max 4 Go) et que le Dashboard n'est pas redémarré pendant le téléchargement (délai max 10 min par tentative) | `Téléchargement de la vidéo source impossible (HTTP ...).`, `La vidéo source dépasse la limite de 4 Go.`, `La vidéo source téléchargée est vide.`, `Vidéo source introuvable sur le serveur.` |
+| Le worker télécharge la source mais échoue | Lien interrompu, serveur lourd, source trop grosse, délai dépassé | Vérifier la connexion worker → Dashboard, la taille de la vidéo (max 8 Go) et que le Dashboard n'est pas redémarré pendant le téléchargement (délai max 60 min par tentative) | `Téléchargement de la vidéo source impossible (HTTP ...).`, `La vidéo source dépasse la limite de 8 Go.`, `La vidéo source téléchargée est vide.`, `Vidéo source introuvable sur le serveur.` |
 | Le job échoue côté FFmpeg | Vidéo invalide, format non pris en charge, disque plein | Vérifier le message dans **Status/Contenus** et les logs worker ; libérer du disque ; réencoder la vidéo si elle est illisible | `Fichier illisible : ce n'est pas une vidéo valide, ou le format n'est pas pris en charge.`, `Espace disque insuffisant...`, `FFmpeg n'a produit aucun segment.`, `FFmpeg ne répond plus : le traitement a été arrêté après 5 minutes sans activité.` |
 | Message TikTok non configuré | Le Dashboard n'a pas `TIKTOK_ORG_ID` / `TIKTOK_COOKIE` | Configurer TikTok sur le Dashboard puis redéployer. Un upload est refusé en 503 si le Dashboard n'est pas configuré, même si le worker a sa propre configuration TikTok | Upload refusé (503) : `TikTok n'est pas configuré. Renseignez TIKTOK_ORG_ID et TIKTOK_COOKIE (variables d'environnement ou fichier .env), puis relancez le serveur.` Job worker : `TikTok n'est pas configuré : renseigne TIKTOK_ORG_ID et TIKTOK_COOKIE sur le serveur (ou sur le worker).` |
 | Le mode distribué ne s'active pas après modification des variables | Variables Railway non redéployées, ou valeur mal orthographiée | Modifier les variables puis **redéployer** le service Dashboard. Vérifier la valeur exacte (`on`, `off`, `auto`). Une valeur inconnue retombe sur `auto`. | Au démarrage avec `on` : `File distribuée active (WORKER_DISTRIBUTED=on), worker local activé.` (ou `désactivé.`) ; bandeau **Workers** = **File distribuée** |

@@ -73,7 +73,7 @@ logoutBtn?.addEventListener("click", async () => {
   window.location.replace("/login");
 });
 
-const MAX_FILE_SIZE = 4 * 1024 * 1024 * 1024; // 4 Go, comme le serveur
+const MAX_FILE_SIZE = 8 * 1024 * 1024 * 1024; // 8 Go, comme le serveur
 const VIDEO_EXT_RE =
   /\.(mp4|m4v|mov|webm|mkv|avi|ogv|ogg|3gp|mpeg|mpg|ts|flv|wmv|mts|m2ts)$/i;
 const ACTIVE_JOB_KEY = "tkcdn:activeJob";
@@ -154,7 +154,7 @@ function formatFileSize(bytes) {
 
 function fileProblem(file) {
   if (!file) return "Choisis d'abord une vidéo.";
-  if (file.size > MAX_FILE_SIZE) return "La vidéo dépasse la limite de 4 Go.";
+  if (file.size > MAX_FILE_SIZE) return "La vidéo dépasse la limite de 8 Go.";
   if (file.size === 0) return "Ce fichier est vide.";
   const looksLikeVideo =
     (file.type && file.type.startsWith("video/")) || VIDEO_EXT_RE.test(file.name || "");
@@ -206,7 +206,7 @@ function updateFileInfo() {
   if (!file) {
     dropzone.classList.remove("has-file");
     dropTitle.textContent = "Dépose ta vidéo ici";
-    dropHint.textContent = "ou clique pour parcourir · MP4, MOV, WebM · jusqu'à 4 Go";
+    dropHint.textContent = "ou clique pour parcourir · MP4, MOV, WebM · jusqu'à 8 Go";
     return;
   }
   dropzone.classList.add("has-file");

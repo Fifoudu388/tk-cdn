@@ -59,7 +59,7 @@ Le cookie se copie depuis une session connectée sur business.tiktok.com (outils
 
 Dans l'onglet **Convertir**, le champ **Ou un lien vers une vidéo (MP4, M3U8, …)** accepte un lien HTTP(S) vers un fichier vidéo (MP4, MOV, WebM…) ou une playlist HLS `.m3u8` non chiffrée. Le serveur télécharge le lien (en suivant les redirections), puis le média suit le même chemin que pour un fichier envoyé : même conversion, même stockage dans `outputs/<id>/` et mêmes envois TikTok et Dropbox. La route utilisée est `POST /upload-url` (JSON `{ "url", "referer", "origin", "seg", "id" }`, session requise, réponse `202` avec `{ "jobId" }`).
 
-Deux champs optionnels, **Referer** et **Origin**, sont ajoutés aux requêtes de téléchargement (y compris pour les segments d'une playlist M3U8) pour les sites qui répondent `403` sans ces en-têtes. Le serveur refuse les liens non HTTP(S), limite le média à 4 Go et affiche une erreur claire si le site source échoue (`403`, `404`, délai dépassé, page HTML, playlist chiffrée).
+Deux champs optionnels, **Referer** et **Origin**, sont ajoutés aux requêtes de téléchargement (y compris pour les segments d'une playlist M3U8) pour les sites qui répondent `403` sans ces en-têtes. Le serveur refuse les liens non HTTP(S), limite le média à 8 Go et affiche une erreur claire si le site source échoue (`403`, `404`, délai dépassé, page HTML, playlist chiffrée).
 
 ## Partage public d'un dossier
 

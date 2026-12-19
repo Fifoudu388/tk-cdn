@@ -14,6 +14,9 @@ import { parseEnvContent } from "../../lib/env.js";
 import { validateWorkerPlaylist } from "../../lib/workers.js";
 import { WORKER_PACKAGE_FILES, computeInstalledWorkerVersion } from "../../lib/worker-package.js";
 import { verifyWorkerPackage } from "../../lib/worker-update.js";
+import { MAX_UPLOAD_BYTES } from "../../lib/pipeline.js";
+import { MAX_REMOTE_BYTES } from "../../lib/remote-media.js";
+import { MAX_SOURCE_BYTES, SOURCE_DOWNLOAD_TIMEOUT_MS } from "../../lib/worker-runner.js";
 
 const ROOT = process.cwd();
 const FULL_DIR = "/tmp/tkcdn-full";
@@ -4106,6 +4109,55 @@ try {
   check(
     /\/upload-url/.test(remoteAppJs) && /referer/i.test(remoteAppJs) && /origin/i.test(remoteAppJs),
     "Interface : le lien, le Referer et l'Origin sont envoyés à /upload-url"
+  );
+
+  console.log("7m. Limite de 8 Go : envoi local, lien, worker, espace disque et délais");
+  const EIGHT_GO = 8 * 1024 * 1024 * 1024;
+  const uploadJs = fs.readFileSync(path.join(ROOT, "lib", "pipeline.js"), "utf8");
+  const remoteJs = fs.readFileSync(path.join(ROOT, "lib", "remote-media.js"), "utf8");
+  const runnerJs = fs.readFileSync(path.join(ROOT, "lib", "worker-runner.js"), "utf8");
+  const workersJs = fs.readFileSync(path.join(ROOT, "lib", "workers.js"), "utf8");
+  const serverJs = fs.readFileSync(path.join(ROOT, "server.js"), "utf8");
+  const appJsSize = fs.readFileSync(path.join(ROOT, "public", "js", "app.js"), "utf8");
+  const indexHtmlSize = fs.readFileSync(path.join(ROOT, "public", "index.html"), "utf8");
+  const readmeText = fs.readFileSync(path.join(ROOT, "README.md"), "utf8");
+  const workersDoc = fs.readFileSync(path.join(ROOT, "WORKERS.md"), "utf8");
+  check(
+    MAX_UPLOAD_BYTES === EIGHT_GO && MAX_SOURCE_BYTES === EIGHT_GO && MAX_REMOTE_BYTES === EIGHT_GO,
+    "Limites serveur, lien et worker fixées à 8 Go"
+  );
+  check(
+    /limits:\s*\{[^}]*fileSize:\s*8 \* 1024 \* 1024 \* 1024/.test(serverJs) &&
+      /La vidéo dépasse la limite de 8 Go\./.test(serverJs) &&
+      /MAX_FILE_SIZE = 8 \* 1024 \* 1024 \* 1024/.test(appJsSize) &&
+      /La vidéo dépasse la limite de 8 Go\./.test(appJsSize) &&
+      /jusqu'à 8 Go/.test(indexHtmlSize) &&
+      /jusqu'à 8 Go/.test(appJsSize),
+    "Formulaire, multer et messages d'erreur acceptés jusqu'à 8 Go"
+  );
+  check(
+    !/limite de 4 Go|max 4 Go|jusqu'à 4 Go|4 \* 1024 \* 1024 \* 1024/.test(
+      [uploadJs, remoteJs, runnerJs, serverJs, appJsSize, indexHtmlSize, readmeText, workersDoc].join("\n")
+    ),
+    "Anciens textes et limites de 4 Go retirés du code et de la documentation"
+  );
+  check(
+    /await checkSpoolDiskSpace\(declaredBytes[\s\S]*await checkDiskSpace\(\{ dir: config\.outputsDir \}\)/.test(runnerJs) &&
+      !/runtimeNeededBytes\(observed\) \+ sourceBytes/.test(runnerJs) &&
+      /size: sourceStat\.size/.test(workersJs) &&
+      /stat\(sourcePath\)/.test(workersJs),
+    "Espace disque : taille réelle de la source avant téléchargement puis contrôle après téléchargement sans double comptage"
+  );
+  check(
+    /if \(sourceStat && sourceStat\.size > MAX_UPLOAD_BYTES\)/.test(uploadJs) &&
+      /await checkDiskSpace\(\{ dir: jobDir \}\)/.test(uploadJs),
+    "Espace disque serveur : taille réelle de la source contrôlée avant la conversion"
+  );
+  check(
+    SOURCE_DOWNLOAD_TIMEOUT_MS === 60 * 60 * 1000 &&
+      /httpServer\.requestTimeout = 0/.test(serverJs) &&
+      /délai maximal de 60 minutes/.test(workersDoc),
+    "Délais compatibles avec un envoi et un téléchargement de 5 à 8 Go (requête HTTP et source worker)"
   );
 
   console.log("8. Vérification finale des journaux et du stockage local");
