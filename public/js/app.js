@@ -465,7 +465,7 @@ function renderJob(job) {
   const stepOrder = ["converting", "uploading", "done"];
   let activeStep = null;
   let doneBefore = 0;
-  if (stage === "queued" || stage === "converting") {
+  if (stage === "downloading" || stage === "queued" || stage === "converting") {
     activeStep = "converting";
   } else if (stage === "uploading" || stage === "retrying") {
     activeStep = "uploading";
@@ -484,6 +484,24 @@ function renderJob(job) {
     li.classList.toggle("done", isDone && !isActive);
   });
 
+  if (stage === "downloading") {
+    const received = Number(job.downloadReceived) || 0;
+    const total = Number(job.downloadTotal || job.size) || 0;
+    const parts = ["Téléchargement du lien"];
+    parts.push(percent != null ? `${percent} %` : "calcul…");
+    parts.push(
+      total > 0
+        ? `${received > 0 ? formatFileSize(received) : "0 Mo"} / ${formatFileSize(total)}`
+        : received > 0
+          ? formatFileSize(received)
+          : "0 Mo"
+    );
+    if (Number(job.downloadSpeed) > 0) parts.push(`${formatFileSize(job.downloadSpeed)}/s`);
+    if (Number.isFinite(job.etaSeconds)) parts.push(`reste ~${formatDuration(job.etaSeconds) || "0 s"}`);
+    progressDetail.textContent = parts.join(" · ");
+    if (percent != null) setProgress(percent);
+    return;
+  }
   if (stage === "queued") {
     progressDetail.textContent =
       job.queue === "distributed"

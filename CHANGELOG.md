@@ -2,6 +2,19 @@
 
 ## Non publié — 19 décembre 2026
 
+### Téléchargement des liens fiable et progression en direct dans Status
+
+- **Cause du blocage** : après `POST /upload-url`, le serveur téléchargeait le flux en silence dans `enqueueJobFromStream` (job créé avec `sourceReady: false`, aucun journal, aucune mise à jour de progression, aucun délai de lecture). Un site qui cessait d'envoyer des données, coupait la connexion ou envoyait un flux incomplet laissait le job sur « En attente d'un worker, 0 % » sans fin ni erreur visible. La route attendait aussi la fin complète du téléchargement avant de répondre `202`.
+- **Délais** (`lib/remote-media.js`, `lib/config.js`) : délai maximal sans données reçues (60 s, `REMOTE_IDLE_TIMEOUT_MS`) et délai total (2 h, `REMOTE_TOTAL_TIMEOUT_MS`) appliqués à toutes les lectures du flux (en-têtes, corps, redirections, playlist et segments HLS). Un flux qui ne répond plus est abandonné avec un message clair.
+- **Flux vide ou tronqué** : un fichier vide est refusé ; si les octets reçus ne correspondent pas au `Content-Length` annoncé (flux coupé ou incomplet), le job passe en échec et la source partielle est supprimée. L'en-tête `Accept-Encoding: identity` garantit que la taille annoncée correspond aux octets comptés.
+- **Progression dans Status** : nouveau statut/étape `downloading` (« Téléchargement du lien ») avant `queued`. Le job enregistre `downloadStartedAt`, `downloadReceived`, `downloadTotal` et `downloadedAt` ; `GET /api/jobs/:id` et `GET /api/status` exposent `downloadReceived`, `downloadTotal`, `downloadPercent`, `downloadSpeed` et `downloadEtaSeconds`. `computeProgress` calcule le pourcentage, la vitesse et le temps restant ; Status et la page Convertir affichent pourcentage, octets reçus / taille totale, vitesse et temps restant. « En attente d'un worker » n'apparaît qu'une fois le fichier entièrement téléchargé (`sourceReady: true`, `status: "queued"`).
+- **Aucun worker nécessaire** : le Dashboard télécharge lui-même la source dans `outputs/<id>/source` ; le worker Altare ou local n'intervient qu'après, pour convertir le fichier complet.
+- **Réponse immédiate** : `POST /upload-url` répond `202` avec `{ "jobId" }` dès la création du job ; le téléchargement continue en arrière-plan (`lib/pipeline.js`) et les échecs passent le job en erreur visible dans Status et Contenus.
+- **Journaux serveur** (`server.js`, `lib/pipeline.js`) : `[lien] ouverture du lien : <URL sans paramètres ni identifiants>`, `[job <id>] téléchargement du lien démarré`, progression toutes les 15 s et aux paliers 25/50/75 % (`[job <id>] téléchargement du lien : 42 % — 407,2 Mo / 969,6 Mo (3,2 Mo/s, reste ~2 min 55 s)`), puis `terminé` (taille, durée, débit) ou `échoué` (message).
+- **Reprise/redémarrage** : un job encore en `downloading` au redémarrage est marqué en échec avec un message clair (`lib/workers.js`) ; `resumeJob` refuse un téléchargement encore en cours.
+- **Tests** : délais sans données et total, flux vide, flux tronqué, lien bloqué avec job en erreur et source partielle supprimée, réponse `202` immédiate, étape `downloading` avec champs dans `/api/jobs/:id` et `/api/status`, passage en `En attente d'un worker` seulement après téléchargement complet sans worker externe, journaux sans paramètres secrets, affichage Status/Convertir.
+- `README.md` et `WORKERS.md` mis à jour (section « Ajouter une vidéo par lien », dépannage).
+
 ### Limite des vidéos portée à 8 Go
 
 - La limite passe de 4 Go à 8 Go pour l'envoi local (`MAX_UPLOAD_BYTES` dans `lib/pipeline.js` et `multer` dans `server.js`), l'import par lien (`MAX_REMOTE_BYTES` dans `lib/remote-media.js`) et le téléchargement par le worker (`MAX_SOURCE_BYTES` dans `lib/worker-runner.js`).

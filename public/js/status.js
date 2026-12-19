@@ -188,6 +188,18 @@
     }
 
     if (item.active) {
+      if (item.stage === "downloading") {
+        const total = Number(item.downloadTotal || item.size) || 0;
+        const received = Number(item.downloadReceived) || 0;
+        const receivedText = received > 0 ? formatSize(received) : "0 Mo";
+        const sizeText = total > 0 ? `${receivedText} / ${formatSize(total)}` : receivedText;
+        return [
+          ["Téléchargé", `${item.percent != null ? item.percent : 0} % · ${sizeText}`],
+          ["Vitesse", formatRate(item.downloadSpeed)],
+          ["Écoulé", formatDuration(item.elapsedSeconds) || "—"],
+          ["Restant", total > 0 ? formatEta(item.etaSeconds) : "—"],
+        ];
+      }
       if (item.stage === "converting" || item.stage === "queued") {
         return [
           ["Vitesse", formatSpeed(item.speed)],
@@ -310,6 +322,9 @@
       Math.round(item.speed || 0),
       item.uploadPercent,
       item.uploadSpeed ? Math.round(item.uploadSpeed / 1024) : null,
+      item.downloadReceived,
+      item.downloadTotal,
+      item.downloadSpeed ? Math.round(item.downloadSpeed) : null,
       item.error,
       item.playerUrl,
     ]);

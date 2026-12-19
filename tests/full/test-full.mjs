@@ -15,7 +15,13 @@ import { validateWorkerPlaylist } from "../../lib/workers.js";
 import { WORKER_PACKAGE_FILES, computeInstalledWorkerVersion } from "../../lib/worker-package.js";
 import { verifyWorkerPackage } from "../../lib/worker-update.js";
 import { MAX_UPLOAD_BYTES } from "../../lib/pipeline.js";
-import { MAX_REMOTE_BYTES } from "../../lib/remote-media.js";
+import {
+  MAX_REMOTE_BYTES,
+  REMOTE_IDLE_TIMEOUT_MS,
+  REMOTE_TOTAL_TIMEOUT_MS,
+  openRemoteMedia,
+  remoteUrlForLog,
+} from "../../lib/remote-media.js";
 import { MAX_SOURCE_BYTES, SOURCE_DOWNLOAD_TIMEOUT_MS } from "../../lib/worker-runner.js";
 
 const ROOT = process.cwd();
@@ -92,6 +98,8 @@ function makeServerEnv(dir, port, extra = {}) {
     DROPBOX_APP_SECRET: "dbx_test_secret",
     DROPBOX_REFRESH_TOKEN: "dbx_test_refresh",
     DROPBOX_BACKUP_INTERVAL_MINUTES: "60",
+    // Délai sans données court pour tester un lien bloqué sans attendre 60 s.
+    REMOTE_IDLE_TIMEOUT_MS: "1500",
     MOCK_BASE,
     ...extra,
   };
@@ -3930,6 +3938,73 @@ try {
       res.writeHead(302, { Location: "/video.mp4" });
       return res.end();
     }
+    if (remotePath === "/slow.mp4") {
+      if (!remoteHeadersOk) return sendRemoteText(403, "forbidden");
+      const chunks = 5;
+      const chunkSize = Math.ceil(remoteVideoBytes.length / chunks);
+      let index = 0;
+      let closed = false;
+      const timers = [];
+      res.writeHead(200, {
+        "Content-Type": "video/mp4",
+        "Content-Length": remoteVideoBytes.length,
+      });
+      const sendNext = () => {
+        if (closed) return;
+        if (index >= chunks) {
+          res.end();
+          return;
+        }
+        const start = index * chunkSize;
+        const part = remoteVideoBytes.subarray(
+          start,
+          Math.min(remoteVideoBytes.length, start + chunkSize)
+        );
+        index += 1;
+        res.write(part);
+        timers.push(setTimeout(sendNext, 250));
+      };
+      res.on("close", () => {
+        closed = true;
+        for (const timer of timers) clearTimeout(timer);
+      });
+      sendNext();
+      return;
+    }
+    if (remotePath === "/stall.mp4") {
+      if (!remoteHeadersOk) return sendRemoteText(403, "forbidden");
+      res.writeHead(200, {
+        "Content-Type": "video/mp4",
+        "Content-Length": remoteVideoBytes.length,
+      });
+      const partial = remoteVideoBytes.subarray(
+        0,
+        Math.max(64, Math.min(remoteVideoBytes.length - 1, 2048))
+      );
+      res.write(partial);
+      return;
+    }
+    if (remotePath === "/truncated.mp4") {
+      if (!remoteHeadersOk) return sendRemoteText(403, "forbidden");
+      res.writeHead(200, {
+        "Content-Type": "video/mp4",
+        "Content-Length": remoteVideoBytes.length + 4096,
+      });
+      const socket = req.socket;
+      res.write(remoteVideoBytes);
+      // Coupe la connexion avant d'atteindre le Content-Length annoncé,
+      // après la réponse 202 et la création du job.
+      setTimeout(() => {
+        try {
+          socket?.destroy();
+        } catch {}
+      }, 300);
+      return;
+    }
+    if (remotePath === "/empty.mp4") {
+      res.writeHead(200, { "Content-Type": "video/mp4", "Content-Length": 0 });
+      return res.end();
+    }
     if (remotePath === "/missing.mp4") return sendRemoteText(404, "not found");
     if (remotePath === "/page") {
       res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
@@ -4158,6 +4233,249 @@ try {
       /httpServer\.requestTimeout = 0/.test(serverJs) &&
       /délai maximal de 60 minutes/.test(workersDoc),
     "Délais compatibles avec un envoi et un téléchargement de 5 à 8 Go (requête HTTP et source worker)"
+  );
+
+  console.log("7n. Téléchargement d'un lien : progression, délais, flux tronqué et journaux");
+  const statusJsDownload = fs.readFileSync(path.join(ROOT, "public", "js", "status.js"), "utf8");
+  check(
+    REMOTE_IDLE_TIMEOUT_MS === 60_000 &&
+      REMOTE_TOTAL_TIMEOUT_MS === 2 * 60 * 60 * 1000 &&
+      remoteUrlForLog("https://user:pass@exemple.com/a/video.mp4?token=secret#part") ===
+        "https://exemple.com/a/video.mp4",
+    "Délais par défaut du lien (60 s sans données, 2 h au total) et URL de journal sans secrets"
+  );
+  // Lien qui traîne au-delà du délai total : erreur claire côté flux.
+  {
+    const slow = await openRemoteMedia(
+      `${remoteBase}/slow.mp4?token=secret-remote-token-xyz`,
+      {
+        referer: remoteRequiredReferer,
+        origin: remoteRequiredOrigin,
+        idleTimeoutMs: 5000,
+        totalTimeoutMs: 400,
+      }
+    );
+    let totalTimeoutMessage = "";
+    try {
+      for await (const _chunk of slow.stream) {
+        // consommation complète
+      }
+    } catch (err) {
+      totalTimeoutMessage = err?.userMessage || err?.message || "";
+    }
+    check(
+      slow.kind === "file" && slow.size === remoteVideoBytes.length &&
+        /délai total/i.test(totalTimeoutMessage),
+      "Lien trop lent : abandon au-delà du délai total avec un message clair"
+    );
+  }
+  // Lien qui n'envoie plus de données : erreur claire côté flux.
+  {
+    const stalled = await openRemoteMedia(`${remoteBase}/stall.mp4`, {
+      referer: remoteRequiredReferer,
+      origin: remoteRequiredOrigin,
+      idleTimeoutMs: 300,
+      totalTimeoutMs: 5000,
+    });
+    let idleMessage = "";
+    try {
+      for await (const _chunk of stalled.stream) {
+        // consommation complète
+      }
+    } catch (err) {
+      idleMessage = err?.userMessage || err?.message || "";
+    }
+    check(
+      /aucune donnée reçue|n'envoie plus de données/i.test(idleMessage),
+      "Lien sans données : abandon après le délai sans données avec un message clair"
+    );
+  }
+  // Lien vide : refusé dès l'ouverture (avant la création du job).
+  remoteRes = await admin1.request("POST", "/upload-url", {
+    json: {
+      url: `${remoteBase}/empty.mp4`,
+      referer: remoteRequiredReferer,
+      origin: remoteRequiredOrigin,
+    },
+  });
+  check(
+    remoteRes.status === 502 && /vide/i.test(remoteRes.data?.error || ""),
+    "Lien sans contenu (fichier vide) : refusé avec un message clair"
+  );
+
+  // Serveur 5 : file distribuée sans worker local. Le Dashboard télécharge le
+  // lien lui-même ; « En attente d'un worker » n'arrive qu'après la fin.
+  const admin5n = makeClient(server5.base);
+  eq(
+    (await admin5n.login(ADMIN_USER, ADMIN_PASS)).status,
+    200,
+    "Reconnexion admin sur le serveur 5 pour le téléchargement par lien"
+  );
+  const slowId = crypto.randomUUID();
+  const slowStartedAt = Date.now();
+  remoteRes = await admin5n.request("POST", "/upload-url", {
+    json: {
+      id: slowId,
+      seg: 2,
+      url: `${remoteBase}/slow.mp4?token=secret-remote-token-xyz`,
+      referer: remoteRequiredReferer,
+      origin: remoteRequiredOrigin,
+    },
+  });
+  const slowAckMs = Date.now() - slowStartedAt;
+  check(
+    remoteRes.status === 202 && remoteRes.data?.jobId === slowId && slowAckMs < 1200,
+    "POST /upload-url répond 202 tout de suite, sans attendre la fin du téléchargement"
+  );
+  let sawDownloading = null;
+  let sawProgress = null;
+  let statusDownload = null;
+  for (let attempt = 0; attempt < 60; attempt += 1) {
+    const jobRes = await admin5n.request("GET", `/api/jobs/${slowId}`);
+    const job = jobRes.data;
+    if (job?.stage === "downloading" && job.downloadReceived > 0) {
+      if (!sawDownloading) sawDownloading = job;
+      if (!statusDownload) {
+        const statusRes = await admin5n.request("GET", "/api/status");
+        statusDownload = (statusRes.data?.jobs || []).find((entry) => entry.id === slowId) || null;
+      }
+      if (job.downloadSpeed > 0 && job.etaSeconds != null) {
+        sawProgress = job;
+        break;
+      }
+    }
+    if (job?.status === "queued") break;
+    await sleep(50);
+  }
+  check(
+    sawDownloading &&
+      sawDownloading.status === "downloading" &&
+      /Téléchargement du lien/i.test(sawDownloading.stageLabel || "") &&
+      sawDownloading.downloadTotal === remoteVideoBytes.length &&
+      sawDownloading.downloadReceived > 0 &&
+      sawDownloading.downloadReceived <= remoteVideoBytes.length &&
+      !/En attente d'un worker/i.test(sawDownloading.stageLabel || "") &&
+      sawDownloading.workerName === null,
+    "Status pendant le lien : étape « Téléchargement du lien » avec octets reçus, sans worker"
+  );
+  check(
+    sawProgress &&
+      sawProgress.downloadSpeed > 0 &&
+      sawProgress.downloadEtaSeconds != null &&
+      sawProgress.downloadEtaSeconds >= 0 &&
+      sawProgress.downloadPercent >= 0 &&
+      sawProgress.downloadPercent <= 100 &&
+      Number.isFinite(sawProgress.percent) &&
+      Number.isFinite(sawProgress.etaSeconds),
+    "Status pendant le lien : pourcentage, vitesse et temps restant estimés en direct"
+  );
+  check(
+    statusDownload &&
+      statusDownload.stage === "downloading" &&
+      /Téléchargement du lien/i.test(statusDownload.stageLabel || "") &&
+      statusDownload.downloadTotal === remoteVideoBytes.length &&
+      statusDownload.downloadReceived > 0 &&
+      statusDownload.downloadPercent != null,
+    "/api/status expose les champs de progression du téléchargement du lien"
+  );
+  const queuedSlow = await waitFor(
+    async () => {
+      const jobRes = await admin5n.request("GET", `/api/jobs/${slowId}`);
+      return jobRes.data?.status === "queued" ? jobRes.data : null;
+    },
+    15_000,
+    "fin du téléchargement par lien"
+  );
+  const slowSourcePath = path.join(DIR5, "outputs", slowId, "source");
+  check(
+    queuedSlow.stage === "queued" &&
+      /En attente d'un worker/i.test(queuedSlow.stageLabel || "") &&
+      queuedSlow.workerName === null &&
+      queuedSlow.downloadReceived === remoteVideoBytes.length &&
+      queuedSlow.downloadTotal === remoteVideoBytes.length &&
+      queuedSlow.downloadPercent === 100 &&
+      Number.isFinite(queuedSlow.percent) &&
+      fs.existsSync(slowSourcePath) &&
+      fs.statSync(slowSourcePath).size === remoteVideoBytes.length,
+    "« En attente d'un worker » seulement après le fichier entièrement téléchargé par le serveur (aucun worker requis)"
+  );
+
+  // Flux tronqué : moins d'octets que le Content-Length annoncé.
+  const truncId = crypto.randomUUID();
+  remoteRes = await admin5n.request("POST", "/upload-url", {
+    json: {
+      id: truncId,
+      seg: 2,
+      url: `${remoteBase}/truncated.mp4`,
+      referer: remoteRequiredReferer,
+      origin: remoteRequiredOrigin,
+    },
+  });
+  check(
+    remoteRes.status === 202 && remoteRes.data?.jobId === truncId,
+    "Lien tronqué : job créé et suivi en 202"
+  );
+  const truncJob = await waitJob(admin5n, truncId, 15_000);
+  check(
+    truncJob.status === "error" &&
+      /interrompu|tronqu|connexion/i.test(truncJob.error || "") &&
+      !fs.existsSync(path.join(DIR5, "outputs", truncId, "source")),
+    "Flux tronqué (octets reçus < Content-Length) : job en erreur visible et source partielle supprimée"
+  );
+
+  // Lien qui envoie quelques octets puis ne répond plus.
+  const stallId = crypto.randomUUID();
+  remoteRes = await admin5n.request("POST", "/upload-url", {
+    json: {
+      id: stallId,
+      seg: 2,
+      url: `${remoteBase}/stall.mp4?token=secret-remote-token-xyz`,
+      referer: remoteRequiredReferer,
+      origin: remoteRequiredOrigin,
+    },
+  });
+  check(
+    remoteRes.status === 202 && remoteRes.data?.jobId === stallId,
+    "Lien bloqué après quelques octets : job créé et suivi en 202"
+  );
+  const stallStartedAt = Date.now();
+  const stallJob = await waitJob(admin5n, stallId, 15_000);
+  const stallMs = Date.now() - stallStartedAt;
+  check(
+    stallJob.status === "error" &&
+      /données|répond|délai/i.test(stallJob.error || "") &&
+      stallMs >= 1000 &&
+      stallMs < 8000 &&
+      !fs.existsSync(path.join(DIR5, "outputs", stallId, "source")),
+    "Lien qui n'envoie plus de données : abandon après le délai sans données, job en erreur visible"
+  );
+
+  // Journaux du serveur : clairs, sans paramètres secrets dans l'URL.
+  const server5LogText = (server5.logs || []).join("");
+  check(
+    /\[lien\] ouverture du lien : http:\/\/127\.0\.0\.1:4598\/slow\.mp4/.test(server5LogText) &&
+      /\[job [0-9a-f-]+\] téléchargement du lien démarré : http:\/\/127\.0\.0\.1:4598\/slow\.mp4/.test(server5LogText) &&
+      /\[job [0-9a-f-]+\] téléchargement du lien : \d+ % — /.test(server5LogText) &&
+      /\[job [0-9a-f-]+\] téléchargement du lien terminé : /.test(server5LogText) &&
+      /\[job [0-9a-f-]+\] téléchargement du lien échoué : /.test(server5LogText),
+    "Journaux serveur : ouverture, démarrage, progression (octets), fin et échec du téléchargement d'un lien"
+  );
+  check(
+    !server5LogText.includes("secret-remote-token-xyz") &&
+      !server5LogText.includes("token="),
+    "Journaux serveur : l'URL du lien est journalisée sans ses paramètres secrets"
+  );
+  check(
+    /downloading/.test(fs.readFileSync(path.join(ROOT, "lib", "jobs.js"), "utf8")) &&
+      /item\.stage === "downloading"/.test(statusJsDownload) &&
+      /item\.downloadSpeed/.test(statusJsDownload) &&
+      /item\.downloadReceived/.test(statusJsDownload) &&
+      /stage === "downloading"/.test(appJsSize) &&
+      /job\.downloadSpeed/.test(appJsSize) &&
+      /Téléchargement du lien/.test(readmeText) &&
+      /REMOTE_IDLE_TIMEOUT_MS/.test(readmeText) &&
+      /Flux vide ou tronqué/.test(readmeText),
+    "Status et Convertir affichent la progression du téléchargement ; README mis à jour"
   );
 
   console.log("8. Vérification finale des journaux et du stockage local");

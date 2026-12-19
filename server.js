@@ -87,7 +87,13 @@ import {
 } from "./lib/media.js";
 import { rewritePlaylist, validateWorkerPlaylist } from "./lib/playlist.js";
 import { renderPublicFolderError, renderPublicFolderPage } from "./lib/public-folder.js";
-import { openRemoteMedia, RemoteMediaError } from "./lib/remote-media.js";
+import {
+  formatRemoteBytes,
+  formatRemoteDuration,
+  openRemoteMedia,
+  RemoteMediaError,
+  remoteUrlForLog,
+} from "./lib/remote-media.js";
 import {
   enqueueJobFromStream,
   finalizeWorkerJob,
@@ -2442,34 +2448,63 @@ app.post(
         : typeof req.query.id === "string"
           ? req.query.id
           : null;
+    const logUrl = remoteUrlForLog(rawUrl);
+    console.log(`[lien] ouverture du lien : ${logUrl}`);
     let remote;
     try {
       remote = await openRemoteMedia(rawUrl, {
         referer: req.body?.referer,
         origin: req.body?.origin,
+        idleTimeoutMs: config.remote.idleTimeoutMs,
+        totalTimeoutMs: config.remote.totalTimeoutMs,
       });
     } catch (err) {
+      console.warn(
+        `[lien] téléchargement impossible (${logUrl}) : ${err?.userMessage || err?.message || "erreur inconnue"}`
+      );
       if (err instanceof RemoteMediaError) {
         return res.status(err.statusCode).json({ error: err.message });
       }
       throw err;
     }
+    const sourceUrl = remoteUrlForLog(remote.finalUrl);
     const meta = {
       name: remote.name,
       size: remote.size,
       owner: req.user?.username || null,
+      remote: true,
+      sourceUrl,
+      sourceKind: remote.kind,
     };
     try {
       const startPipeline = isDistributedMode()
         ? enqueueJobFromStream
         : startJobFromStream;
+      const startedAt = Date.now();
       const { job, uploadDone } = await startPipeline(
         remote.stream,
         seg,
         meta,
         requestedId
       );
-      await uploadDone;
+      console.log(
+        `[job ${job.id}] téléchargement du lien démarré : ${sourceUrl} (${remote.kind === "hls" ? "playlist HLS, taille inconnue" : remote.size ? formatRemoteBytes(remote.size) : "taille inconnue"})`
+      );
+      // Le téléchargement continue en arrière-plan : la progression est suivie
+      // par /api/jobs/:id et /api/status. Les erreurs passent le job en échec.
+      uploadDone.then(
+        (bytes) => {
+          const elapsed = Math.max(0, (Date.now() - startedAt) / 1000);
+          console.log(
+            `[job ${job.id}] téléchargement du lien terminé : ${formatRemoteBytes(bytes)} en ${formatRemoteDuration(Math.round(elapsed))}${bytes > 0 ? ` (${formatRemoteBytes(bytes / Math.max(elapsed, 0.001))}/s)` : ""}.`
+          );
+        },
+        (err) => {
+          console.warn(
+            `[job ${job.id}] téléchargement du lien échoué : ${err?.userMessage || err?.message || "erreur inconnue"}`
+          );
+        }
+      );
       res.status(202).json({ jobId: job.id });
     } catch (err) {
       try {
@@ -2480,6 +2515,9 @@ app.post(
         : err?.code === "ENOSPC"
           ? 507
           : 502;
+      console.warn(
+        `[lien] téléchargement impossible (${sourceUrl}) : ${err?.userMessage || err?.message || "erreur inconnue"}`
+      );
       res
         .status(status)
         .json({ error: err?.userMessage || err?.message || "Téléchargement du lien impossible." });
