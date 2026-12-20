@@ -81,6 +81,8 @@ import {
   restoreItem,
   revokePublicPlayTokens,
   setItemCover,
+  setMediaChangeHandler,
+  syncPublicTokenFiles,
   trashItem,
   updateMediaItem,
   verifyPublicPlayToken,
@@ -138,6 +140,13 @@ import {
 // mise à jour, version) déclenche une sauvegarde d'état Dropbox immédiate.
 setWorkerStoreChangeHandler(() => {
   scheduleStateBackup("changement de la configuration des workers");
+});
+
+// Toute création, réinitialisation ou révocation d'un jeton public (média ou
+// dossier) déclenche une sauvegarde d'état Dropbox immédiate : la sauvegarde
+// ne reste pas en retard sur le magasin des médias.
+setMediaChangeHandler(() => {
+  scheduleStateBackup("changement de jeton public");
 });
 
 // tk-cdn n'est plus public : sans ADMIN_USER / ADMIN_PASSWORD, le serveur
@@ -2037,7 +2046,7 @@ async function recoverFromDropbox(owner) {
       throw restoreError(`Comptes non restaurés : ${err.message}`, 400);
     }
     try {
-      preparedMedia = prepareMediaStore(parsedState.media);
+      preparedMedia = prepareMediaStore(parsedState.media, exportMediaStore());
     } catch (err) {
       throw restoreError(`Rangement des médias non restauré : ${err.message}`, 400);
     }
@@ -2166,6 +2175,8 @@ async function recoverFromDropbox(owner) {
     coversReuploaded = coverResult.reuploaded;
     coversMissing = coverResult.missing;
   }
+  // Le jeton public de chaque média restauré est aussi rangé avec le contenu.
+  syncPublicTokenFiles();
 
   if (recovered.length > 0 || parsedState) void refreshStatusLibrary();
   return {
@@ -3279,6 +3290,18 @@ app.use((err, req, res, next) => {
 const playTokenPurgeTimer = setInterval(() => purgeExpiredPublicPlayTokens(), 10 * 60 * 1000);
 playTokenPurgeTimer.unref?.();
 purgeExpiredPublicPlayTokens();
+
+// Recopie les jetons publics connus de media.json dans outputs/<id>/public-token
+// pour que le lien d'un média existant survive à une perte ou un remplacement
+// du magasin (redéploiement avec volume partiel, restauration plus ancienne).
+try {
+  const syncedTokens = syncPublicTokenFiles();
+  if (syncedTokens > 0) {
+    console.log(`[media] jeton public copié avec le contenu pour ${syncedTokens} média(s).`);
+  }
+} catch (err) {
+  console.warn("[media] copie des jetons publics avec les contenus :", err.message);
+}
 
 // Dashboard sans configuration locale des workers (redéploiement, nouveau
 // serveur, volume perdu) : restaure workers.json depuis la sauvegarde Dropbox

@@ -1849,6 +1849,23 @@ try {
 
   // Un utilisateur ne peut pas s'approprier l'archive d'un autre compte.
   const archiveA = await mockDownload(`/tk-cdn/${idA}.zip`);
+  const archiveAMap = new Map(
+    readZip(archiveA, { maxEntries: 200, maxBytes: 50 * 1024 * 1024 }).map((entry) => [entry.name, entry.data])
+  );
+  eq(
+    archiveAMap.get(`${idA}/public-token`)?.toString("utf8"),
+    tokenA,
+    "Archive A : le jeton public stable voyage avec le contenu"
+  );
+  const archiveB = await mockDownload(`/tk-cdn/${idB}.zip`);
+  const archiveBMap = new Map(
+    readZip(archiveB, { maxEntries: 200, maxBytes: 50 * 1024 * 1024 }).map((entry) => [entry.name, entry.data])
+  );
+  eq(
+    archiveBMap.get(`${idB}/public-token`)?.toString("utf8"),
+    tokenB,
+    "Archive B : le jeton public stable voyage avec le contenu"
+  );
   const importForm = new FormData();
   importForm.append("archive", new Blob([archiveA], { type: "application/zip" }), "archive-a.zip");
   res = await bob2.request("POST", "/api/contents/import", { form: importForm });
@@ -1906,6 +1923,16 @@ try {
   );
   eq(itemA2?.publicPlayerUrl, `/player.html?job=${idA}&t=${tokenA}`, "Lien public A identique après restauration Dropbox");
   eq(itemB2?.publicPlayerUrl, `/player.html?job=${idB}&t=${tokenB}`, "Lien public B identique après restauration Dropbox");
+  eq(
+    fs.readFileSync(path.join(DIR2, "outputs", idA, "public-token"), "utf8").trim(),
+    tokenA,
+    "Restauration : copie du jeton public A rangée avec le contenu"
+  );
+  eq(
+    fs.readFileSync(path.join(DIR2, "outputs", idB, "public-token"), "utf8").trim(),
+    tokenB,
+    "Restauration : copie du jeton public B rangée avec le contenu"
+  );
   const anon2 = makeClient(server2.base, IP_A);
   eq(
     (await anon2.request("GET", `/api/public/player/${idA}/master.m3u8?t=${encodeURIComponent(visitAfterReset.play.token)}`)).status,
@@ -3886,6 +3913,18 @@ try {
     200,
     "Reconnexion admin sur le serveur 1 pour le test par lien"
   );
+  const restartContents1 = await admin1.request("GET", "/api/contents");
+  const restartContentA1 = (restartContents1.data.contents || []).find((content) => content.id === idA);
+  eq(
+    restartContentA1?.publicPlayerUrl,
+    `/player.html?job=${idA}&t=${tokenA}`,
+    "Redémarrage réel du serveur : lien public A inchangé"
+  );
+  eq(
+    fs.readFileSync(path.join(DIR1, "outputs", idA, "public-token"), "utf8").trim(),
+    tokenA,
+    "Redémarrage réel du serveur : copie du jeton public A conservée"
+  );
   await mockConfig({
     tiktokUploadFail: false,
     tiktokListFail: false,
@@ -5026,6 +5065,144 @@ try {
     check(memResult?.zipOk === true, "Mémoire : écriture ZIP progressive identique à la lecture (taille comprise)");
     check(memResult?.workersOnlyOk === true, "Mémoire : restauration des workers sans décompresser le reste de la sauvegarde");
     check(memResult?.coversOnlyOk === true, "Mémoire : reprise des couvertures ciblées sans décompresser toute la sauvegarde");
+  }
+
+  console.log("7p. Persistance du jeton public (rechargement, redémarrage, restauration)");
+  {
+    const tokenDir = path.join(FULL_DIR, "token-persist");
+    fs.rmSync(tokenDir, { recursive: true, force: true });
+    fs.mkdirSync(tokenDir, { recursive: true });
+    const commonEnv = {
+      ...process.env,
+      DATA_DIR: tokenDir,
+      TEST_ROOT: ROOT,
+      ADMIN_USER: ADMIN_USER,
+      ADMIN_PASSWORD: ADMIN_PASS,
+      TIKTOK_ORG_ID: "",
+      TIKTOK_COOKIE: "",
+      DROPBOX_APP_KEY: "",
+      DROPBOX_APP_SECRET: "",
+      DROPBOX_REFRESH_TOKEN: "",
+    };
+    const phase1 = `
+      import fs from "node:fs";
+      import path from "node:path";
+      import crypto from "node:crypto";
+      const root = process.env.TEST_ROOT;
+      const dataDir = process.env.DATA_DIR;
+      const media = await import(path.join(root, "lib", "media.js"));
+      const a = crypto.randomUUID();
+      const b = crypto.randomUUID();
+      fs.mkdirSync(path.join(dataDir, "outputs", a), { recursive: true });
+      fs.mkdirSync(path.join(dataDir, "outputs", b), { recursive: true });
+      const space = media.ensureUserSpace("Rafael");
+      const film = space.user.folders[0];
+      const folderShare = media.enableFolderPublicShare("Rafael", film.id);
+      const tA = media.ensureItemPublicToken("Rafael", a);
+      const fileA = fs.readFileSync(path.join(dataDir, "outputs", a, "public-token"), "utf8").trim();
+      const stable = media.ensureItemPublicToken("Rafael", a) === tA;
+      const tB = media.ensureItemPublicToken("Rafael", b);
+      const tBob = media.ensureItemPublicToken("bob", a);
+      const resetA = media.resetPublicShareToken("Rafael", a);
+      const fileAfterReset = fs.readFileSync(path.join(dataDir, "outputs", a, "public-token"), "utf8").trim();
+      const bobAfterReset = media.getMediaState("bob").items[a]?.publicToken || null;
+      const play = media.createPublicPlayToken(a, "Rafael", "203.0.113.10");
+      const mediaJson = fs.readFileSync(path.join(dataDir, "data", "media.json"), "utf8");
+      const result = {
+        a, b, folderId: film.id, folderToken: folderShare.token,
+        tA, tB, resetA, fileA, fileAfterReset, stable,
+        bobReused: tBob === tA, bobAfterReset,
+        playToken: play?.token || null,
+        mediaJsonHasPlay: Boolean(play?.token) && mediaJson.includes(play.token),
+        tokenInMediaJson: mediaJson.includes(resetA),
+      };
+      fs.writeFileSync(path.join(dataDir, "phase1.json"), JSON.stringify(result));
+      console.log(JSON.stringify(result));
+    `;
+    const run1 = spawnSync(process.execPath, ["--input-type=module", "-e", phase1], {
+      cwd: ROOT,
+      env: commonEnv,
+      encoding: "utf8",
+    });
+    let p1 = null;
+    try {
+      p1 = JSON.parse((run1.stdout || "").trim().split("\n").pop());
+    } catch {
+      p1 = null;
+    }
+    if (!p1) console.log("  token-persist phase 1 :", run1.stdout, run1.stderr);
+    check(Boolean(p1 && /^[A-Za-z0-9_-]{24,64}$/.test(p1.tA || "")), "Jeton public : créé et au bon format");
+    check(p1?.stable === true && p1?.tB && p1.tB !== p1.tA, "Jeton public : stable pour un même média, unique par média");
+    check(p1?.fileA === p1?.tA && p1?.fileAfterReset === p1?.resetA, "Jeton public : copié avec le contenu dans outputs/<id>/public-token");
+    check(p1?.bobReused === true && p1?.bobAfterReset === p1?.resetA, "Jeton public : jamais régénéré quand un autre compte consulte la fiche ; réinitialisation propagée");
+    check(p1?.tokenInMediaJson === true, "Jeton public : conservé dans media.json");
+    check(p1?.mediaJsonHasPlay === false, "Jeton de lecture éphémère : jamais écrit dans media.json");
+
+    const phase2 = `
+      import fs from "node:fs";
+      import path from "node:path";
+      const root = process.env.TEST_ROOT;
+      const dataDir = process.env.DATA_DIR;
+      const state = JSON.parse(fs.readFileSync(path.join(dataDir, "phase1.json"), "utf8"));
+      const media = await import(path.join(root, "lib", "media.js"));
+      // Rechargement du magasin dans un nouveau processus (redémarrage simulé).
+      const sameAfterReload = media.ensureItemPublicToken("Rafael", state.a) === state.resetA;
+      const tBReload = media.ensureItemPublicToken("Rafael", state.b) === state.tB;
+      const folderAccess = media.findPublicFolderAccess(state.folderToken).status === "ok";
+      // Jeton de lecture éphémère : mémoire vide dans le nouveau processus.
+      const oldPlay = media.verifyPublicPlayToken(state.a, state.playToken, "203.0.113.10").status;
+      const play2 = media.createPublicPlayToken(state.b, "Rafael", "203.0.113.10");
+      const ephemeralOk = Boolean(play2) && play2.token !== state.tB && play2.token !== state.playToken;
+      // Restauration d'une sauvegarde Dropbox antérieure à la création des jetons.
+      const local = media.exportMediaStore();
+      const backupOld = JSON.parse(JSON.stringify(local));
+      for (const space of Object.values(backupOld.users || {})) {
+        for (const folder of space.folders || []) delete folder.publicToken;
+        for (const entry of Object.values(space.items || {})) delete entry.publicToken;
+      }
+      const prepared = media.prepareMediaStore(backupOld, local);
+      const mergedItem = prepared.users.Rafael.items[state.b]?.publicToken === state.tB;
+      const mergedFolder = prepared.users.Rafael.folders.find((f) => f.id === state.folderId)?.publicToken === state.folderToken;
+      media.applyMediaStore(prepared);
+      const afterRestoreOld = media.ensureItemPublicToken("Rafael", state.b) === state.tB;
+      const folderAfterRestore = media.findPublicFolderAccess(state.folderToken).status === "ok";
+      // Perte du magasin media.json : le contenu et sa copie de jeton restent.
+      fs.rmSync(path.join(dataDir, "data", "media.json"), { force: true });
+      const afterLoss = media.ensureItemPublicToken("Rafael", state.a);
+      const storeAfterLoss = media.exportMediaStore();
+      const result = {
+        sameAfterReload, tBReload, folderAccess,
+        oldPlay, ephemeralOk,
+        mergedItem, mergedFolder, afterRestoreOld, folderAfterRestore,
+        lossKeptToken: afterLoss === state.resetA,
+        lossStored: storeAfterLoss.users?.Rafael?.items?.[state.a]?.publicToken === state.resetA,
+        lossFile: fs.readFileSync(path.join(dataDir, "outputs", state.a, "public-token"), "utf8").trim() === state.resetA,
+      };
+      console.log(JSON.stringify(result));
+    `;
+    const run2 = spawnSync(process.execPath, ["--input-type=module", "-e", phase2], {
+      cwd: ROOT,
+      env: commonEnv,
+      encoding: "utf8",
+    });
+    let p2 = null;
+    try {
+      p2 = JSON.parse((run2.stdout || "").trim().split("\n").pop());
+    } catch {
+      p2 = null;
+    }
+    if (!p2) console.log("  token-persist phase 2 :", run2.stdout, run2.stderr);
+    check(p2?.sameAfterReload === true && p2?.tBReload === true, "Rechargement du magasin (nouveau processus) : jeton public identique");
+    check(p2?.folderAccess === true, "Redémarrage : lien de dossier /partage/<token> identique");
+    check(p2?.oldPlay === "denied" && p2?.ephemeralOk === true, "Jetons de lecture éphémères : en mémoire seulement, liés au processus et à l'IP");
+    check(
+      p2?.mergedItem === true && p2?.mergedFolder === true && p2?.afterRestoreOld === true && p2?.folderAfterRestore === true,
+      "Restauration d'une sauvegarde antérieure aux jetons : jetons média et dossier conservés"
+    );
+    check(
+      p2?.lossKeptToken === true && p2?.lossStored === true && p2?.lossFile === true,
+      "Perte de media.json : jeton repris depuis outputs/<id>/public-token et réécrit dans le magasin"
+    );
   }
 
   console.log("8. Vérification finale des journaux et du stockage local");
