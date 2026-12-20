@@ -5,6 +5,7 @@ import path from "node:path";
 import express from "express";
 import multer from "multer";
 import { buildBackupArchive, importBackupArchive, MAX_ARCHIVE_BYTES } from "./lib/archive.js";
+import { compressionMiddleware, createAssets } from "./lib/assets.js";
 import { parseStateArchive, STATE_FILENAME } from "./lib/state.js";
 import {
   clearLoginFailures,
@@ -126,7 +127,13 @@ import {
   workerAuthFromRequest,
 } from "./lib/workers.js";
 import { getWorkerPackage, workerPackageInfo } from "./lib/worker-package.js";
-import { deleteImages, listLibrary, resolveImageUrls, uploadPng } from "./lib/tiktok.js";
+import {
+  deleteImages,
+  listLibrary,
+  listLibraryCached,
+  resolveImageUrls,
+  uploadPng,
+} from "./lib/tiktok.js";
 import {
   applyUsersSnapshot,
   importUsersSnapshot,
@@ -203,6 +210,11 @@ void cleanStaleUploads();
 const app = express();
 app.disable("x-powered-by");
 
+// Fichiers publics en mémoire (version + gzip/brotli) et compression des
+// réponses dynamiques selon Accept-Encoding.
+const hlsPath = path.join(config.root, "node_modules", "hls.js", "dist", "hls.min.js");
+const assets = createAssets({ publicDir: config.publicDir, hlsPath });
+
 // Railway place un proxy devant l'application. Ce proxy ajoute l'IP réelle du
 // visiteur à la fin de X-Forwarded-For : faire confiance à un seul saut (le
 // proxy Railway) permet de lire cette valeur ajoutée par Railway et d'ignorer
@@ -226,6 +238,8 @@ app.use((req, res, next) => {
   }
   next();
 });
+
+app.use(compressionMiddleware());
 
 // Envoi vidéo : le fichier part directement dans le pipeline (lu en flux par
 // FFmpeg), sans être écrit en entier sur disque. Le repli disque n'est fait
@@ -274,8 +288,10 @@ const loginPagePath = path.join(config.publicDir, "login.html");
 
 app.get("/login", (req, res) => {
   if (getSessionUser(req)) return res.redirect(302, "/");
-  res.setHeader("Cache-Control", "no-store");
-  res.sendFile(loginPagePath);
+  if (!assets.sendEntry(req, res, loginPagePath, { cacheControl: "no-store" })) {
+    res.setHeader("Cache-Control", "no-store");
+    res.sendFile(loginPagePath);
+  }
 });
 
 app.post("/api/auth/login", express.json({ limit: "16kb" }), async (req, res) => {
@@ -726,7 +742,8 @@ app.get("/player.html", async (req, res) => {
       return sendPublicPageError(res, 403, "Impossible de créer un jeton de lecture pour cette adresse IP.");
     }
     try {
-      const html = await fsp.readFile(playerPagePath, "utf8");
+      const html = assets.readHtml(playerPagePath);
+      if (!html) throw new Error("Page du player introuvable.");
       const playConfig = JSON.stringify({
         job: link.jobId,
         token: play.token,
@@ -750,11 +767,16 @@ app.get("/player.html", async (req, res) => {
       "Connexion requise pour lire cette vidéo. Ouvre le lien public avec son jeton de partage."
     );
   }
-  return res.sendFile(playerPagePath);
+  if (!assets.sendEntry(req, res, playerPagePath)) return res.status(404).end();
 });
 
+// Fichiers statiques servis depuis la mémoire (gzip/brotli, ETag, cache long
+// pour les URLs versionnées ?v=...). express.static reste le repli pour les
+// requêtes Range ou les fichiers non pris en charge.
+app.use(assets.middleware);
 app.use(
   express.static(config.publicDir, {
+    index: false,
     setHeaders(res, filePath) {
       if (String(filePath).endsWith(".html")) res.setHeader("Cache-Control", "no-store");
     },
@@ -763,7 +785,8 @@ app.use(
 
 // hls.js servi localement (pas de dépendance à un CDN externe pour le lecteur).
 app.get("/vendor/hls.min.js", (req, res) => {
-  res.sendFile(path.join(config.root, "node_modules", "hls.js", "dist", "hls.min.js"));
+  if (assets.sendEntry(req, res, hlsPath)) return;
+  res.sendFile(hlsPath);
 });
 
 app.get("/api/config", (req, res) => {
@@ -1018,7 +1041,7 @@ async function collectContents(user) {
 
   if (config.tiktokConfigured) {
     try {
-      const images = (await listLibrary()).filter((image) => !isRecentlyDeleted(image));
+      const images = (await listLibraryCached()).filter((image) => !isRecentlyDeleted(image));
       for (const image of images) {
         const match = SEGMENT_IMAGE_RE.exec(image.name || "");
         if (!match) continue;
@@ -1462,7 +1485,16 @@ app.get("/api/media/:id/cover", async (req, res) => {
       throw new Error("Réponse TikTok invalide pour la couverture.");
     }
     res.setHeader("Content-Type", upstream.headers.get("content-type") || "image/png");
-    res.setHeader("Cache-Control", "private, max-age=30");
+    // L'URL de couverture porte ?v=<updatedAt> : tant que la version n'a pas
+    // changé, le navigateur peut garder l'image sans la redemander.
+    const versionParam = typeof req.query.v === "string" ? req.query.v : "";
+    const coverVersion = String(cover.updatedAt || 0);
+    res.setHeader(
+      "Cache-Control",
+      versionParam && versionParam === coverVersion
+        ? "private, max-age=604800, immutable"
+        : "private, max-age=30"
+    );
     res.send(bytes);
   } catch (err) {
     console.warn(`[media cover ${id}]`, err.message);
@@ -2588,7 +2620,9 @@ function refreshStatusLibrary() {
   if (!config.tiktokConfigured || statusArchiveCache.pending) return statusArchiveCache.pending;
   statusArchiveCache.pending = (async () => {
     try {
-      const images = (await listLibrary()).filter((image) => !isRecentlyDeleted(image));
+      const images = (await listLibraryCached({ force: true })).filter(
+        (image) => !isRecentlyDeleted(image)
+      );
       statusArchiveCache.images = images;
       statusArchiveCache.error = null;
       statusArchiveCache.fetchedAt = Date.now();
@@ -2690,7 +2724,7 @@ app.get("/api/status", async (req, res) => {
 // Bibliothèque TikTok : liste et suppression des images envoyées.
 app.get("/api/library", requireTiktok, async (req, res) => {
   try {
-    const images = (await listLibrary()).filter((image) => !isRecentlyDeleted(image));
+    const images = (await listLibraryCached()).filter((image) => !isRecentlyDeleted(image));
     res.setHeader("Cache-Control", "no-store");
     res.json({ images: libraryImagesForUser(images, req.user) });
   } catch (err) {
@@ -3369,6 +3403,9 @@ const httpServer = app.listen(config.port, config.host, () => {
       `Sauvegarde Dropbox automatique active : toutes les ${config.dropboxBackupIntervalMinutes} min, avec rattrapage au démarrage.`
     );
   }
+  // Précompression gzip/brotli des assets en arrière-plan (sans bloquer le
+  // démarrage ni les premières requêtes).
+  void assets.warm();
 });
 // Un envoi de 5 à 8 Go peut dépasser 5 minutes. Le délai maximal de réception
 // d'une requête HTTP (300 s par défaut avec Node) est désactivé ; les en-têtes

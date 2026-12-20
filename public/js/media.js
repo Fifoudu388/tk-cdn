@@ -354,6 +354,7 @@
       state.dropboxConfigured = Boolean(payload.dropboxConfigured);
       state.dropboxBackupIntervalMinutes = Number(payload.dropboxBackupIntervalMinutes) || 30;
       state.loaded = true;
+      state.loadedAt = Date.now();
 
       const folderIds = new Set(state.folders.map((folder) => folder.id));
       if (
@@ -2283,7 +2284,11 @@
       if (!state.loaded && !state.loading) load();
     },
     activate() {
-      if (!state.loading) load({ silent: state.loaded });
+      // Ne recharge pas la liste à chaque aller-retour entre onglets : elle
+      // est relue si elle n'est pas chargée ou si elle date de plus de 10 s.
+      if (state.loading) return;
+      if (!state.loaded) return load();
+      if (Date.now() - (state.loadedAt || 0) > 10_000) load({ silent: true });
     },
     refreshIfLoaded() {
       if (state.loaded && !state.loading) load({ silent: true });

@@ -7,6 +7,8 @@ const images = new Map(); // webUri -> { webUri, fileId, name, uploadName, bytes
 const files = new Map(); // remotePath -> { bytes, modified }
 let nextImage = 1;
 let nextFileId = 1001;
+// Compteurs de requêtes pour les tests de performance (cache TikTok).
+const hits = { materialList: 0, imageUpload: 0, imageCreate: 0, imageDelete: 0 };
 const config = {
   tiktokUploadFail: false,
   tiktokListFail: false,
@@ -66,6 +68,7 @@ const server = http.createServer(async (req, res) => {
     if (pathname === "/__mock/state" && req.method === "GET") {
       return json(res, 200, {
         config,
+        hits: { ...hits },
         images: [...images.values()].map((image) => ({
           webUri: image.webUri,
           fileId: image.fileId,
@@ -78,6 +81,23 @@ const server = http.createServer(async (req, res) => {
           modified: entry.modified,
         })),
       });
+    }
+    if (pathname === "/__mock/seed-images" && req.method === "POST") {
+      const data = JSON.parse((await readBody(req)).toString("utf8") || "{}");
+      const list = Array.isArray(data.images) ? data.images : [];
+      for (const item of list) {
+        const webUri = `img_${nextImage++}`;
+        const name = typeof item === "string" ? item : String(item?.name || `image_${nextImage}`);
+        images.set(webUri, {
+          webUri,
+          fileId: String(nextFileId++),
+          name,
+          uploadName: name,
+          bytes: Buffer.from("png"),
+          createdAt: Number(item?.createdAt) || Date.now(),
+        });
+      }
+      return json(res, 200, { ok: true, created: list.length });
     }
     if (pathname === "/__mock/delete-image" && req.method === "POST") {
       const data = JSON.parse((await readBody(req)).toString("utf8") || "{}");
@@ -106,6 +126,10 @@ const server = http.createServer(async (req, res) => {
       files.clear();
       nextImage = 1;
       nextFileId = 1001;
+      hits.materialList = 0;
+      hits.imageUpload = 0;
+      hits.imageCreate = 0;
+      hits.imageDelete = 0;
       Object.assign(config, {
         tiktokUploadFail: false,
         tiktokListFail: false,
@@ -119,6 +143,7 @@ const server = http.createServer(async (req, res) => {
 
     // ----- TikTok Business (simulation) -----
     if (pathname === "/tiktok/api/v3/bm/material/image/upload/" && req.method === "POST") {
+      hits.imageUpload++;
       if (config.tiktokUploadFail) {
         return json(res, 200, { code: 40001, msg: "Refus simulé de l'upload TikTok" });
       }
@@ -154,6 +179,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (pathname === "/tiktok/api/v3/bm/material/image/create/" && req.method === "POST") {
+      hits.imageCreate++;
       const data = JSON.parse((await readBody(req)).toString("utf8") || "{}");
       const image = images.get(data.web_uri);
       if (!image) return json(res, 200, { code: 40004, msg: "Image inconnue" });
@@ -162,6 +188,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (pathname === "/tiktok/api/v3/bm/material/list/" && req.method === "POST") {
+      hits.materialList++;
       if (config.tiktokListFail) {
         return json(res, 200, { code: 40002, msg: "Bibliothèque indisponible (simulation)" });
       }
@@ -176,6 +203,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (pathname === "/tiktok/api/v3/bm/material/delete/" && req.method === "POST") {
+      hits.imageDelete++;
       if (config.tiktokDeleteFail) {
         return json(res, 200, { code: 40003, msg: "Suppression refusée (simulation)" });
       }

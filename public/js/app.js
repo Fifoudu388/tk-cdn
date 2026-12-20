@@ -117,7 +117,9 @@ for (const tab of tabs) {
 }
 window.addEventListener("hashchange", () => activateTab(tabFromHash(), false));
 activateTab(tabFromHash(), false);
-window.TkContents?.init();
+// Contenus est chargé à la demande à l'ouverture de l'onglet (activate) :
+// évite un appel /api/contents et une grosse réponse JSON à chaque ouverture
+// du Dashboard.
 window.TkMedia?.init();
 
 // ---------- Configuration ----------
@@ -597,7 +599,7 @@ async function followJob(jobId, token) {
       onJobDone(job);
       return;
     }
-    await sleep(600);
+    await sleep(1000);
   }
 }
 

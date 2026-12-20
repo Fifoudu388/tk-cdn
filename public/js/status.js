@@ -29,7 +29,14 @@
     loaded: false,
     loading: false,
     lastUpdate: null,
+    activeCount: 0,
   };
+
+  // Cadence adaptative : rapide seulement quand quelque chose tourne.
+  const ACTIVE_POLL_MS = 1000;
+  const ACTIVE_IDLE_POLL_MS = 3000;
+  const BACKGROUND_POLL_MS = 10_000;
+  const BACKGROUND_ACTIVE_POLL_MS = 4000;
 
   const timeFmt = new Intl.DateTimeFormat("fr-FR", {
     hour: "2-digit",
@@ -477,6 +484,7 @@
       const payload = await response.json();
       state.jobs = Array.isArray(payload.jobs) ? payload.jobs : [];
       state.warnings = Array.isArray(payload.warnings) ? payload.warnings : [];
+      state.activeCount = Number(payload.activeCount) || 0;
       state.loaded = true;
       state.lastUpdate = Date.now();
       render();
@@ -489,16 +497,36 @@
   }
 
   let pollTimer = null;
+  function hasRunningWork() {
+    if (state.activeCount > 0) return true;
+    if (state.jobs.some((job) => job?.active)) return true;
+    try {
+      const now = Date.now();
+      return Object.keys(localStorage).some((key) => {
+        if (!key.startsWith(UPLOAD_PREFIX)) return false;
+        const entry = JSON.parse(localStorage.getItem(key) || "null");
+        return Boolean(entry) && now - (entry.updatedAt || entry.startedAt || 0) <= UPLOAD_STALE_MS;
+      });
+    } catch {
+      return false;
+    }
+  }
+
   function schedule() {
     if (pollTimer) clearTimeout(pollTimer);
-    if (document.hidden) {
-      pollTimer = setTimeout(() => {
-        fetchStatus().finally(schedule);
-      }, 5000);
-      return;
-    }
-    const delay = state.activeTab ? 1000 : 4000;
+    pollTimer = null;
+    // Onglet en arrière-plan : aucun sondage tant que la page est cachée.
+    if (document.hidden) return;
+    const running = hasRunningWork();
+    const delay = state.activeTab
+      ? running
+        ? ACTIVE_POLL_MS
+        : ACTIVE_IDLE_POLL_MS
+      : running
+        ? BACKGROUND_ACTIVE_POLL_MS
+        : BACKGROUND_POLL_MS;
     pollTimer = setTimeout(() => {
+      pollTimer = null;
       fetchStatus().finally(schedule);
     }, delay);
   }
@@ -519,7 +547,13 @@
       if (event.key && event.key.startsWith(UPLOAD_PREFIX) && state.loaded) render();
     });
     document.addEventListener("visibilitychange", () => {
-      if (!document.hidden && state.activeTab) refreshNow();
+      if (document.hidden) {
+        if (pollTimer) clearTimeout(pollTimer);
+        pollTimer = null;
+        return;
+      }
+      refreshNow();
+      schedule();
     });
     fetchStatus();
     schedule();

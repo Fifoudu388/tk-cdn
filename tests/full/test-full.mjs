@@ -5205,6 +5205,224 @@ try {
     );
   }
 
+  console.log("7q. Performance : compression, cache HTTP, cache TikTok et sondages");
+  {
+    const DIR13 = path.join(FULL_DIR, "run13");
+    fs.rmSync(DIR13, { recursive: true, force: true });
+    fs.mkdirSync(path.join(DIR13, "outputs"), { recursive: true });
+    // Copie quelques contenus terminés de DIR1 pour avoir des réponses /api non vides.
+    const sourceJobs = fs
+      .readdirSync(path.join(DIR1, "outputs"))
+      .filter((name) => fs.existsSync(path.join(DIR1, "outputs", name, "job.json")))
+      .slice(0, 4);
+    for (const id of sourceJobs) {
+      const job = JSON.parse(fs.readFileSync(path.join(DIR1, "outputs", id, "job.json"), "utf8"));
+      job.owner = ADMIN_USER;
+      job.status = "done";
+      job.stage = "done";
+      const targetDir = path.join(DIR13, "outputs", id);
+      fs.mkdirSync(targetDir, { recursive: true });
+      fs.writeFileSync(path.join(targetDir, "job.json"), JSON.stringify(job), { mode: 0o600 });
+      for (const file of ["master.m3u8", "enc.key"]) {
+        const src = path.join(DIR1, "outputs", id, file);
+        if (fs.existsSync(src)) fs.copyFileSync(src, path.join(targetDir, file));
+      }
+    }
+    const server13 = await startServer(DIR13, 3323);
+    try {
+      const admin13 = makeClient(server13.base);
+      eq((await admin13.login(ADMIN_USER, ADMIN_PASS)).status, 200, "Connexion admin sur le serveur 13 (performance)");
+      const rawHttp = (pathname, headers = {}) =>
+        new Promise((resolve, reject) => {
+          const req = http.request(
+            { host: "127.0.0.1", port: 3323, path: pathname, method: "GET", headers },
+            (res) => {
+              const chunks = [];
+              res.on("data", (chunk) => chunks.push(chunk));
+              res.on("end", () =>
+                resolve({ status: res.statusCode || 0, headers: res.headers, body: Buffer.concat(chunks) })
+              );
+            }
+          );
+          req.on("error", reject);
+          req.end();
+        });
+
+      // ---------- Fichiers statiques : versions, compression, cache ----------
+      const htmlIdentity = await rawHttp("/", { cookie: admin13.cookie, "Accept-Encoding": "identity" });
+      const htmlBr = await rawHttp("/", { cookie: admin13.cookie, "Accept-Encoding": "br" });
+      const htmlText = htmlIdentity.body.toString("utf8");
+      check(
+        htmlIdentity.status === 200 && /\/style\.css\?v=[a-z0-9]+/.test(htmlText) && /\/js\/app\.js\?v=[a-z0-9]+/.test(htmlText),
+        "Page HTML : assets référencés avec leur version (?v=)"
+      );
+      check(
+        htmlBr.headers["content-encoding"] === "br" &&
+          htmlBr.body.length < htmlIdentity.body.length * 0.4 &&
+          /accept-encoding/i.test(String(htmlBr.headers.vary || "")),
+        "Page HTML : compressée en brotli avec Vary: Accept-Encoding"
+      );
+      check(
+        htmlIdentity.headers["cache-control"] === "no-store" && htmlBr.headers["cache-control"] === "no-store",
+        "Page HTML : toujours servie sans cache (no-store)"
+      );
+      const cssVersion = (/\/style\.css\?v=([a-z0-9]+)/.exec(htmlText) || [])[1] || "";
+      const cssIdentity = await rawHttp(`/style.css?v=${cssVersion}`, { cookie: admin13.cookie, "Accept-Encoding": "identity" });
+      const cssGzip = await rawHttp(`/style.css?v=${cssVersion}`, { cookie: admin13.cookie, "Accept-Encoding": "gzip" });
+      const cssBr = await rawHttp(`/style.css?v=${cssVersion}`, { cookie: admin13.cookie, "Accept-Encoding": "br" });
+      check(
+        cssGzip.headers["content-encoding"] === "gzip" &&
+          cssBr.headers["content-encoding"] === "br" &&
+          cssGzip.body.length < cssIdentity.body.length / 3 &&
+          cssBr.body.length < cssGzip.body.length,
+        "CSS : gzip et brotli nettement plus légers que l'identité"
+      );
+      check(
+        /immutable/.test(String(cssBr.headers["cache-control"] || "")) &&
+          /max-age=31536000/.test(String(cssBr.headers["cache-control"] || "")),
+        "Asset versionné (?v=) : cache long immutable"
+      );
+      const cssQZero = await rawHttp(`/style.css?v=${cssVersion}`, {
+        cookie: admin13.cookie,
+        "Accept-Encoding": "br;q=0, gzip",
+      });
+      check(cssQZero.headers["content-encoding"] === "gzip", "Accept-Encoding avec q=0 : brotli refusé, gzip utilisé");
+      const cssPlain = await rawHttp("/style.css", { cookie: admin13.cookie, "Accept-Encoding": "gzip" });
+      check(
+        /must-revalidate/.test(String(cssPlain.headers["cache-control"] || "")) &&
+          !/immutable/.test(String(cssPlain.headers["cache-control"] || "")),
+        "Asset sans version : revalidation obligatoire (pas d'immutable)"
+      );
+      const css304 = await rawHttp(`/style.css?v=${cssVersion}`, {
+        cookie: admin13.cookie,
+        "Accept-Encoding": "br",
+        "If-None-Match": cssBr.headers.etag,
+      });
+      check(css304.status === 304 && css304.body.length === 0 && Boolean(cssBr.headers.etag), "Asset : ETag et réponse 304 sans corps");
+      const swRes = await rawHttp("/sw.js", { "Accept-Encoding": "identity" });
+      check(swRes.status === 200 && swRes.headers["cache-control"] === "no-cache", "Service worker : servi avec no-cache");
+      const hlsIdentity = await rawHttp("/vendor/hls.min.js", { "Accept-Encoding": "identity" });
+      const hlsBr = await rawHttp("/vendor/hls.min.js", { "Accept-Encoding": "br" });
+      check(
+        hlsIdentity.status === 200 && hlsBr.headers["content-encoding"] === "br" && hlsBr.body.length < hlsIdentity.body.length / 2,
+        "hls.js : compressé en brotli"
+      );
+      const loginIdentity = await rawHttp("/login", { "Accept-Encoding": "identity" });
+      const loginBr = await rawHttp("/login", { "Accept-Encoding": "br" });
+      check(
+        loginIdentity.status === 200 &&
+          loginBr.headers["content-encoding"] === "br" &&
+          loginBr.body.length < loginIdentity.body.length &&
+          /\/style\.css\?v=[a-z0-9]+/.test(loginIdentity.body.toString("utf8")),
+        "Page de connexion : compressée et assets versionnés"
+      );
+
+      // ---------- Réponses JSON : compression sans casser no-store ----------
+      const statusIdentity = await rawHttp("/api/status", { cookie: admin13.cookie, "Accept-Encoding": "identity" });
+      const statusBr = await rawHttp("/api/status", { cookie: admin13.cookie, "Accept-Encoding": "br" });
+      const contentsIdentity = await rawHttp("/api/contents", { cookie: admin13.cookie, "Accept-Encoding": "identity" });
+      const contentsBr = await rawHttp("/api/contents", { cookie: admin13.cookie, "Accept-Encoding": "br" });
+      check(
+        statusBr.headers["content-encoding"] === "br" &&
+          statusBr.body.length < statusIdentity.body.length &&
+          /accept-encoding/i.test(String(statusBr.headers.vary || "")) &&
+          statusIdentity.headers["cache-control"] === "no-store" &&
+          statusBr.headers["cache-control"] === "no-store",
+        "JSON /api/status : compressé en brotli, toujours sans cache"
+      );
+      check(
+        contentsBr.headers["content-encoding"] === "br" &&
+          contentsBr.body.length < contentsIdentity.body.length / 3 &&
+          contentsBr.headers["cache-control"] === "no-store",
+        "JSON /api/contents : compressé en brotli, toujours sans cache"
+      );
+      let contentsJson = null;
+      try {
+        contentsJson = JSON.parse(contentsIdentity.body.toString("utf8"));
+      } catch {
+        contentsJson = null;
+      }
+      check(
+        Array.isArray(contentsJson?.contents) && contentsJson.contents.length >= 1,
+        "JSON /api/contents : contenu inchangé et lisible sans compression"
+      );
+
+      // ---------- Cache partagé de la bibliothèque TikTok ----------
+      const countList = async () => Number((await mockState())?.hits?.materialList) || 0;
+      const libWarm = await admin13.request("GET", "/api/library");
+      const h1 = await countList();
+      const libCached = await admin13.request("GET", "/api/library");
+      const c1 = await admin13.request("GET", "/api/contents");
+      const c2 = await admin13.request("GET", "/api/contents");
+      const m2 = await admin13.request("GET", "/api/media");
+      const h2 = await countList();
+      check(
+        libWarm.status === 200 && libCached.status === 200 && c1.status === 200 && c2.status === 200 && m2.status === 200 && h2 === h1,
+        "Bibliothèque TikTok : lue une fois puis servie par le cache partagé (library + contents + media)"
+      );
+      const coverName = `${crypto.randomUUID()}-cover-bench`;
+      await mockCall("/__mock/seed-images", { method: "POST", json: { images: [{ name: coverName }] } });
+      const seededCover = (await mockState()).images.find((image) => image.name === coverName);
+      const h5 = await countList();
+      const delLib = await admin13.request("DELETE", "/api/library", { json: { ids: [seededCover?.fileId] } });
+      const h6 = await countList();
+      const libAfterDelete = await admin13.request("GET", "/api/library");
+      const h7 = await countList();
+      check(
+        delLib.status === 200 &&
+          h6 - h5 >= 1 &&
+          h7 > h6 &&
+          !(libAfterDelete.data?.images || []).some((image) => image.name === coverName),
+        "Suppression TikTok : cache invalidé et bibliothèque relue"
+      );
+      const mediaRaw = fs.readFileSync(path.join(DIR13, "data", "media.json"), "utf8");
+      check(mediaRaw.length > 0 && !mediaRaw.includes('\n  "'), "media.json écrit en JSON compact");
+
+      // ---------- Sondages, workers et cache mémoire (vérifications de code) ----------
+      const statusUi = fs.readFileSync(path.join(ROOT, "public", "js", "status.js"), "utf8");
+      const appUi = fs.readFileSync(path.join(ROOT, "public", "js", "app.js"), "utf8");
+      const mediaUi = fs.readFileSync(path.join(ROOT, "public", "js", "media.js"), "utf8");
+      const workersLib = fs.readFileSync(path.join(ROOT, "lib", "workers.js"), "utf8");
+      const pipelineLib = fs.readFileSync(path.join(ROOT, "lib", "pipeline.js"), "utf8");
+      const runnerLib = fs.readFileSync(path.join(ROOT, "lib", "worker-runner.js"), "utf8");
+      const serverSrc = fs.readFileSync(path.join(ROOT, "server.js"), "utf8");
+      const assetsLib = fs.readFileSync(path.join(ROOT, "lib", "assets.js"), "utf8");
+      check(
+        /if \(document\.hidden\) return;/.test(statusUi) &&
+          /ACTIVE_POLL_MS = 1000/.test(statusUi) &&
+          /ACTIVE_IDLE_POLL_MS = 3000/.test(statusUi) &&
+          /BACKGROUND_POLL_MS = 10_000/.test(statusUi),
+        "Status : cadence adaptative (1 s actif, 3 s repos, 10 s en arrière-plan) et pause page cachée"
+      );
+      check(
+        !/window\.TkContents\?\.init\(\);/.test(appUi) &&
+          /await sleep\(1000\);/.test(appUi) &&
+          /state\.loadedAt/.test(mediaUi),
+        "Dashboard : Contenus chargé à la demande, suivi toutes les 1 s, Médias relu seulement si nécessaire"
+      );
+      check(
+        /LOCAL_TICK_MAX_MS = 5000/.test(workersLib) &&
+          /export function wakeLocalWorker/.test(workersLib) &&
+          /wakeLocalWorker\(\)/.test(pipelineLib) &&
+          /MONITOR_INTERVAL_MS = 100/.test(pipelineLib) &&
+          /SEGMENT_POLL_MS = 100/.test(pipelineLib) &&
+          /\}, 100\);/.test(runnerLib) &&
+          /await sleep\(100\);/.test(runnerLib),
+        "Workers : boucle locale espacée au repos avec réveil immédiat, surveillance des segments à 100 ms"
+      );
+      check(
+        /compressionMiddleware\(\)/.test(serverSrc) &&
+          /assets\.middleware/.test(serverSrc) &&
+          /listLibraryCached/.test(serverSrc) &&
+          /createAssets/.test(assetsLib) &&
+          /BROTLI_PARAM_QUALITY/.test(assetsLib),
+        "Serveur : compression, assets en mémoire et cache TikTok partagé câblés"
+      );
+    } finally {
+      await stopServer(server13);
+    }
+  }
+
   console.log("8. Vérification finale des journaux et du stockage local");
   const allLogs = [...mongooseLogs(mock.logs), ...serverLogs].join("\n");
   check(!allLogs.includes(ADMIN_PASS) && !allLogs.includes(BOB_PASS), "Aucun mot de passe en clair dans les journaux");
