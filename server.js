@@ -2466,9 +2466,11 @@ async function recoverFromDropbox(owner) {
   }
   // Le jeton public de chaque média restauré est aussi rangé avec le contenu.
   syncPublicTokenFiles();
-  // Filet de sécurité : une archive restaurée sans fiche média obtient sa fiche
-  // (les fiches existantes ne sont jamais modifiées).
-  for (const item of recovered) {
+  // Filet de sécurité : une archive restaurée ou déjà présente sans fiche
+  // média obtient sa fiche (les fiches existantes ne sont jamais modifiées).
+  // Cas d'une sauvegarde d'état antérieure à la création des fiches.
+  for (const item of [...recovered, ...skipped]) {
+    if (!item?.id) continue;
     const job = getJob(item.id);
     if (job) ensureMediaEntryForRestoredJob(job);
   }
