@@ -193,8 +193,9 @@
         const received = Number(item.downloadReceived) || 0;
         const receivedText = received > 0 ? formatSize(received) : "0 Mo";
         const sizeText = total > 0 ? `${receivedText} / ${formatSize(total)}` : receivedText;
+        const percentText = item.percent != null ? `${item.percent} %` : "—";
         return [
-          ["Téléchargé", `${item.percent != null ? item.percent : 0} % · ${sizeText}`],
+          ["Téléchargé", `${percentText} · ${sizeText}`],
           ["Vitesse", formatRate(item.downloadSpeed)],
           ["Écoulé", formatDuration(item.elapsedSeconds) || "—"],
           ["Restant", total > 0 ? formatEta(item.etaSeconds) : "—"],

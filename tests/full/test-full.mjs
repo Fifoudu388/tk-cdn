@@ -15,10 +15,12 @@ import { validateWorkerPlaylist } from "../../lib/workers.js";
 import { WORKER_PACKAGE_FILES, computeInstalledWorkerVersion } from "../../lib/worker-package.js";
 import { verifyWorkerPackage } from "../../lib/worker-update.js";
 import { MAX_UPLOAD_BYTES } from "../../lib/pipeline.js";
+import { computeProgress } from "../../lib/jobs.js";
 import {
   MAX_REMOTE_BYTES,
   REMOTE_IDLE_TIMEOUT_MS,
   REMOTE_TOTAL_TIMEOUT_MS,
+  formatRemoteDuration,
   openRemoteMedia,
   remoteUrlForLog,
 } from "../../lib/remote-media.js";
@@ -100,6 +102,8 @@ function makeServerEnv(dir, port, extra = {}) {
     DROPBOX_BACKUP_INTERVAL_MINUTES: "60",
     // Délai sans données court pour tester un lien bloqué sans attendre 60 s.
     REMOTE_IDLE_TIMEOUT_MS: "1500",
+    // Les serveurs de test téléchargent depuis le mock sur 127.0.0.1.
+    REMOTE_ALLOW_PRIVATE_HOSTS: "1",
     MOCK_BASE,
     ...extra,
   };
@@ -3915,6 +3919,7 @@ try {
   const remoteVideoBytes = fs.readFileSync(samplePath);
   const remoteRequiredReferer = "https://source.example/watch";
   const remoteRequiredOrigin = "https://source.example";
+  const remoteServerClosed = new Map();
   remoteSourceServer = http.createServer((req, res) => {
     const remoteUrl = new URL(req.url, `http://127.0.0.1:${REMOTE_PORT}`);
     const remotePath = remoteUrl.pathname;
@@ -4004,6 +4009,142 @@ try {
     if (remotePath === "/empty.mp4") {
       res.writeHead(200, { "Content-Type": "video/mp4", "Content-Length": 0 });
       return res.end();
+    }
+    if (remotePath === "/chunked.mp4") {
+      // Flux chunked : aucun Content-Length.
+      res.writeHead(200, { "Content-Type": "video/mp4" });
+      const chunks = 4;
+      const chunkSize = Math.ceil(remoteVideoBytes.length / chunks);
+      let index = 0;
+      let closed = false;
+      const timers = [];
+      const sendNext = () => {
+        if (closed) return;
+        if (index >= chunks) {
+          res.end();
+          return;
+        }
+        const start = index * chunkSize;
+        res.write(
+          remoteVideoBytes.subarray(start, Math.min(remoteVideoBytes.length, start + chunkSize))
+        );
+        index += 1;
+        timers.push(setTimeout(sendNext, 300));
+      };
+      res.on("close", () => {
+        closed = true;
+        for (const timer of timers) clearTimeout(timer);
+      });
+      sendNext();
+      return;
+    }
+    if (remotePath === "/drip.mp4") {
+      // Données régulières et lentes : vérifie que le délai sans données ne
+      // coupe pas un consommateur plus lent que le réseau (backpressure).
+      res.writeHead(200, {
+        "Content-Type": "video/mp4",
+        "Content-Length": remoteVideoBytes.length,
+      });
+      const partSize = Math.max(1, Math.ceil(remoteVideoBytes.length / 4));
+      let offset = 0;
+      let closed = false;
+      const timers = [];
+      const sendNext = () => {
+        if (closed) return;
+        if (offset >= remoteVideoBytes.length) {
+          res.end();
+          return;
+        }
+        const part = remoteVideoBytes.subarray(
+          offset,
+          Math.min(remoteVideoBytes.length, offset + partSize)
+        );
+        offset += part.length;
+        res.write(part);
+        timers.push(setTimeout(sendNext, 40));
+      };
+      res.on("close", () => {
+        closed = true;
+        for (const timer of timers) clearTimeout(timer);
+      });
+      sendNext();
+      return;
+    }
+    if (remotePath === "/verybig.mp4") {
+      res.writeHead(200, {
+        "Content-Type": "video/mp4",
+        "Content-Length": 8 * 1024 * 1024 * 1024 + 1,
+      });
+      res.flushHeaders?.();
+      const socket = req.socket;
+      setTimeout(() => {
+        try {
+          socket?.destroy();
+        } catch {}
+      }, 2000);
+      return;
+    }
+    if (remotePath === "/html-as-bin") {
+      res.writeHead(200, { "Content-Type": "application/octet-stream" });
+      return res.end("<!DOCTYPE html><html><body>page de connexion</body></html>");
+    }
+    if (remotePath === "/redirect-loop.mp4") {
+      res.writeHead(302, { Location: "/redirect-loop.mp4" });
+      return res.end();
+    }
+    if (remotePath === "/redirect-ftp.mp4") {
+      res.writeHead(302, { Location: "ftp://source.example/video.mp4" });
+      return res.end();
+    }
+    if (remotePath === "/veryslow.mp4") {
+      res.writeHead(200, {
+        "Content-Type": "video/mp4",
+        "Content-Length": remoteVideoBytes.length,
+      });
+      const chunks = 24;
+      const chunkSize = Math.max(1, Math.ceil(remoteVideoBytes.length / chunks));
+      let index = 0;
+      let closed = false;
+      const timers = [];
+      const sendNext = () => {
+        if (closed) return;
+        if (index >= chunks) {
+          res.end();
+          return;
+        }
+        const start = index * chunkSize;
+        res.write(
+          remoteVideoBytes.subarray(start, Math.min(remoteVideoBytes.length, start + chunkSize))
+        );
+        index += 1;
+        timers.push(setTimeout(sendNext, 250));
+      };
+      res.on("close", () => {
+        closed = true;
+        for (const timer of timers) clearTimeout(timer);
+      });
+      sendNext();
+      return;
+    }
+    if (remotePath === "/cancel.mp4") {
+      res.writeHead(200, {
+        "Content-Type": "video/mp4",
+        "Content-Length": remoteVideoBytes.length,
+      });
+      res.write(remoteVideoBytes.subarray(0, Math.max(1, Math.floor(remoteVideoBytes.length / 4))));
+      let closed = false;
+      const timer = setInterval(() => {
+        if (closed) return;
+        try {
+          res.write(Buffer.from("x"));
+        } catch {}
+      }, 200);
+      res.on("close", () => {
+        closed = true;
+        clearInterval(timer);
+        remoteServerClosed.set(remotePath, true);
+      });
+      return;
     }
     if (remotePath === "/missing.mp4") return sendRemoteText(404, "not found");
     if (remotePath === "/page") {
@@ -4244,6 +4385,203 @@ try {
         "https://exemple.com/a/video.mp4",
     "Délais par défaut du lien (60 s sans données, 2 h au total) et URL de journal sans secrets"
   );
+  check(
+    formatRemoteDuration(7199) === "2 h" &&
+      formatRemoteDuration(3600) === "1 h" &&
+      formatRemoteDuration(3601) === "1 h" &&
+      formatRemoteDuration(-5) === "0 s" &&
+      formatRemoteDuration(NaN) === "0 s",
+    "Durée lisible : arrondi des heures sans « 1 h 60 min » et valeurs invalides à 0 s"
+  );
+  {
+    const now = Date.now();
+    const over = computeProgress(
+      {
+        status: "downloading",
+        stage: "downloading",
+        createdAt: now - 2000,
+        downloadStartedAt: now - 2000,
+        downloadReceived: 500,
+        downloadTotal: 100,
+      },
+      now
+    );
+    const future = computeProgress(
+      {
+        status: "downloading",
+        stage: "downloading",
+        createdAt: now,
+        downloadStartedAt: now + 60_000,
+        downloadReceived: 50,
+        downloadTotal: 100,
+      },
+      now
+    );
+    const negative = computeProgress(
+      {
+        status: "downloading",
+        stage: "downloading",
+        createdAt: now - 2000,
+        downloadStartedAt: now - 2000,
+        downloadReceived: -40,
+        downloadTotal: 100,
+      },
+      now
+    );
+    check(
+      over.downloadPercent === 100 &&
+        over.downloadEtaSeconds === 0 &&
+        over.downloadSpeed > 0 &&
+        over.downloadReceived === 500,
+      "Progression du lien : octets reçus au-delà du total bornés à 100 % et temps restant à 0"
+    );
+    check(
+      future.downloadSpeed === null &&
+        future.downloadEtaSeconds === null &&
+        future.etaSeconds === null &&
+        negative.downloadReceived === 0 &&
+        negative.downloadPercent === 0 &&
+        negative.downloadSpeed === null,
+      "Progression du lien : jamais de vitesse ni de temps restant négatifs (date future ou octets négatifs)"
+    );
+  }
+  // Sécurité SSRF : les adresses locales et internes sont refusées par défaut.
+  {
+    let privateMessage = "";
+    try {
+      await openRemoteMedia(`${remoteBase}/video.mp4`, {
+        referer: remoteRequiredReferer,
+        origin: remoteRequiredOrigin,
+      });
+    } catch (err) {
+      privateMessage = err?.userMessage || err?.message || "";
+    }
+    let localhostMessage = "";
+    try {
+      await openRemoteMedia("http://localhost:4598/video.mp4");
+    } catch (err) {
+      localhostMessage = err?.userMessage || err?.message || "";
+    }
+    let metadataMessage = "";
+    try {
+      await openRemoteMedia("http://169.254.169.254/latest/meta-data");
+    } catch (err) {
+      metadataMessage = err?.userMessage || err?.message || "";
+    }
+    check(
+      /interne ou locale/i.test(privateMessage) &&
+        /interne ou locale/i.test(localhostMessage) &&
+        /interne ou locale/i.test(metadataMessage),
+      "SSRF : liens vers 127.0.0.1, localhost et 169.254.169.254 refusés par défaut"
+    );
+  }
+  // Lien sans Content-Length (flux chunked).
+  {
+    const chunked = await openRemoteMedia(`${remoteBase}/chunked.mp4`, {
+      idleTimeoutMs: 5000,
+      totalTimeoutMs: 15_000,
+      allowPrivateHosts: true,
+    });
+    let chunkedBytes = 0;
+    let chunkedError = "";
+    try {
+      for await (const chunk of chunked.stream) chunkedBytes += chunk.length;
+    } catch (err) {
+      chunkedError = err?.userMessage || err?.message || "";
+    }
+    check(
+      chunked.kind === "file" &&
+        chunked.size === null &&
+        chunkedBytes === remoteVideoBytes.length &&
+        !chunkedError,
+      "Lien sans Content-Length (flux chunked) : taille inconnue mais vidéo entièrement téléchargée"
+    );
+  }
+  // Pages HTML déguisées, limite de 8 Go et redirections dangereuses.
+  {
+    const expectOpenError = async (url, pattern, label) => {
+      let message = "";
+      let statusCode = null;
+      try {
+        const opened = await openRemoteMedia(url, { allowPrivateHosts: true });
+        try {
+          opened.stream.destroy();
+        } catch {}
+      } catch (err) {
+        message = err?.userMessage || err?.message || "";
+        statusCode = err?.statusCode ?? null;
+      }
+      check(pattern.test(message), label);
+      return { message, statusCode };
+    };
+    await expectOpenError(
+      `${remoteBase}/html-as-bin`,
+      /page web \(HTML\)/i,
+      "Lien qui renvoie du HTML sans en-tête text/html : refusé avec un message clair"
+    );
+    const big = await expectOpenError(
+      `${remoteBase}/verybig.mp4`,
+      /dépasse la limite de 8 Go/,
+      "Lien annoncé au-delà de 8 Go (Content-Length) : refusé avant téléchargement"
+    );
+    check(big.statusCode === 413, "Lien au-delà de 8 Go : erreur HTTP 413");
+    await expectOpenError(
+      `${remoteBase}/redirect-loop.mp4`,
+      /trop de redirections/i,
+      "Redirections en boucle : refusées avec un message clair"
+    );
+    await expectOpenError(
+      `${remoteBase}/redirect-ftp.mp4`,
+      /http:\/\/ et https:\/\//i,
+      "Redirection vers un protocole non HTTP(S) : refusée"
+    );
+  }
+  // Consommateur plus lent que le réseau : le délai sans données ne doit pas
+  // couper un téléchargement sain (backpressure).
+  {
+    const drip = await openRemoteMedia(`${remoteBase}/drip.mp4`, {
+      idleTimeoutMs: 150,
+      totalTimeoutMs: 10_000,
+      allowPrivateHosts: true,
+    });
+    let dripBytes = 0;
+    let dripError = "";
+    try {
+      for await (const chunk of drip.stream) {
+        dripBytes += chunk.length;
+        await sleep(350);
+      }
+    } catch (err) {
+      dripError = err?.userMessage || err?.message || "";
+    }
+    check(
+      dripBytes === remoteVideoBytes.length && !dripError,
+      "Lien sain lu lentement (backpressure) : le délai sans données ne le coupe pas à tort"
+    );
+  }
+  // Flux source détruit avant la fin : la connexion HTTP source est annulée.
+  {
+    const cancel = await openRemoteMedia(`${remoteBase}/cancel.mp4`, {
+      idleTimeoutMs: 5000,
+      totalTimeoutMs: 10_000,
+      allowPrivateHosts: true,
+    });
+    let firstLength = 0;
+    for await (const chunk of cancel.stream) {
+      firstLength = chunk.length;
+      break;
+    }
+    cancel.stream.destroy();
+    const closed = await waitFor(
+      async () => remoteServerClosed.get("/cancel.mp4") === true,
+      3000,
+      "fermeture de la connexion source après destruction du flux"
+    ).catch(() => false);
+    check(
+      firstLength > 0 && closed === true,
+      "Flux source détruit avant la fin : la connexion HTTP est annulée (pas de socket laissé ouvert)"
+    );
+  }
   // Lien qui traîne au-delà du délai total : erreur claire côté flux.
   {
     const slow = await openRemoteMedia(
@@ -4253,6 +4591,7 @@ try {
         origin: remoteRequiredOrigin,
         idleTimeoutMs: 5000,
         totalTimeoutMs: 400,
+        allowPrivateHosts: true,
       }
     );
     let totalTimeoutMessage = "";
@@ -4276,6 +4615,7 @@ try {
       origin: remoteRequiredOrigin,
       idleTimeoutMs: 300,
       totalTimeoutMs: 5000,
+      allowPrivateHosts: true,
     });
     let idleMessage = "";
     try {
@@ -4450,6 +4790,52 @@ try {
     "Lien qui n'envoie plus de données : abandon après le délai sans données, job en erreur visible"
   );
 
+  // Lien sans Content-Length (chunked) dans la file distribuée : pourcentage
+  // inconnu pendant le téléchargement, total renseigné une fois terminé.
+  const chunkedId = crypto.randomUUID();
+  remoteRes = await admin5n.request("POST", "/upload-url", {
+    json: { id: chunkedId, seg: 2, url: `${remoteBase}/chunked.mp4` },
+  });
+  check(
+    remoteRes.status === 202 && remoteRes.data?.jobId === chunkedId,
+    "Lien sans Content-Length (chunked) : job créé et suivi en 202"
+  );
+  let sawChunkedDownloading = null;
+  for (let attempt = 0; attempt < 60; attempt += 1) {
+    const jobRes = await admin5n.request("GET", `/api/jobs/${chunkedId}`);
+    if (jobRes.data?.stage === "downloading" && jobRes.data.downloadReceived > 0) {
+      sawChunkedDownloading = jobRes.data;
+      break;
+    }
+    if (jobRes.data?.status === "queued") break;
+    await sleep(50);
+  }
+  check(
+    sawChunkedDownloading &&
+      sawChunkedDownloading.downloadTotal === null &&
+      sawChunkedDownloading.downloadPercent === null &&
+      sawChunkedDownloading.percent === null &&
+      sawChunkedDownloading.downloadEtaSeconds === null &&
+      sawChunkedDownloading.downloadReceived > 0,
+    "Lien sans Content-Length : pourcentage et temps restant inconnus pendant le téléchargement (pas de faux 0 %)"
+  );
+  const queuedChunked = await waitFor(
+    async () => {
+      const jobRes = await admin5n.request("GET", `/api/jobs/${chunkedId}`);
+      return jobRes.data?.status === "queued" ? jobRes.data : null;
+    },
+    15_000,
+    "fin du téléchargement chunked"
+  );
+  check(
+    queuedChunked.downloadReceived === remoteVideoBytes.length &&
+      queuedChunked.downloadTotal === remoteVideoBytes.length &&
+      queuedChunked.downloadPercent === 100 &&
+      fs.statSync(path.join(DIR5, "outputs", chunkedId, "source")).size ===
+        remoteVideoBytes.length,
+    "Lien sans Content-Length : total et 100 % renseignés après téléchargement complet"
+  );
+
   // Journaux du serveur : clairs, sans paramètres secrets dans l'URL.
   const server5LogText = (server5.logs || []).join("");
   check(
@@ -4476,6 +4862,46 @@ try {
       /REMOTE_IDLE_TIMEOUT_MS/.test(readmeText) &&
       /Flux vide ou tronqué/.test(readmeText),
     "Status et Convertir affichent la progression du téléchargement ; README mis à jour"
+  );
+
+  // Téléchargement interrompu par un redémarrage du serveur : le job passe en
+  // erreur claire (pas de blocage silencieux) et la source partielle est retirée.
+  const restartId = crypto.randomUUID();
+  remoteRes = await admin5n.request("POST", "/upload-url", {
+    json: { id: restartId, seg: 2, url: `${remoteBase}/veryslow.mp4` },
+  });
+  check(
+    remoteRes.status === 202 && remoteRes.data?.jobId === restartId,
+    "Lien lent : job créé avant le redémarrage du serveur"
+  );
+  const restartSourcePath = path.join(DIR5, "outputs", restartId, "source");
+  let restartStarted = false;
+  for (let attempt = 0; attempt < 120; attempt += 1) {
+    const jobRes = await admin5n.request("GET", `/api/jobs/${restartId}`);
+    const size = fs.existsSync(restartSourcePath) ? fs.statSync(restartSourcePath).size : 0;
+    if (jobRes.data?.stage === "downloading" && size > 0) {
+      restartStarted = true;
+      break;
+    }
+    await sleep(50);
+  }
+  check(restartStarted, "Téléchargement du lien en cours avant l'arrêt du serveur");
+  await stopServer(server5);
+  server5 = await startServer(DIR5, 3315, {
+    WORKER_LOCAL: "0",
+    WORKER_DISTRIBUTED: "on",
+  });
+  await admin5n.login(ADMIN_USER, ADMIN_PASS);
+  const restartedRes = await admin5n.request("GET", `/api/jobs/${restartId}`);
+  const restartedJob = restartedRes.data;
+  check(
+    restartedJob?.status === "error" &&
+      /redémarrage/i.test(restartedJob.error || "") &&
+      /lien/i.test(restartedJob.error || "") &&
+      restartedJob.stageLabel === "Échec" &&
+      restartedJob.active === false &&
+      !fs.existsSync(restartSourcePath),
+    "Téléchargement interrompu par un redémarrage : job en erreur claire (renvoie le lien) et source partielle supprimée"
   );
 
   console.log("8. Vérification finale des journaux et du stockage local");

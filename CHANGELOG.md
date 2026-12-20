@@ -15,6 +15,17 @@
 - **Tests** : délais sans données et total, flux vide, flux tronqué, lien bloqué avec job en erreur et source partielle supprimée, réponse `202` immédiate, étape `downloading` avec champs dans `/api/jobs/:id` et `/api/status`, passage en `En attente d'un worker` seulement après téléchargement complet sans worker externe, journaux sans paramètres secrets, affichage Status/Convertir.
 - `README.md` et `WORKERS.md` mis à jour (section « Ajouter une vidéo par lien », dépannage).
 
+### Audit du téléchargement des liens
+
+- **Délai sans données et backpressure** (`lib/remote-media.js`) : le délai de 60 s restait armé en permanence, y compris quand le consommateur (FFmpeg ou écriture disque) ralentissait alors que le réseau était sain ; il pouvait couper un téléchargement valide. Il ne compte plus que pendant une attente réelle de données (en-têtes ou lecture du corps) et est désarmé entre deux lectures. Le délai total reste inchangé.
+- **Sécurité (SSRF)** (`lib/remote-media.js`, `lib/config.js`, `server.js`) : les liens vers `localhost`, les IP privées, link-local (`169.254.169.254`), multicast et les domaines internes (`.internal`, `.local`) sont refusés (`400`), à chaque requête et à chaque redirection, avec contrôle DNS des adresses résolues. `REMOTE_ALLOW_PRIVATE_HOSTS=1` lève ce contrôle pour un usage local maîtrisé (activé uniquement dans les tests).
+- **HTML déguisé** : une page HTML est refusée même sans en-tête `text/html`, grâce à la détection sur les premiers octets.
+- **Playlist HLS** : la réponse déjà ouverte sert à lire la playlist ; plus de seconde requête GET sur le lien (utile pour les liens signés à usage unique).
+- **Fuites de connexion et de mémoire** : quand le flux source est détruit avant la fin (échec disque, FFmpeg arrêté), le lecteur HTTP est annulé tout de suite et la connexion au site source est fermée ; les tampons de préfixe sont libérés après lecture.
+- **Affichage** : durée lisible arrondie sans « 1 h 60 min » (`formatRemoteDuration`) ; pour un lien sans `Content-Length`, Status affiche « — » au lieu d'un faux « 0 % » ; message d'espace disque spécifique au lien (au lieu du texte « MP4 index à la fin / Fast Start »).
+- **Documentation** : README précisé (étape « Téléchargement du lien » en file distribuée ; en mode direct, le lien alimente FFmpeg en flux), `.env.example` complété (`REMOTE_IDLE_TIMEOUT_MS`, `REMOTE_TOTAL_TIMEOUT_MS`, `REMOTE_ALLOW_PRIVATE_HOSTS`).
+- **Tests ajoutés** : flux chunked sans `Content-Length` (téléchargement complet, pourcentage inconnu puis total renseigné), HTML sans en-tête `text/html`, lien au-delà de 8 Go (`413`), redirections en boucle ou vers un protocole non HTTP(S), lecture lente/backpressure sans faux délai, destruction du flux qui ferme la connexion source, refus SSRF (127.0.0.1, localhost, 169.254.169.254), bornes de vitesse et de temps restant (jamais négatifs), arrondi des durées, téléchargement interrompu par un redémarrage du serveur (job en erreur, source partielle supprimée).
+
 ### Limite des vidéos portée à 8 Go
 
 - La limite passe de 4 Go à 8 Go pour l'envoi local (`MAX_UPLOAD_BYTES` dans `lib/pipeline.js` et `multer` dans `server.js`), l'import par lien (`MAX_REMOTE_BYTES` dans `lib/remote-media.js`) et le téléchargement par le worker (`MAX_SOURCE_BYTES` dans `lib/worker-runner.js`).

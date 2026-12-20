@@ -2457,6 +2457,7 @@ app.post(
         origin: req.body?.origin,
         idleTimeoutMs: config.remote.idleTimeoutMs,
         totalTimeoutMs: config.remote.totalTimeoutMs,
+        allowPrivateHosts: config.remote.allowPrivateHosts,
       });
     } catch (err) {
       console.warn(
