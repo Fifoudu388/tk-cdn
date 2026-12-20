@@ -817,11 +817,26 @@ const deletedFileIds = new Map();
 const deletedPrefixes = new Map();
 
 function rememberDeleted({ fileIds = [], prefix = null } = {}) {
-  const expiresAt = Date.now() + DELETED_CACHE_TTL;
-  for (const fileId of fileIds) {
+  const now = Date.now();
+  const expiresAt = now + DELETED_CACHE_TTL;
+  // Purge des entrées expirées avant d'ajouter, pour que ces caches restent
+  // bornés même si la liste des images supprimées s'allonge.
+  for (const [fileId, until] of deletedFileIds) {
+    if (until <= now) deletedFileIds.delete(fileId);
+  }
+  for (const [key, until] of deletedPrefixes) {
+    if (until <= now) deletedPrefixes.delete(key);
+  }
+  for (const fileId of fileIds.slice(0, 500)) {
     if (fileId != null) deletedFileIds.set(String(fileId), expiresAt);
   }
   if (prefix) deletedPrefixes.set(prefix, expiresAt);
+  while (deletedFileIds.size > 10_000) {
+    deletedFileIds.delete(deletedFileIds.keys().next().value);
+  }
+  while (deletedPrefixes.size > 2000) {
+    deletedPrefixes.delete(deletedPrefixes.keys().next().value);
+  }
 }
 
 // Un contenu réimporté depuis une archive ne doit plus être masqué.

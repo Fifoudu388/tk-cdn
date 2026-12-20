@@ -326,6 +326,15 @@ Limite du plan gratuit : le disque est petit (1 Go de disque temporaire et 0,5 G
 
 Sur Railway, vérifier avec les vraies clés TikTok et Dropbox : l'upload d'une couverture dans la bibliothèque Images et sa lecture via une URL fraîche, une restauration complète sur un service vierge (volume `/data` vide) avec `Récupérer depuis Dropbox`, et la présence de `/tk-cdn/tkcdn-state.zip` dans le dossier Dropbox configuré. Vérifier aussi le **lien public** : copier le lien d'un média prêt dans **Médias** (fiche ou menu d'actions), l'ouvrir dans une fenêtre de navigation privée sans compte (la vidéo doit se lire), puis vérifier qu'un autre média, `/api/contents` ou `/api/media` restent refusés sans session. Vérifier de même le **partage d'un dossier** : activer le partage depuis **Médias**, ouvrir le lien `/partage/<jeton>` en navigation privée (vidéos prêtes et sous-dossiers visibles, lecture OK), puis réinitialiser/désactiver le partage et vérifier que l'ancien lien est refusé. Les tests automatisés couvrent ce cycle avec TikTok et Dropbox simulés localement, pas avec les vrais comptes.
 
+## Mémoire du Dashboard
+
+Le Dashboard garde peu de choses en mémoire au repos :
+
+- **Jobs** : seuls les jobs en cours restent en mémoire. Les jobs terminés sont relus depuis `outputs/<id>/job.json` à la demande ; au-delà de 64 jobs terminés gardés en mémoire, les plus anciens sont relus du disque. Les boucles de file (worker local, surveillance des baux) utilisent des résumés légers et ne relisent un `job.json` que s'il a changé.
+- **Sauvegarde d'état Dropbox** : le ZIP est construit progressivement, entrée par entrée (les couvertures sont compressées dès leur réception puis libérées). La restauration des workers au démarrage ne lit que `workers.json` dans `tkcdn-state.zip`, et la reprise des couvertures manquantes n'extrait que les couvertures concernées.
+- **Caches** : les jetons de lecture éphémères sont purgés toutes les 10 min et plafonnés à 2 000 ; le cache des URLs signées TikTok est purgé de ses entrées expirées et plafonné à 5 000 ; les tentatives de connexion et les images récemment supprimées sont bornées.
+- **Mesurer en local** : `node --expose-gc scripts/memory-load.mjs 60` simule 60 contenus de 400 segments et affiche le temps des sondages ainsi que la mémoire avant/après (heap et RSS).
+
 ## Limites
 
 - Dépend de l'API interne TikTok Business et d'un cookie de session : une déconnexion ou une mise à jour de TikTok casse l'envoi et la lecture.

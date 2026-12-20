@@ -1,6 +1,17 @@
 # Journal des modifications
 
-## Non publié — 19 décembre 2026
+## Non publié — 20 décembre 2026
+
+### Mémoire du Dashboard : consommation au repos réduite
+
+- **Cause principale** : la file distribuée et la surveillance des baux relisaient tous les `outputs/*/job.json` en boucle, même sans aucune activité. Le worker local (activé par défaut) appelait `listJobs()` toutes les 500 ms et la surveillance des baux toutes les secondes : chaque passage reparsait tous les contenus et leurs segments, créant des centaines de milliards d'octets temporaires par jour. V8 gardait ensuite cette mémoire (RSS autour de 900 Mo) même quand le tas utile était presque vide.
+- **File allégée** (`lib/jobs.js`, `lib/workers.js`) : nouvelle fonction `listJobSummaries()` qui ne garde que les champs utiles à la file (identifiant, statut, file, bail, worker, priorité) et ne relit un `job.json` que si sa date ou sa taille a changé. `claimNextJob()` s'en sert et ne charge le job complet qu'au moment de le réserver. La surveillance des baux utilise `listActiveJobs()` (jobs actifs en mémoire) au lieu de relire le disque chaque seconde. `updateJob()` charge le job du disque s'il n'est pas encore en mémoire.
+- **Cache des jobs borné** : `getJob()` garde au plus 64 jobs terminés en mémoire (les plus anciens sont relus du disque à la demande) ; les jobs actifs ne sont jamais retirés. Le cache de lecture des `job.json` est plafonné (256 entrées) et indexé par date/taille du fichier.
+- **Fichiers plus légers** : `job.json` est écrit en JSON compact (sans indentation) ; la signature d'état (`computeStateSignature`) est calculée par morceaux, sans copie complète des jobs ni grosse chaîne intermédiaire.
+- **Sauvegarde d'état Dropbox** (`lib/state.js`, `lib/archive.js`, `lib/dropbox.js`) : nouveau `createZipWriter()` qui compresse chaque entrée dès qu'elle est prête ; les couvertures ne s'accumulent plus en mémoire et l'envoi s'arrête dès que la limite de 60 Mo est dépassée. La restauration des workers au démarrage ne décompresse plus que `manifest.json` et `workers.json` (`parseStateWorkersOnly`), et la reprise des couvertures manquantes n'extrait que les couvertures demandées (`extractStateCovers`) au lieu de décompresser toute la sauvegarde.
+- **Caches et listes** : le cache des URLs signées TikTok est purgé de ses entrées expirées et plafonné à 5 000 entrées ; les listes d'images supprimées du Dashboard sont purgées et plafonnées.
+- **Mesure locale** : nouveau script `scripts/memory-load.mjs` (ex. `node --expose-gc scripts/memory-load.mjs 60`) qui simule 60 contenus de 400 segments et compare les sondages avant/après. Sur ce profil : 300 sondages `listJobs()` passent de 6,7 s à 0,13 s, le pic RSS de 202 Mo à 84 Mo, et la rétention mémoire de `getJob()` de 5,7 Mo à 0 Mo.
+- **Tests ajoutés** : résumés légers sans segments, `listActiveJobs`, éviction des jobs terminés au-delà du plafond, conservation des jobs actifs, `updateJob` sur un job du disque, écriture ZIP progressive identique à la lecture, restauration des workers seuls et reprise ciblée des couvertures.
 
 ### Téléchargement des liens fiable et progression en direct dans Status
 

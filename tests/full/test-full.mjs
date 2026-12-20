@@ -4904,6 +4904,130 @@ try {
     "Téléchargement interrompu par un redémarrage : job en erreur claire (renvoie le lien) et source partielle supprimée"
   );
 
+  // ---------- Mémoire : caches bornés, lecture disque ciblée, ZIP progressif ----------
+  console.log("7o. Mémoire du Dashboard : caches bornés et sauvegardes légères");
+  {
+    const memDir = path.join(FULL_DIR, "mem-test");
+    fs.rmSync(memDir, { recursive: true, force: true });
+    fs.mkdirSync(path.join(memDir, "outputs"), { recursive: true });
+    const memScript = `
+      import crypto from "node:crypto";
+      import fs from "node:fs";
+      import path from "node:path";
+      import { pathToFileURL } from "node:url";
+      const root = process.env.TEST_ROOT;
+      const mod = (name) => import(pathToFileURL(path.join(root, "lib", name)).href);
+      const outputs = path.join(process.env.DATA_DIR, "outputs");
+      const ids = [];
+      const now = Date.now();
+      for (let i = 0; i < 70; i++) {
+        const id = crypto.randomUUID();
+        ids.push(id);
+        const dir = path.join(outputs, id);
+        fs.mkdirSync(dir, { recursive: true });
+        const job = {
+          id, status: "done", stage: "done", owner: "admin", name: "Job " + i,
+          createdAt: now - (100 - i) * 1000, finishedAt: now - (100 - i) * 1000 + 10,
+          segments: [{ segment: "seg_00001.ts", name: id + "-seg_00001", webUri: "uri" + i }],
+        };
+        fs.writeFileSync(path.join(dir, "job.json"), JSON.stringify(job));
+      }
+      const activeId = crypto.randomUUID();
+      const activeDir = path.join(outputs, activeId);
+      fs.mkdirSync(activeDir, { recursive: true });
+      fs.writeFileSync(path.join(activeDir, "job.json"), JSON.stringify({
+        id: activeId, status: "converting", stage: "converting", queue: "distributed", name: "Actif", createdAt: now, segments: [],
+      }));
+      const jobs = await mod("jobs.js");
+      const summaries = jobs.listJobSummaries();
+      const summary0 = summaries.find((entry) => entry.id === ids[0]);
+      for (const id of ids) jobs.getJob(id);
+      jobs.getJob(activeId);
+      const activeIds = jobs.listActiveJobs().map((job) => job.id);
+      const firstPath = path.join(outputs, ids[0], "job.json");
+      const rawFirst = JSON.parse(fs.readFileSync(firstPath, "utf8"));
+      rawFirst.name = "Relu du disque";
+      fs.writeFileSync(firstPath, JSON.stringify(rawFirst) + " ");
+      const afterEvict = jobs.listJobs().find((job) => job.id === ids[0]);
+      const activePath = path.join(outputs, activeId, "job.json");
+      const rawActive = JSON.parse(fs.readFileSync(activePath, "utf8"));
+      rawActive.name = "Disque ignoré";
+      fs.writeFileSync(activePath, JSON.stringify(rawActive) + " ");
+      const activeKept = jobs.listJobs().find((job) => job.id === activeId);
+      const diskOnlyId = ids[1];
+      jobs.removeJob(diskOnlyId);
+      const updated = jobs.updateJob(diskOnlyId, { name: "Modifié" });
+
+      const archive = await mod("archive.js");
+      const state = await mod("state.js");
+      const writer = archive.createZipWriter();
+      writer.add("a.txt", "bonjour");
+      writer.add("b.txt", Buffer.from("monde"));
+      const written = writer.finish();
+      const writtenEntries = archive.readZip(written).map((entry) => [entry.name, entry.data.toString("utf8")]);
+      const coverA = crypto.randomUUID();
+      const coverB = crypto.randomUUID();
+      const workerId = crypto.randomUUID();
+      const workersSnapshot = {
+        version: 1,
+        workers: [{ id: workerId, name: "Worker test", tokenHash: "a".repeat(64), concurrency: 1, createdAt: 1 }],
+        priority: [],
+      };
+      const coverBytes = Buffer.alloc(300 * 1024, 9);
+      const stateZip = archive.createZip([
+        { name: "manifest.json", data: JSON.stringify({ format: "tkcdn-state", version: 1 }) },
+        { name: "users.json", data: JSON.stringify({ users: [{ username: "admin" }] }) },
+        { name: "media.json", data: JSON.stringify({ users: {} }) },
+        { name: "workers.json", data: JSON.stringify(workersSnapshot) },
+        { name: "covers/" + coverA + ".bin", data: coverBytes },
+        { name: "covers/" + coverB + ".bin", data: coverBytes },
+      ]);
+      const workersOnly = state.parseStateWorkersOnly(stateZip);
+      const coversOnly = state.extractStateCovers(stateZip, [coverA]);
+      console.log(JSON.stringify({
+        summaryOk: Boolean(summary0 && summary0.id === ids[0] && summary0.status === "done" && !("segments" in summary0)),
+        activeOk: activeIds.includes(activeId) && !activeIds.includes(ids[0]),
+        evicted: Boolean(afterEvict && afterEvict.name === "Relu du disque"),
+        activeKept: Boolean(activeKept && activeKept.name === "Actif"),
+        updateLoaded: Boolean(updated && updated.name === "Modifié"),
+        zipOk: writtenEntries.length === 2 && writtenEntries[0][1] === "bonjour" && writtenEntries[1][1] === "monde" && writer.size() === written.length,
+        workersOnlyOk: Boolean(workersOnly && workersOnly.workers.length === 1 && workersOnly.workers[0].id === workerId),
+        coversOnlyOk: coversOnly.size === 1 && coversOnly.get(coverA)?.equals(coverBytes) && !coversOnly.has(coverB),
+      }));
+    `;
+    const memRun = spawnSync(process.execPath, ["--input-type=module", "-e", memScript], {
+      cwd: ROOT,
+      env: {
+        ...process.env,
+        DATA_DIR: memDir,
+        TEST_ROOT: ROOT,
+        ADMIN_USER: ADMIN_USER,
+        ADMIN_PASSWORD: ADMIN_PASS,
+        TIKTOK_ORG_ID: "",
+        TIKTOK_COOKIE: "",
+        DROPBOX_APP_KEY: "",
+        DROPBOX_APP_SECRET: "",
+        DROPBOX_REFRESH_TOKEN: "",
+      },
+      encoding: "utf8",
+    });
+    let memResult = null;
+    try {
+      memResult = JSON.parse((memRun.stdout || "").trim().split("\n").pop());
+    } catch {
+      memResult = null;
+    }
+    if (!memResult) console.log("  mem-test sortie :", memRun.stdout, memRun.stderr);
+    check(memResult?.summaryOk === true, "Mémoire : résumés de jobs légers sans la liste des segments");
+    check(memResult?.activeOk === true, "Mémoire : listActiveJobs ne garde que les jobs en cours");
+    check(memResult?.evicted === true, "Mémoire : les jobs terminés au-delà du plafond sont relus depuis le disque");
+    check(memResult?.activeKept === true, "Mémoire : un job actif n'est jamais retiré de la mémoire");
+    check(memResult?.updateLoaded === true, "Mémoire : updateJob charge un job du disque s'il n'est pas en mémoire");
+    check(memResult?.zipOk === true, "Mémoire : écriture ZIP progressive identique à la lecture (taille comprise)");
+    check(memResult?.workersOnlyOk === true, "Mémoire : restauration des workers sans décompresser le reste de la sauvegarde");
+    check(memResult?.coversOnlyOk === true, "Mémoire : reprise des couvertures ciblées sans décompresser toute la sauvegarde");
+  }
+
   console.log("8. Vérification finale des journaux et du stockage local");
   const allLogs = [...mongooseLogs(mock.logs), ...serverLogs].join("\n");
   check(!allLogs.includes(ADMIN_PASS) && !allLogs.includes(BOB_PASS), "Aucun mot de passe en clair dans les journaux");
