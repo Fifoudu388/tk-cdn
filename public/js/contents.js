@@ -163,6 +163,7 @@
     const size = formatSize(item.size);
     const segments = Array.isArray(item.segments) ? item.segments : [];
     const segCount = item.segmentsTotal || segments.length || item.segmentsUploaded || 0;
+    const missingImage = Number(item.segmentsWithoutImage) || 0;
     const canPlay = Boolean(item.playerUrl);
     const dropbox = item.dropbox && typeof item.dropbox === "object" ? item.dropbox : null;
     const dropboxSending = dropbox?.status === "sending";
@@ -228,6 +229,10 @@
       item.origin === "library"
         ? '<p class="content-note">Fichiers locaux absents : segments retrouvés depuis la bibliothèque TikTok.</p>'
         : "";
+    const missingImageNote =
+      item.origin === "local" && missingImage > 0
+        ? `<p class="content-note">${plural(missingImage, "segment")} sans image TikTok : la lecture recherche l'image par nom et file_id dans la bibliothèque TikTok. Si elle reste introuvable, le player indique quels segments manquent et pourquoi.</p>`
+        : "";
 
     const dropboxNote = dropboxSent
       ? dropboxOutdated
@@ -250,6 +255,7 @@
             <h3 class="content-name" title="${escapeHtml(item.name)}">${escapeHtml(item.name)}</h3>
             <div class="content-meta">
               ${statusTag(item)}
+              ${missingImage > 0 ? `<span class="status-tag warn" title="Segments sans image TikTok associée">${missingImage} sans image</span>` : ""}
               ${dropboxSent ? `<span class="status-tag ${dropboxOutdated ? "warn" : "ok"}" title="${dropboxOutdated ? "Archive Dropbox à mettre à jour" : "Archive envoyée sur Dropbox"}">Dropbox</span>` : ""}
               ${dropboxSending ? '<span class="status-tag live">Dropbox…</span>' : ""}
               ${dropboxFailed ? '<span class="status-tag err" title="Échec de l\'envoi sur Dropbox">Dropbox</span>' : ""}
@@ -260,6 +266,7 @@
             </div>
           </div>
           ${recoveredNote}
+          ${missingImageNote}
           ${item.error ? `<p class="content-error">${escapeHtml(item.error)}</p>` : ""}
           ${dropboxNote}
           <div class="content-actions">${actions.join("")}</div>

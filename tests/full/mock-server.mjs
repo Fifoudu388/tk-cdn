@@ -48,7 +48,10 @@ function materialInfos() {
       file_id: image.fileId,
       material_name: image.name || image.uploadName,
       create_time: new Date(image.createdAt).toISOString().slice(0, 19).replace("T", " "),
-      image_url: `https://mockcdn.tiktok.test/${image.webUri}~tplv-mock.png?x-expires=${Math.floor(Date.now() / 1000) + 86400}`,
+      image_url: image.noImageUrl
+        ? null
+        : image.imageUrl ||
+          `https://mockcdn.tiktok.test/${image.webUri}~tplv-mock.png?x-expires=${Math.floor(Date.now() / 1000) + 86400}`,
       resolution: { width: 640, height: 360 },
     },
   }));
@@ -95,6 +98,8 @@ const server = http.createServer(async (req, res) => {
           uploadName: name,
           bytes: Buffer.from("png"),
           createdAt: Number(item?.createdAt) || Date.now(),
+          ...(typeof item?.imageUrl === "string" ? { imageUrl: item.imageUrl } : {}),
+          ...(item?.noImageUrl === true ? { noImageUrl: true } : {}),
         });
       }
       return json(res, 200, { ok: true, created: list.length });

@@ -65,6 +65,7 @@ import {
   findPublicMediaAccess,
   getMediaState,
   importMediaStore,
+  mediaStoreSummary,
   normalizeClientIp,
   purgeExpiredPublicPlayTokens,
   legacyCoverFilePath,
@@ -134,6 +135,7 @@ import {
   lookupLibraryImages,
   resolveImageUrls,
   uploadPng,
+  webUriFromImageUrl,
 } from "./lib/tiktok.js";
 import {
   applyUsersSnapshot,
@@ -836,18 +838,54 @@ function requireTiktok(req, res, next) {
 // bibliothèque TikTok par nom/file_id (archive ancienne ou compte corrigé après
 // restauration). Limité dans le temps pour ne pas relire TikTok à chaque essai.
 const segmentLookupAttempts = new Map();
+const segmentLookupResults = new Map();
 const SEGMENT_LOOKUP_RETRY_MS = 5000;
+const LOCAL_SEGMENT_RE = /^seg_\d{5}\.ts$/;
+
+// Chemin d'un fichier de segment .ts rangé avec le contenu (archive qui
+// contient ses propres segments) : il se lit sans la bibliothèque TikTok.
+function localSegmentPath(jobId, segmentFile) {
+  const id = String(jobId || "").toLowerCase();
+  const file = String(segmentFile || "");
+  if (!UUID_RE.test(id) || !LOCAL_SEGMENT_RE.test(file)) return null;
+  return path.join(config.outputsDir, id, file);
+}
+function hasLocalSegment(jobId, segmentFile) {
+  const target = localSegmentPath(jobId, segmentFile);
+  return Boolean(target && fs.existsSync(target));
+}
 function restoredSegmentNumber(value) {
   const match = /-?seg_(\d+)(?:\.ts)?$/i.exec(String(value || ""));
   return match ? Number(match[1]) : null;
 }
-async function resolveJobSegments(job) {
+async function resolveJobSegments(job, { force = false } = {}) {
   if (!job || !Array.isArray(job.segments) || job.segments.length === 0) return job;
-  const missing = job.segments.filter((segment) => segment && segment.segment && !segment.webUri);
-  if (missing.length === 0 || !config.tiktokConfigured) return job;
+  const missing = job.segments.filter(
+    (segment) =>
+      segment &&
+      segment.segment &&
+      !segment.webUri &&
+      !hasLocalSegment(job.id, segment.segment)
+  );
+  if (missing.length === 0) return job;
+  if (!config.tiktokConfigured) {
+    if (force) {
+      segmentLookupResults.set(job.id, {
+        at: Date.now(),
+        requested: missing.length,
+        foundWithUri: 0,
+        foundWithoutUri: 0,
+        missing: missing.length,
+        truncated: false,
+        scannedPages: 0,
+        error: "TikTok n'est pas configuré.",
+      });
+    }
+    return job;
+  }
   const now = Date.now();
   const lastAttempt = segmentLookupAttempts.get(job.id) || 0;
-  if (now - lastAttempt < SEGMENT_LOOKUP_RETRY_MS) return job;
+  if (!force && now - lastAttempt < SEGMENT_LOOKUP_RETRY_MS) return job;
   segmentLookupAttempts.set(job.id, now);
   if (segmentLookupAttempts.size > 500) {
     segmentLookupAttempts.delete(segmentLookupAttempts.keys().next().value);
@@ -866,6 +904,8 @@ async function resolveJobSegments(job) {
   try {
     const found = await lookupLibraryImages({ names, fileIds });
     let changed = false;
+    let foundWithUri = 0;
+    let foundWithoutUri = 0;
     const owned = (segment, image) => {
       if (!image) return false;
       const expected = expectedName(segment);
@@ -879,24 +919,86 @@ async function resolveJobSegments(job) {
     };
     for (const segment of missing) {
       let image = found.byName.get(expectedName(segment)) || null;
-      if (!image && segment.fileId && found.byFileId.has(String(segment.fileId))) {
-        const candidate = found.byFileId.get(String(segment.fileId));
-        if (owned(segment, candidate)) image = candidate;
-      }
-      if (image?.webUri) {
-        segment.webUri = String(image.webUri);
+      const candidate =
+        !image && segment.fileId && found.byFileId.has(String(segment.fileId))
+          ? found.byFileId.get(String(segment.fileId))
+          : null;
+      if (candidate && owned(segment, candidate)) image = candidate;
+      if (!image) continue;
+      const uri =
+        (typeof image.webUri === "string" && image.webUri.trim()) ||
+        webUriFromImageUrl(image.imageUrl) ||
+        null;
+      if (uri) {
+        segment.webUri = String(uri);
         if (image.fileId != null) segment.fileId = String(image.fileId);
+        foundWithUri++;
         changed = true;
+      } else {
+        foundWithoutUri++;
       }
     }
     if (changed) {
       updateJob(job.id, { segments: job.segments });
       await saveJob(getJob(job.id) || job).catch(() => {});
     }
+    segmentLookupResults.set(job.id, {
+      at: Date.now(),
+      requested: missing.length,
+      foundWithUri,
+      foundWithoutUri,
+      missing: missing.filter((segment) => !segment.webUri).length,
+      truncated: Boolean(found.truncated),
+      scannedPages: Number(found.scannedPages) || 0,
+      error: null,
+    });
   } catch (err) {
     console.warn(`[job ${job.id}] recherche des segments restaurés :`, err.message);
+    segmentLookupResults.set(job.id, {
+      at: Date.now(),
+      requested: missing.length,
+      foundWithUri: 0,
+      foundWithoutUri: 0,
+      missing: missing.length,
+      truncated: false,
+      scannedPages: 0,
+      error: err.userMessage || err.message || "erreur TikTok",
+    });
   }
   return job;
+}
+
+// Message court et précis quand des segments n'ont aucune image exploitable :
+// nombre, exemples de segments et raison (recherche TikTok, image sans URL...).
+// Le player n'affiche le texte que s'il fait moins de 400 caractères.
+function missingSegmentIssue(job) {
+  const segments = Array.isArray(job?.segments)
+    ? job.segments.filter((segment) => segment && segment.segment)
+    : [];
+  const missing = segments.filter(
+    (segment) => !segment.webUri && !hasLocalSegment(job.id, segment.segment)
+  );
+  if (missing.length === 0) return null;
+  const diag = segmentLookupResults.get(job.id) || null;
+  const samples = missing
+    .slice(0, 3)
+    .map((segment) => String(segment.segment).replace(/\.ts$/, ""))
+    .join(", ");
+  const more = missing.length > 3 ? ", …" : "";
+  let reason;
+  if (!config.tiktokConfigured) {
+    reason = "TikTok n'est pas configuré (TIKTOK_ORG_ID, TIKTOK_COOKIE).";
+  } else if (diag?.error) {
+    reason = `Recherche TikTok impossible (${String(diag.error).slice(0, 90)}).`;
+  } else if (diag && diag.foundWithUri === 0 && diag.foundWithoutUri > 0) {
+    reason = `${diag.foundWithoutUri} image(s) trouvée(s) dans la bibliothèque TikTok mais sans lien web_uri exploitable (TikTok n'a pas renvoyé d'URL d'image).`;
+  } else if (diag) {
+    reason = `Recherche par nom (${job.id}-seg_XXXXX) et file_id : ${diag.foundWithUri} image(s) trouvée(s) sur ${diag.requested}${diag.truncated ? ", limite de pagination atteinte" : ""}.`;
+  } else {
+    reason = "Aucune recherche TikTok effectuée.";
+  }
+  const text = `Lecture impossible : ${missing.length} segment(s) sur ${segments.length} sans image TikTok (ex. ${samples}${more}). ${reason} Vérifie TIKTOK_ORG_ID et TIKTOK_COOKIE.`;
+  return text.length > 390 ? `${text.slice(0, 387)}…` : text;
 }
 
 // Un contenu restauré depuis une archive doit aussi apparaître dans Médias
@@ -1045,6 +1147,13 @@ function contentFromJob(job, libraryByJob = new Map()) {
     error: job.error || null,
     segmentsTotal: job.segmentsTotal || list.length || null,
     segmentsUploaded: job.segmentsUploaded ?? list.length,
+    segmentsWithoutImage: segments.filter(
+      (segment) =>
+        segment?.segment && !segment.webUri && !hasLocalSegment(job.id, segment.segment)
+    ).length,
+    localSegments: segments.filter(
+      (segment) => segment?.segment && hasLocalSegment(job.id, segment.segment)
+    ).length,
     playerUrl: job.status === "done" && job.playerUrl ? job.playerUrl : null,
     segments: list,
     incomplete: !job.name || job.duration == null,
@@ -2327,7 +2436,10 @@ async function recoverFromDropbox(owner) {
           missingSegments: item.missingSegments,
           segmentsWithUri: item.segmentsWithUri,
           segmentsWithoutUri: item.segmentsWithoutUri,
+          libraryFound: item.libraryFound,
           libraryMatched: item.libraryMatched,
+          matchedWithoutUri: item.matchedWithoutUri,
+          localSegments: item.localSegments,
         });
       }
       for (const warning of result.warnings || []) warnings.push(warning);
@@ -2360,6 +2472,10 @@ async function recoverFromDropbox(owner) {
     const job = getJob(item.id);
     if (job) ensureMediaEntryForRestoredJob(job);
   }
+  syncPublicTokenFiles();
+  // Les fiches créées pour les archives restaurées comptent dans le résumé :
+  // on relit l'état réel de media.json après leur création.
+  const finalMedia = mediaStoreSummary();
 
   if (recovered.length > 0 || parsedState) void refreshStatusLibrary();
   return {
@@ -2370,11 +2486,11 @@ async function recoverFromDropbox(owner) {
     total: files.length,
     folderMissing: Boolean(listing.folderMissing),
     stateRestored: parsedState
-      ? {
+              ? {
           users: usersRestored,
-          folders: mediaCounts?.folders || 0,
-          items: mediaCounts?.items || 0,
-          trashed: mediaCounts?.trashed || 0,
+          folders: finalMedia.folders,
+          items: finalMedia.items,
+          trashed: finalMedia.trashed,
           covers: coversRestored,
           coversReuploaded,
           coversMissing,
@@ -2924,22 +3040,35 @@ app.delete("/api/library", requireTiktok, express.json(), async (req, res) => {
 app.get("/hls/:jobId/:file", async (req, res) => {
   const { jobId, file } = req.params;
   const job = getJob(jobId);
-  if (!job || !ownsJob(job, req.user) || file !== "master.m3u8" || !job?.segments?.length || !job.token) {
+  if (!job || !ownsJob(job, req.user) || !job?.segments?.length || !job.token) {
     return res.status(404).end("Introuvable");
   }
-  const playlistPath = path.join(config.outputsDir, jobId, "master.m3u8");
+  // Segment .ts rangé avec le contenu (archive qui contient ses propres
+  // segments) : servi directement, sans passer par la bibliothèque TikTok.
+  if (file !== "master.m3u8") {
+    const target = localSegmentPath(job.id, file);
+    if (!target || !fs.existsSync(target)) return res.status(404).end("Introuvable");
+    res.setHeader("Content-Type", "video/mp2t");
+    res.setHeader("Cache-Control", "no-store");
+    return res.sendFile(target);
+  }
+  const playlistPath = path.join(config.outputsDir, job.id, "master.m3u8");
   if (!fs.existsSync(playlistPath)) return res.status(404).end("Introuvable");
 
   try {
     await resolveJobSegments(job);
-    if (job.segments.some((segment) => !segment?.webUri)) {
-      return res
-        .status(502)
-        .end("Images des segments introuvables dans la bibliothèque TikTok : vérifie TIKTOK_ORG_ID et TIKTOK_COOKIE.");
-    }
-    const urls = await resolveImageUrls(job.segments.map((segment) => segment.webUri));
+    const issue = missingSegmentIssue(job);
+    if (issue) return res.status(502).type("text/plain").end(issue);
+    const remoteUris = job.segments
+      .filter((segment) => !hasLocalSegment(job.id, segment.segment))
+      .map((segment) => segment.webUri);
+    const urls = remoteUris.length > 0 ? await resolveImageUrls(remoteUris) : new Map();
     const segmentUrls = {};
     for (const segment of job.segments) {
+      if (hasLocalSegment(job.id, segment.segment)) {
+        segmentUrls[segment.segment] = `/hls/${job.id}/${encodeURIComponent(segment.segment)}`;
+        continue;
+      }
       const cdnUrl = urls.get(segment.webUri);
       if (!cdnUrl) throw new Error("Segment indisponible.");
       segmentUrls[segment.segment] = cdnUrl;
@@ -3037,11 +3166,21 @@ app.get("/hls-direct/:jobId/:file", async (req, res) => {
     ? job.segments.find((segment) => segment.segment === file)
     : null;
   if (!entry) return res.status(404).end("Introuvable");
+  const localTarget = localSegmentPath(job.id, file);
+  if (localTarget && fs.existsSync(localTarget)) {
+    res.setHeader("Content-Type", "video/mp2t");
+    res.setHeader("Cache-Control", "no-store");
+    return res.sendFile(localTarget);
+  }
   if (!entry.webUri) await resolveJobSegments(job);
   if (!entry?.webUri) {
     return res
       .status(502)
-      .end("Image du segment introuvable dans la bibliothèque TikTok : vérifie TIKTOK_ORG_ID et TIKTOK_COOKIE.");
+      .type("text/plain")
+      .end(
+        missingSegmentIssue(job) ||
+          "Image du segment introuvable dans la bibliothèque TikTok : vérifie TIKTOK_ORG_ID et TIKTOK_COOKIE."
+      );
   }
 
   try {
@@ -3162,20 +3301,25 @@ app.get("/api/public/player/:jobId/master.m3u8", async (req, res) => {
   if (entries.length === 0) {
     return sendPublicTextError(res, 404, "Vidéo introuvable ou retirée.");
   }
-  if (entries.some((segment) => !segment.webUri)) await resolveJobSegments(job);
-  if (entries.some((segment) => !segment.webUri)) {
-    return sendPublicTextError(
-      res,
-      502,
-      "Images des segments introuvables dans la bibliothèque TikTok : vérifie que TIKTOK_ORG_ID et TIKTOK_COOKIE pointent sur le bon compte."
-    );
+  if (entries.some((segment) => !segment.webUri && !hasLocalSegment(jobId, segment.segment))) {
+    await resolveJobSegments(job);
   }
+  const issue = missingSegmentIssue(job);
+  if (issue) return sendPublicTextError(res, 502, issue);
 
   try {
-    const urls = await resolveImageUrls(entries.map((segment) => segment.webUri));
+    const remoteUris = entries
+      .filter((segment) => !hasLocalSegment(jobId, segment.segment))
+      .map((segment) => segment.webUri);
+    const urls = remoteUris.length > 0 ? await resolveImageUrls(remoteUris) : new Map();
     const query = encodeURIComponent(token);
     const segmentUrls = {};
     for (const segment of entries) {
+      if (hasLocalSegment(jobId, segment.segment)) {
+        // Segment .ts fourni par l'archive : servi par tk-cdn, sans TikTok.
+        segmentUrls[segment.segment] = `/api/public/player/${jobId}/${encodeURIComponent(segment.segment)}?t=${query}`;
+        continue;
+      }
       const cdnUrl = urls.get(segment.webUri);
       if (!cdnUrl) return sendPublicTextError(res, 502, "Segment indisponible.");
       segmentUrls[segment.segment] = cdnUrl;
@@ -3212,10 +3356,31 @@ app.get("/api/public/player/:jobId/key", (req, res) => {
   res.sendFile(keyPath);
 });
 
-// Les segments publics ne passent jamais par tk-cdn : la playlist pointe sur
-// les URLs du CDN TikTok, le navigateur décode le PNG dans son service worker
-// et déchiffre le segment avec la clé AES fournie par /key. Aucune route ne
-// sert de flux vidéo public ; les anciennes URLs de segments répondent 404.
+// Segment .ts rangé avec le contenu (archive qui contient ses propres
+// segments) : servi par tk-cdn avec le jeton de lecture éphémère. Les autres
+// segments restent lus directement sur le CDN TikTok, décodés par le service
+// worker, et ne passent jamais par tk-cdn.
+app.get("/api/public/player/:jobId/:file", (req, res, next) => {
+  const file = String(req.params.file || "");
+  if (!LOCAL_SEGMENT_RE.test(file)) return next();
+  // Sans fichier local, la route garde la réponse 404 existante (aucun segment
+  // public servi par tk-cdn). Un fichier local exige un jeton de lecture valide.
+  const existing = localSegmentPath(String(req.params.jobId || "").toLowerCase(), file);
+  if (!existing || !fs.existsSync(existing)) return next();
+  const access = checkPublicPlayback(req, res, req.params.jobId);
+  if (!access) return;
+  const target = localSegmentPath(access.jobId, file);
+  if (!target || !fs.existsSync(target)) return next();
+  res.setHeader("Content-Type", "video/mp2t");
+  res.setHeader("Cache-Control", "no-store, max-age=0");
+  res.setHeader("Pragma", "no-cache");
+  res.setHeader("X-Robots-Tag", "noindex, nofollow");
+  res.sendFile(target);
+});
+
+// Les autres segments publics ne passent jamais par tk-cdn : la playlist pointe
+// sur les URLs du CDN TikTok, le navigateur décode le PNG dans son service
+// worker et déchiffre le segment avec la clé AES fournie par /key.
 app.all("/api/public/player/:jobId/:file", (req, res) =>
   sendPublicTextError(
     res,

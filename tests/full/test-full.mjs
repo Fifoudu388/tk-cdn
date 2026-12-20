@@ -5707,6 +5707,294 @@ try {
     }
   }
 
+  console.log("7s. Restauration : web_uri avec /, image sans lien, segments .ts dans l'archive");
+  {
+    const DIR16 = path.join(FULL_DIR, "run16");
+    fs.rmSync(DIR16, { recursive: true, force: true });
+    const stateZip = await mockDownload("/tk-cdn/tkcdn-state.zip");
+    const filesBefore = (await mockState()).files.map((f) => f.path);
+    for (const pathName of filesBefore) {
+      await mockCall("/__mock/delete-file", { method: "POST", json: { path: pathName } });
+    }
+    if (stateZip) await mockDropboxUpload("/tk-cdn/tkcdn-state.zip", stateZip);
+
+    const master16 = (id, token, count) => {
+      let text = `#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:4\n#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXT-X-KEY:METHOD=AES-128,URI="/key/${id}?k=${token}"\n`;
+      for (let i = 0; i < count; i++) {
+        text += `#EXTINF:2.000000,\nseg_${String(i).padStart(5, "0")}.ts\n`;
+      }
+      return `${text}#EXT-X-ENDLIST\n`;
+    };
+    const now = Date.now();
+    const idC = crypto.randomUUID();
+    const idD = crypto.randomUUID();
+    const idE = crypto.randomUUID();
+    const tokenC = crypto.randomBytes(16).toString("base64url");
+    const tokenD = crypto.randomBytes(16).toString("base64url");
+    const tokenE = crypto.randomBytes(16).toString("base64url");
+    const publicTokenE = crypto.randomBytes(24).toString("base64url");
+    const localBytes0 = Buffer.alloc(188, 0x53);
+    const localBytes1 = Buffer.alloc(188, 0x54);
+
+    // Bibliothèque réelle simulée : C a des web_uri avec « / » et « . » (dont
+    // une image_url sans « ~tplv »), D a une image sans URL d'image.
+    await mockCall("/__mock/seed-images", {
+      method: "POST",
+      json: {
+        images: [
+          { name: `${idC}-seg_00000`, webUri: "tos-cn-i-0813/uriC0.test", fileId: "910001" },
+          {
+            name: `${idC}-seg_00001`,
+            webUri: "tos-cn-i-0813/uriC1",
+            fileId: "910002",
+            imageUrl: "https://mockcdn.tiktok.test/tos-cn-i-0813/uriC1",
+          },
+          { name: `${idD}-seg_00000`, webUri: "imgD_no_url", fileId: "920001", noImageUrl: true },
+        ],
+      },
+    });
+
+    const jobC = {
+      id: idC,
+      token: tokenC,
+      name: "Archive web_uri avec slash",
+      owner: ADMIN_USER,
+      status: "done",
+      stage: "done",
+      createdAt: now - 40_000,
+      finishedAt: now - 30_000,
+      duration: 4,
+      segments: [
+        { segment: "seg_00000.ts", name: `${idC}-seg_00000` },
+        // Ancien nom sans rapport : la recherche doit utiliser <id>-seg_00001.
+        { segment: "seg_00001.ts", name: "ancien-nom-seg_00001" },
+      ],
+    };
+    const zipC = createZip([
+      {
+        name: "manifest.json",
+        data: JSON.stringify({
+          format: "tkcdn-backup",
+          version: 1,
+          createdAt: new Date(now).toISOString(),
+          tiktokOrgId: "org_test_integration",
+          contents: [{ id: idC, name: jobC.name }],
+        }),
+      },
+      { name: `${idC}/job.json`, data: JSON.stringify(jobC) },
+      { name: `${idC}/master.m3u8`, data: master16(idC, tokenC, 2) },
+      { name: `${idC}/enc.key`, data: Buffer.alloc(16, 0x43) },
+    ]);
+
+    const jobD = {
+      id: idD,
+      token: tokenD,
+      name: "Archive image sans lien",
+      owner: ADMIN_USER,
+      status: "done",
+      stage: "done",
+      createdAt: now - 30_000,
+      finishedAt: now - 20_000,
+      duration: 2,
+      segments: [{ segment: "seg_00000.ts", name: `${idD}-seg_00000` }],
+    };
+    const zipD = createZip([
+      {
+        name: "manifest.json",
+        data: JSON.stringify({
+          format: "tkcdn-backup",
+          version: 1,
+          createdAt: new Date(now).toISOString(),
+          tiktokOrgId: "org_test_integration",
+          contents: [{ id: idD, name: jobD.name }],
+        }),
+      },
+      { name: `${idD}/job.json`, data: JSON.stringify(jobD) },
+      { name: `${idD}/master.m3u8`, data: master16(idD, tokenD, 1) },
+      { name: `${idD}/enc.key`, data: Buffer.alloc(16, 0x44) },
+    ]);
+
+    const jobE = {
+      id: idE,
+      token: tokenE,
+      name: "Archive avec segments .ts",
+      owner: ADMIN_USER,
+      status: "done",
+      stage: "done",
+      createdAt: now - 20_000,
+      finishedAt: now - 10_000,
+      duration: 4,
+      segments: [
+        { segment: "seg_00000.ts", name: `${idE}-seg_00000` },
+        { segment: "seg_00001.ts", name: `${idE}-seg_00001` },
+      ],
+    };
+    const zipE = createZip([
+      {
+        name: "manifest.json",
+        data: JSON.stringify({
+          format: "tkcdn-backup",
+          version: 1,
+          createdAt: new Date(now).toISOString(),
+          tiktokOrgId: "org_test_integration",
+          contents: [{ id: idE, name: jobE.name }],
+        }),
+      },
+      { name: `${idE}/job.json`, data: JSON.stringify(jobE) },
+      { name: `${idE}/master.m3u8`, data: master16(idE, tokenE, 2) },
+      { name: `${idE}/enc.key`, data: Buffer.alloc(16, 0x45) },
+      { name: `${idE}/seg_00000.ts`, data: localBytes0 },
+      { name: `${idE}/segments/seg_00001.ts`, data: localBytes1 },
+      { name: `${idE}/public-token`, data: Buffer.from(publicTokenE) },
+    ]);
+    await mockDropboxUpload(`/tk-cdn/${idC}.zip`, zipC);
+    await mockDropboxUpload(`/tk-cdn/${idD}.zip`, zipD);
+    await mockDropboxUpload(`/tk-cdn/${idE}.zip`, zipE);
+
+    const server16 = await startServer(DIR16, 3326);
+    try {
+      const admin16 = makeClient(server16.base);
+      eq((await admin16.login(ADMIN_USER, ADMIN_PASS)).status, 200, "Connexion admin sur le serveur 16 (web_uri, segments locaux)");
+      const restore16 = await admin16.request("POST", "/api/contents/dropbox/restore");
+      check(restore16.status === 200 && restore16.data.ok, "Restauration Dropbox 7s réussie");
+      const rec16 = restore16.data.recovered || [];
+      const warn16 = restore16.data.warnings || [];
+      eq((restore16.data.failed || []).length, 0, "7s : aucune archive en échec");
+      check(rec16.length === 3, "7s : les trois archives (web_uri, image sans lien, segments .ts) sont récupérées");
+      const recC = rec16.find((r) => r.id === idC);
+      check(
+        recC?.libraryFound === 2 && recC?.libraryMatched === 2 && recC?.matchedWithoutUri === 0 && recC?.segmentsWithoutUri === 0,
+        "web_uri avec / et . (image_url avec ou sans ~tplv) : les 2 images sont rattachées"
+      );
+      const jobC16 = JSON.parse(fs.readFileSync(path.join(DIR16, "outputs", idC, "job.json"), "utf8"));
+      check(
+        jobC16.segments[0].webUri === "tos-cn-i-0813/uriC0.test" &&
+          jobC16.segments[1].webUri === "tos-cn-i-0813/uriC1" &&
+          jobC16.segments[1].name === `${idC}-seg_00001` &&
+          jobC16.restoreInfo?.libraryMatched === 2,
+        "web_uri avec / conservé au lieu d'être rejeté ; ancien nom ignoré, nom attendu <id>-seg_XXXXX retrouvé"
+      );
+      check(
+        warn16.some((w) => /sans lien web_uri exploitable/i.test(w)) &&
+          warn16.some((w) => /L'archive ne contient pas les fichiers vidéo des segments/i.test(w)),
+        "Image trouvée sans lien web_uri : avertissement clair (image trouvée mais sans URL) et archive sans fichiers vidéo signalée"
+      );
+      check(
+        warn16.some((w) => /fichiers \.ts de l'archive/i.test(w)),
+        "Archive avec segments .ts : avertissement de lecture sans TikTok"
+      );
+
+      const mediaFile16 = JSON.parse(fs.readFileSync(path.join(DIR16, "data", "media.json"), "utf8"));
+      const mediaItemIds = Object.values(mediaFile16.users || {}).flatMap((space) => Object.keys(space.items || {}));
+      check(
+        [idC, idD, idE].every((id) => mediaItemIds.includes(id)),
+        "media.json après restauration : les 3 fiches Média des archives sont présentes"
+      );
+      const state16 = restore16.data.stateRestored;
+      check(
+        Boolean(state16) && state16.items === mediaItemIds.length && state16.items >= 3,
+        "Résumé de restauration : le compteur médias correspond aux fiches réelles de media.json (pas 0)"
+      );
+      const media16 = (await admin16.request("GET", "/api/media")).data;
+      const mediaView16 = Array.isArray(media16.items) ? media16.items : [];
+      check(
+        [idC, idD, idE].every((id) => mediaView16.some((item) => item.id === id)),
+        "Onglet Médias : les 3 contenus restaurés ont leur fiche"
+      );
+      const contents16 = (await admin16.request("GET", "/api/contents")).data.contents || [];
+      const contentC = contents16.find((item) => item.id === idC);
+      const contentD = contents16.find((item) => item.id === idD);
+      const contentE = contents16.find((item) => item.id === idE);
+      check(
+        contentC?.segmentsWithoutImage === 0 &&
+          contentD?.segmentsWithoutImage === 1 &&
+          contentE?.localSegments === 2,
+        "Contenus : segments sans image et segments locaux signalés (0, 1, 2)"
+      );
+
+      const playlistC16 = await admin16.request("GET", `/hls/${idC}/master.m3u8`);
+      check(
+        playlistC16.status === 200 &&
+          (String(playlistC16.data).match(/mockcdn\.tiktok\.test/g) || []).length === 2,
+        "Lecture privée C : playlist avec les 2 URLs TikTok (web_uri avec / résolu)"
+      );
+
+      const playlistD16 = await admin16.request("GET", `/hls/${idD}/master.m3u8`);
+      check(
+        playlistD16.status === 502 &&
+          /1 segment\(s\) sur 1 sans image TikTok/.test(String(playlistD16.data)) &&
+          /seg_00000/.test(String(playlistD16.data)) &&
+          /sans lien web_uri exploitable/.test(String(playlistD16.data)) &&
+          String(playlistD16.data).length < 400,
+        "Lecture D : message précis (segment concerné, nombre, raison image sans lien), moins de 400 caractères"
+      );
+
+      const playlistE16 = await admin16.request("GET", `/hls/${idE}/master.m3u8`);
+      const playlistEText = String(playlistE16.data);
+      check(
+        playlistE16.status === 200 &&
+          playlistEText.includes(`/hls/${idE}/seg_00000.ts`) &&
+          playlistEText.includes(`/hls/${idE}/seg_00001.ts`) &&
+          !playlistEText.includes("mockcdn.tiktok.test"),
+        "Lecture E : playlist privée sert les segments .ts locaux sans TikTok"
+      );
+      const segE16 = await admin16.request("GET", `/hls/${idE}/seg_00000.ts`);
+      check(
+        segE16.status === 200 &&
+          String(segE16.headers.get("content-type") || "").includes("video/mp2t") &&
+          Buffer.isBuffer(segE16.data) &&
+          segE16.data.equals(localBytes0),
+        "Segment local E : octets servis à l'identique par /hls"
+      );
+      const directE16 = await admin16.request("GET", `/api/contents/${idE}/direct-link`);
+      const noCookie16 = makeClient(server16.base);
+      const directPlaylistE = directE16.data?.url
+        ? await noCookie16.request("GET", directE16.data.url)
+        : { status: 0, data: "" };
+      const directSegMatch = /\/hls-direct\/[^\s]+\.ts\?t=[^\s]+/.exec(String(directPlaylistE.data));
+      const directSegE = directSegMatch
+        ? await noCookie16.request("GET", directSegMatch[0])
+        : { status: 0, data: null };
+      check(
+        directPlaylistE.status === 200 &&
+          Boolean(directSegMatch) &&
+          directSegE.status === 200 &&
+          Buffer.isBuffer(directSegE.data) &&
+          directSegE.data.equals(localBytes0),
+        "Lien m3u8 direct E : segment .ts local servi sans TikTok ni cookie"
+      );
+
+      const anon16 = makeClient(server16.base, IP_A);
+      const visit16 = await openPublicPlayer(anon16, idE, publicTokenE);
+      const publicPlaylistE = visit16.play
+        ? await anon16.request(
+            "GET",
+            `/api/public/player/${idE}/master.m3u8?t=${encodeURIComponent(visit16.play.token)}`
+          )
+        : { status: 0, data: "" };
+      const publicSegLine = /\/api\/public\/player\/[^\s]+\.ts\?t=[^\s]+/.exec(String(publicPlaylistE.data));
+      const publicSeg0 = publicSegLine ? await anon16.request("GET", publicSegLine[0]) : { status: 0, data: null };
+      const publicSegNoToken = await anon16.request("GET", `/api/public/player/${idE}/seg_00001.ts`);
+      check(
+        visit16.res.status === 200 &&
+          Boolean(visit16.play?.token) &&
+          publicPlaylistE.status === 200 &&
+          Boolean(publicSegLine) &&
+          !String(publicPlaylistE.data).includes("mockcdn.tiktok.test") &&
+          publicSeg0.status === 200 &&
+          Buffer.isBuffer(publicSeg0.data) &&
+          publicSeg0.data.equals(localBytes0),
+        "Player public (Visionary) E : segments .ts locaux lus sans TikTok"
+      );
+      check(
+        publicSegNoToken.status === 401,
+        "Segment local public : refusé sans jeton de lecture éphémère (401)"
+      );
+    } finally {
+      await stopServer(server16);
+    }
+  }
+
   console.log("8. Vérification finale des journaux et du stockage local");
   const allLogs = [...mongooseLogs(mock.logs), ...serverLogs].join("\n");
   check(!allLogs.includes(ADMIN_PASS) && !allLogs.includes(BOB_PASS), "Aucun mot de passe en clair dans les journaux");
