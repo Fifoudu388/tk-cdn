@@ -542,10 +542,11 @@
       state.selected.clear();
       await load();
       window.TkStatus?.refresh?.();
+      window.TkMedia?.refreshIfLoaded?.();
       const parts = [];
       if (imported.length > 0) {
         parts.push(
-          `${plural(imported.length, "contenu")} importé${imported.length > 1 ? "s" : ""} et rattaché${imported.length > 1 ? "s" : ""} à la bibliothèque TikTok.`
+          `${plural(imported.length, "contenu")} importé${imported.length > 1 ? "s" : ""} depuis l'archive.`
         );
       }
       if (failed.length > 0) parts.push(`${failed.length} en échec : ${failed[0].error}`);

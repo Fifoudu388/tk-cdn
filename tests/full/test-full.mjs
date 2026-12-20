@@ -313,6 +313,17 @@ async function mockCall(pathname, { method = "GET", json } = {}) {
 const mockState = () => mockCall("/__mock/state");
 const mockConfig = (patch) => mockCall("/__mock/config", { method: "POST", json: patch });
 const mockDownload = (remotePath) => mockCall("/__mock/download", { method: "POST", json: { path: remotePath } });
+async function mockDropboxUpload(remotePath, buffer) {
+  const res = await fetch(`${MOCK_BASE}/dropbox-content/2/files/upload`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/octet-stream",
+      "Dropbox-API-Arg": JSON.stringify({ path: remotePath, mode: "overwrite", autorename: false, mute: false }),
+    },
+    body: buffer,
+  });
+  return res.ok;
+}
 
 function createUserInDir(dir, username, password) {
   const usersModule = path.join(ROOT, "lib", "users.js");
@@ -5420,6 +5431,279 @@ try {
       );
     } finally {
       await stopServer(server13);
+    }
+  }
+
+  console.log("7r. Restauration : archives sans web_uri ou images absentes de la bibliothèque");
+  {
+    const DIR14 = path.join(FULL_DIR, "run14");
+    const DIR15 = path.join(FULL_DIR, "run15");
+    fs.rmSync(DIR14, { recursive: true, force: true });
+    fs.rmSync(DIR15, { recursive: true, force: true });
+    // Dropbox isolé pour ce scénario : on garde la sauvegarde d'état existante
+    // (comptes, dossiers, médias, couvertures) et on ajoute deux archives
+    // simulées avec les deux pannes signalées en production.
+    const stateZip = await mockDownload("/tk-cdn/tkcdn-state.zip");
+    const filesBefore = (await mockState()).files.map((f) => f.path);
+    for (const pathName of filesBefore) {
+      await mockCall("/__mock/delete-file", { method: "POST", json: { path: pathName } });
+    }
+    if (stateZip) await mockDropboxUpload("/tk-cdn/tkcdn-state.zip", stateZip);
+
+    const masterFor = (id, token, count) => {
+      let text = `#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:4\n#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXT-X-KEY:METHOD=AES-128,URI="/key/${id}?k=${token}"\n`;
+      for (let i = 0; i < count; i++) {
+        text += `#EXTINF:2.000000,\nseg_${String(i).padStart(5, "0")}.ts\n`;
+      }
+      return `${text}#EXT-X-ENDLIST\n`;
+    };
+    const archiveIdA = crypto.randomUUID();
+    const archiveIdB = crypto.randomUUID();
+    const archiveTokenA = crypto.randomBytes(16).toString("base64url");
+    const archiveTokenB = crypto.randomBytes(16).toString("base64url");
+    const publicTokenA = "cHVibGljLXRva2VuLWFyY2hpdmUtYQ";
+    const now = Date.now();
+    const jobA = {
+      id: archiveIdA,
+      token: archiveTokenA,
+      name: "Archive sans web_uri",
+      owner: ADMIN_USER,
+      status: "done",
+      stage: "done",
+      createdAt: now - 60_000,
+      finishedAt: now - 30_000,
+      duration: 4,
+      segments: [
+        { segment: "seg_00000.ts", name: `${archiveIdA}-seg_00000` },
+        { segment: "seg_00001.ts", name: `${archiveIdA}-seg_00001`, fileId: "888001" },
+      ],
+    };
+    const segmentsDocA = {
+      format: "tkcdn-segments",
+      version: 1,
+      contentId: archiveIdA,
+      segments: [
+        {
+          segment: "seg_00000.ts",
+          name: `${archiveIdA}-seg_00000`,
+          fileId: null,
+          webUri: null,
+          // Lien signé expiré : seul le web_uri encodé dans le chemin sert de repli.
+          url: "https://mockcdn.tiktok.test/legacyuriA0~tplv-mock.png?x-expires=1700000000",
+        },
+        {
+          segment: "seg_00001.ts",
+          name: `${archiveIdA}-seg_00001`,
+          fileId: "888001",
+          webUri: null,
+          url: null,
+        },
+      ],
+    };
+    const zipA = createZip([
+      {
+        name: "manifest.json",
+        data: JSON.stringify({
+          format: "tkcdn-backup",
+          version: 1,
+          createdAt: new Date(now).toISOString(),
+          // Compte TikTok différent : la restauration doit le signaler.
+          tiktokOrgId: "org_autre_compte",
+          contents: [{ id: archiveIdA, name: jobA.name }],
+        }),
+      },
+      { name: `${archiveIdA}/job.json`, data: JSON.stringify(jobA) },
+      { name: `${archiveIdA}/master.m3u8`, data: masterFor(archiveIdA, archiveTokenA, 2) },
+      { name: `${archiveIdA}/enc.key`, data: Buffer.alloc(16, 0x41) },
+      { name: `${archiveIdA}/segments.json`, data: JSON.stringify(segmentsDocA) },
+      { name: `${archiveIdA}/public-token`, data: publicTokenA },
+    ]);
+    const jobB = {
+      id: archiveIdB,
+      token: archiveTokenB,
+      name: "Archive images absentes",
+      owner: ADMIN_USER,
+      status: "done",
+      stage: "done",
+      createdAt: now - 50_000,
+      finishedAt: now - 20_000,
+      duration: 2,
+      segments: [
+        {
+          segment: "seg_00000.ts",
+          name: `${archiveIdB}-seg_00000`,
+          webUri: "archiveurib0",
+          fileId: "999001",
+        },
+      ],
+    };
+    const zipB = createZip([
+      {
+        name: "manifest.json",
+        data: JSON.stringify({
+          format: "tkcdn-backup",
+          version: 1,
+          createdAt: new Date(now).toISOString(),
+          tiktokOrgId: "org_test_integration",
+          contents: [{ id: archiveIdB, name: jobB.name }],
+        }),
+      },
+      { name: `${archiveIdB}/job.json`, data: JSON.stringify(jobB) },
+      { name: `${archiveIdB}/master.m3u8`, data: masterFor(archiveIdB, archiveTokenB, 1) },
+      { name: `${archiveIdB}/enc.key`, data: Buffer.alloc(16, 0x42) },
+      {
+        name: `${archiveIdB}/segments.json`,
+        data: JSON.stringify({ format: "tkcdn-segments", version: 1, contentId: archiveIdB, segments: jobB.segments }),
+      },
+    ]);
+    await mockDropboxUpload(`/tk-cdn/${archiveIdA}.zip`, zipA);
+    await mockDropboxUpload(`/tk-cdn/${archiveIdB}.zip`, zipB);
+
+    // --- Cas 1 et 2 : bibliothèque accessible mais images absentes ---
+    const server14 = await startServer(DIR14, 3324);
+    try {
+      const admin14 = makeClient(server14.base);
+      eq((await admin14.login(ADMIN_USER, ADMIN_PASS)).status, 200, "Connexion admin sur le serveur 14 (archives sans images)");
+      const restore14 = await admin14.request("POST", "/api/contents/dropbox/restore");
+      check(restore14.status === 200 && restore14.data.ok, "Restauration Dropbox réussie malgré les images absentes de la bibliothèque");
+      const rec14 = restore14.data.recovered || [];
+      const fail14 = restore14.data.failed || [];
+      const warn14 = restore14.data.warnings || [];
+      eq(fail14.length, 0, "Aucune archive en échec quand les images TikTok manquent");
+      check(
+        rec14.length === 2 && rec14.some((r) => r.id === archiveIdA) && rec14.some((r) => r.id === archiveIdB),
+        "Les deux archives (sans web_uri et avec web_uri) sont récupérées"
+      );
+      check(
+        warn14.some((w) => /sans identifiant d'image/i.test(w)) &&
+          warn14.some((w) => /références de l'archive/i.test(w)),
+        "Avertissements clairs : segment sans web_uri et repli sur les références de l'archive"
+      );
+      check(
+        warn14.some((w) => /autre compte TikTok/i.test(w)),
+        "Avertissement clair : archive créée avec un autre compte TikTok (org_id différent)"
+      );
+      check(
+        warn14.some((w) => /aucune des \d+ image\(s\)/i.test(w)) &&
+          warn14.some((w) => /TIKTOK_ORG_ID et TIKTOK_COOKIE/i.test(w)),
+        "Avertissement clair : images absentes de la bibliothèque actuelle, vérifier le compte/cookie"
+      );
+      const jobA14 = JSON.parse(fs.readFileSync(path.join(DIR14, "outputs", archiveIdA, "job.json"), "utf8"));
+      const jobB14 = JSON.parse(fs.readFileSync(path.join(DIR14, "outputs", archiveIdB, "job.json"), "utf8"));
+      check(
+        jobA14.status === "done" &&
+          jobA14.segments[0].webUri === "legacyuriA0" &&
+          jobA14.segments[1].webUri === null &&
+          jobA14.segments[1].fileId === "888001" &&
+          jobA14.restoreInfo?.segmentsWithoutUri === 1,
+        "Archive sans web_uri : lien de segments.json réutilisé, file_id conservé pour la recherche ultérieure"
+      );
+      check(
+        jobB14.status === "done" &&
+          jobB14.segments[0].webUri === "archiveurib0" &&
+          jobB14.segments[0].fileId === "999001" &&
+          jobB14.restoreInfo?.archiveFallback === 1,
+        "Archive avec web_uri : identifiant de l'archive conservé malgré l'image absente de la bibliothèque"
+      );
+      const media14 = (await admin14.request("GET", "/api/media")).data;
+      const itemA14 = (media14.items || []).find((item) => item.id === archiveIdA);
+      const itemB14 = (media14.items || []).find((item) => item.id === archiveIdB);
+      check(
+        Boolean(itemA14 && itemB14) && itemA14?.status === "done" && itemB14?.status === "done",
+        "Les contenus restaurés ont aussi leur fiche dans Médias"
+      );
+      check(
+        itemA14?.publicPlayerUrl === `/player.html?job=${archiveIdA}&t=${publicTokenA}`,
+        "Archive sans web_uri : jeton public stable de l'archive conservé dans le lien Visionary"
+      );
+
+      // Les images arrivent ensuite dans la bibliothèque (au-delà des 1000
+      // images récentes) : la lecture doit les retrouver et compléter le
+      // segment qui n'avait aucun web_uri.
+      await mockCall("/__mock/seed-images", {
+        method: "POST",
+        json: {
+          images: [
+            { name: `${archiveIdA}-seg_00000`, webUri: "legacyuriA0", fileId: "777000" },
+            { name: `${archiveIdA}-seg_00001`, fileId: "888001" },
+            { name: `${archiveIdB}-seg_00000`, webUri: "archiveurib0", fileId: "999001" },
+          ],
+        },
+      });
+      await mockCall("/__mock/seed-images", {
+        method: "POST",
+        json: { images: Array.from({ length: 1000 }, (_, i) => ({ name: `filler-perf-${i}` })) },
+      });
+      const playlistA14 = await admin14.request("GET", `/hls/${archiveIdA}/master.m3u8`);
+      const playlistB14 = await admin14.request("GET", `/hls/${archiveIdB}/master.m3u8`);
+      check(
+        playlistA14.status === 200 &&
+          String(playlistA14.data).includes("mockcdn.tiktok.test") &&
+          (String(playlistA14.data).match(/mockcdn\.tiktok\.test/g) || []).length === 2,
+        "Archive sans web_uri : lecture rétablie au-delà de 1000 images (web_uri et recherche par file_id)"
+      );
+      const jobA14After = JSON.parse(fs.readFileSync(path.join(DIR14, "outputs", archiveIdA, "job.json"), "utf8"));
+      check(
+        Boolean(jobA14After.segments[1].webUri) && jobA14After.segments[1].webUri !== null,
+        "Segment sans web_uri : identifiant retrouvé par file_id et enregistré dans le job"
+      );
+      check(
+        playlistB14.status === 200 && String(playlistB14.data).includes("mockcdn.tiktok.test"),
+        "Archive avec web_uri : playlist lisible une fois l'image présente dans la bibliothèque"
+      );
+      const anon14 = makeClient(server14.base, IP_A);
+      const visit14 = await openPublicPlayer(anon14, archiveIdA, publicTokenA);
+      const publicPlaylist14 = visit14.play
+        ? await anon14.request(
+            "GET",
+            `/api/public/player/${archiveIdA}/master.m3u8?t=${encodeURIComponent(visit14.play.token)}`
+          )
+        : { status: 0, data: "" };
+      check(
+        visit14.res.status === 200 &&
+          Boolean(visit14.play?.token) &&
+          publicPlaylist14.status === 200 &&
+          String(publicPlaylist14.data).includes("mockcdn.tiktok.test"),
+        "Player public (Visionary) : playlist lisible avec le lien stable restauré"
+      );
+    } finally {
+      await stopServer(server14);
+    }
+
+    // --- Cas 3 : bibliothèque TikTok indisponible (cookie expiré / mauvais compte) ---
+    await mockConfig({ tiktokListFail: true });
+    const server15 = await startServer(DIR15, 3325);
+    try {
+      const admin15 = makeClient(server15.base);
+      eq((await admin15.login(ADMIN_USER, ADMIN_PASS)).status, 200, "Connexion admin sur le serveur 15 (bibliothèque indisponible)");
+      const restore15 = await admin15.request("POST", "/api/contents/dropbox/restore");
+      check(restore15.status === 200 && restore15.data.ok, "Bibliothèque TikTok indisponible : la restauration Dropbox continue et réussit");
+      eq((restore15.data.failed || []).length, 0, "Bibliothèque TikTok indisponible : aucune archive en échec");
+      eq((restore15.data.recovered || []).length, 2, "Bibliothèque TikTok indisponible : les deux archives sont restaurées");
+      const warn15 = restore15.data.warnings || [];
+      check(
+        warn15.some((w) => /Bibliothèque TikTok indisponible/i.test(w)) &&
+          warn15.some((w) => /TIKTOK_ORG_ID et TIKTOK_COOKIE/i.test(w)),
+        "Bibliothèque TikTok indisponible : avertissement clair (vérifier le compte/cookie)"
+      );
+      const jobA15 = JSON.parse(fs.readFileSync(path.join(DIR15, "outputs", archiveIdA, "job.json"), "utf8"));
+      check(
+        jobA15.status === "done" &&
+          jobA15.segments[0].webUri === "legacyuriA0" &&
+          jobA15.segments[1].webUri === null,
+        "Bibliothèque indisponible : contenu restauré avec les références de l'archive"
+      );
+      await mockConfig({ tiktokListFail: false });
+      const playlistA15 = await admin15.request("GET", `/hls/${archiveIdA}/master.m3u8`);
+      check(
+        playlistA15.status === 200 &&
+          String(playlistA15.data).includes("mockcdn.tiktok.test") &&
+          (String(playlistA15.data).match(/mockcdn\.tiktok\.test/g) || []).length === 2,
+        "Cookie/compte corrigé : lecture rétablie sans réimporter l'archive"
+      );
+    } finally {
+      await mockConfig({ tiktokListFail: false });
+      await stopServer(server15);
     }
   }
 

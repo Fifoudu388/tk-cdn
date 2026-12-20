@@ -131,6 +131,7 @@ import {
   deleteImages,
   listLibrary,
   listLibraryCached,
+  lookupLibraryImages,
   resolveImageUrls,
   uploadPng,
 } from "./lib/tiktok.js";
@@ -829,6 +830,87 @@ function requireTiktok(req, res, next) {
     });
   }
   next();
+}
+
+// Complète les segments restaurés sans web_uri en cherchant leur image dans la
+// bibliothèque TikTok par nom/file_id (archive ancienne ou compte corrigé après
+// restauration). Limité dans le temps pour ne pas relire TikTok à chaque essai.
+const segmentLookupAttempts = new Map();
+const SEGMENT_LOOKUP_RETRY_MS = 5000;
+function restoredSegmentNumber(value) {
+  const match = /-?seg_(\d+)(?:\.ts)?$/i.exec(String(value || ""));
+  return match ? Number(match[1]) : null;
+}
+async function resolveJobSegments(job) {
+  if (!job || !Array.isArray(job.segments) || job.segments.length === 0) return job;
+  const missing = job.segments.filter((segment) => segment && segment.segment && !segment.webUri);
+  if (missing.length === 0 || !config.tiktokConfigured) return job;
+  const now = Date.now();
+  const lastAttempt = segmentLookupAttempts.get(job.id) || 0;
+  if (now - lastAttempt < SEGMENT_LOOKUP_RETRY_MS) return job;
+  segmentLookupAttempts.set(job.id, now);
+  if (segmentLookupAttempts.size > 500) {
+    segmentLookupAttempts.delete(segmentLookupAttempts.keys().next().value);
+  }
+  const names = [];
+  const fileIds = [];
+  const expectedName = (segment) =>
+    typeof segment.name === "string" && segment.name.startsWith(`${job.id}-seg_`)
+      ? segment.name
+      : `${job.id}-${String(segment.segment).replace(/\.ts$/, "")}`;
+  for (const segment of missing) {
+    const expected = expectedName(segment);
+    if (!names.includes(expected)) names.push(expected);
+    if (segment.fileId != null && String(segment.fileId)) fileIds.push(String(segment.fileId));
+  }
+  try {
+    const found = await lookupLibraryImages({ names, fileIds });
+    let changed = false;
+    const owned = (segment, image) => {
+      if (!image) return false;
+      const expected = expectedName(segment);
+      const name = String(image.name || "");
+      if (name === expected) return true;
+      return (
+        name.startsWith(`${job.id}-seg_`) &&
+        restoredSegmentNumber(segment.segment) != null &&
+        restoredSegmentNumber(name) === restoredSegmentNumber(segment.segment)
+      );
+    };
+    for (const segment of missing) {
+      let image = found.byName.get(expectedName(segment)) || null;
+      if (!image && segment.fileId && found.byFileId.has(String(segment.fileId))) {
+        const candidate = found.byFileId.get(String(segment.fileId));
+        if (owned(segment, candidate)) image = candidate;
+      }
+      if (image?.webUri) {
+        segment.webUri = String(image.webUri);
+        if (image.fileId != null) segment.fileId = String(image.fileId);
+        changed = true;
+      }
+    }
+    if (changed) {
+      updateJob(job.id, { segments: job.segments });
+      await saveJob(getJob(job.id) || job).catch(() => {});
+    }
+  } catch (err) {
+    console.warn(`[job ${job.id}] recherche des segments restaurés :`, err.message);
+  }
+  return job;
+}
+
+// Un contenu restauré depuis une archive doit aussi apparaître dans Médias
+// (avec son lien public stable) même si la sauvegarde d'état ne contenait pas
+// sa fiche. Une fiche existante n'est jamais modifiée.
+function ensureMediaEntryForRestoredJob(job) {
+  if (!job?.id) return;
+  const jobOwner = job.owner || config.admin?.user || null;
+  if (!jobOwner) return;
+  try {
+    ensureItemPublicToken(jobOwner, job.id);
+  } catch (err) {
+    console.warn(`[restore ${job.id}] fiche média non créée :`, err.message);
+  }
 }
 
 // Nom de fichier d'origine : multer décode les noms en latin1, on rétablit l'UTF-8.
@@ -1572,6 +1654,7 @@ app.post("/api/media/:id/cover/from-tiktok", express.json(), async (req, res) =>
     });
   }
   const job = getJob(req.params.id);
+  await resolveJobSegments(job);
   const segments = (Array.isArray(job.segments) ? job.segments : []).filter((segment) => segment?.webUri);
   if (segments.length === 0) {
     return res.status(409).json({ error: "Ce contenu n'a aucune image TikTok associée." });
@@ -2048,19 +2131,81 @@ async function recoverFromDropbox(owner) {
   const failed = [];
   const warnings = [];
 
-  // Bibliothèque TikTok chargée avant toute écriture : si elle est indisponible,
-  // aucun compte ni rangement n'est modifié.
+  // La bibliothèque TikTok est un enrichissement optionnel : une erreur de
+  // cookie, un mauvais compte ou une image disparue ne doit jamais bloquer la
+  // restauration de l'état ni des archives.
   let library = [];
+  let libraryError = null;
   try {
     library = await listLibrary();
   } catch (err) {
-    throw restoreError(
-      `Bibliothèque TikTok indisponible : ${err.message}. Aucune donnée locale n'a été modifiée.`,
-      502
+    libraryError = err?.userMessage || err?.message || "erreur TikTok";
+    warnings.push(
+      `Bibliothèque TikTok indisponible (${libraryError}). La restauration continue avec les références propres aux archives et à la sauvegarde d'état ; vérifie TIKTOK_ORG_ID et TIKTOK_COOKIE, puis recharge la lecture ou relance la restauration si nécessaire.`
     );
   }
   const byName = new Map(library.map((image) => [image.name, image]));
   const byFileId = new Map(library.map((image) => [String(image.fileId), image]));
+  const byWebUri = new Map(
+    library.filter((image) => image.webUri).map((image) => [String(image.webUri), image])
+  );
+
+  if (parsedState) {
+    const archivedOrg =
+      typeof parsedState.manifest?.tiktokOrgId === "string"
+        ? parsedState.manifest.tiktokOrgId.trim()
+        : "";
+    if (archivedOrg && config.tiktok.orgId && archivedOrg !== config.tiktok.orgId) {
+      warnings.push(
+        "La sauvegarde d'état a été créée avec un autre compte TikTok (TIKTOK_ORG_ID différent de celui configuré sur ce serveur). Vérifie TIKTOK_ORG_ID et TIKTOK_COOKIE si des images manquent ; l'état et les contenus sont restaurés depuis Dropbox."
+      );
+    }
+    if (!libraryError) {
+      // Recherche ciblée des couvertures au-delà des 1000 images récentes.
+      const coverNames = [];
+      const coverFileIds = [];
+      const coverWebUris = [];
+      for (const space of Object.values(parsedState.media?.users || {})) {
+        if (!space || typeof space !== "object") continue;
+        for (const entry of Object.values(space.items || {})) {
+          const cover = entry?.cover;
+          if (!cover || typeof cover !== "object") continue;
+          if (typeof cover.imageName === "string" && cover.imageName && !coverNames.includes(cover.imageName)) {
+            coverNames.push(cover.imageName);
+          }
+          if (cover.fileId != null && String(cover.fileId) && !coverFileIds.includes(String(cover.fileId))) {
+            coverFileIds.push(String(cover.fileId));
+          }
+          if (typeof cover.webUri === "string" && cover.webUri && !coverWebUris.includes(cover.webUri)) {
+            coverWebUris.push(cover.webUri);
+          }
+        }
+      }
+      if (coverNames.length > 0 || coverFileIds.length > 0 || coverWebUris.length > 0) {
+        try {
+          const extra = await lookupLibraryImages({
+            names: coverNames,
+            fileIds: coverFileIds,
+            webUris: coverWebUris,
+            seed: library,
+          });
+          const knownFileIds = new Set(library.map((image) => String(image.fileId)));
+          for (const image of extra.images) {
+            const key = String(image.fileId);
+            if (!knownFileIds.has(key)) {
+              knownFileIds.add(key);
+              library.push(image);
+            }
+          }
+          for (const [key, value] of extra.byName) if (!byName.has(key)) byName.set(key, value);
+          for (const [key, value] of extra.byFileId) if (!byFileId.has(key)) byFileId.set(key, value);
+          for (const [key, value] of extra.byWebUri) if (!byWebUri.has(key)) byWebUri.set(key, value);
+        } catch (err) {
+          console.warn("[dropbox restore] recherche des couvertures :", err.message);
+        }
+      }
+    }
+  }
 
   let usersRestored = 0;
   let workersRestored = 0;
@@ -2134,7 +2279,7 @@ async function recoverFromDropbox(owner) {
     try {
       const result = await importBackupArchive(
         buffer,
-        { byName, byFileId },
+        { byName, byFileId, byWebUri, images: library, available: !libraryError, error: libraryError },
         owner,
         { allowOtherOwners: true }
       );
@@ -2171,6 +2316,7 @@ async function recoverFromDropbox(owner) {
             },
           });
           await saveJob(getJob(item.id) || job).catch(() => {});
+          ensureMediaEntryForRestoredJob(getJob(item.id) || job);
         }
         forgetDeletedPrefix(`${item.id}-seg_`);
         recovered.push({
@@ -2179,13 +2325,12 @@ async function recoverFromDropbox(owner) {
           file: file.name,
           segmentsTotal: item.segmentsTotal,
           missingSegments: item.missingSegments,
+          segmentsWithUri: item.segmentsWithUri,
+          segmentsWithoutUri: item.segmentsWithoutUri,
+          libraryMatched: item.libraryMatched,
         });
-        if (item.missingSegments > 0) {
-          warnings.push(
-            `« ${item.name} » : ${item.missingSegments} segment(s) introuvable(s) dans la bibliothèque TikTok actuelle.`
-          );
-        }
       }
+      for (const warning of result.warnings || []) warnings.push(warning);
       for (const failure of result.failed || []) {
         failed.push({ id: failure.id || id, file: file.name, error: failure.error });
       }
@@ -2209,6 +2354,12 @@ async function recoverFromDropbox(owner) {
   }
   // Le jeton public de chaque média restauré est aussi rangé avec le contenu.
   syncPublicTokenFiles();
+  // Filet de sécurité : une archive restaurée sans fiche média obtient sa fiche
+  // (les fiches existantes ne sont jamais modifiées).
+  for (const item of recovered) {
+    const job = getJob(item.id);
+    if (job) ensureMediaEntryForRestoredJob(job);
+  }
 
   if (recovered.length > 0 || parsedState) void refreshStatusLibrary();
   return {
@@ -2392,6 +2543,8 @@ app.post("/api/contents/import", requireTiktok, (req, res) => {
       });
       for (const item of result.imported) {
         forgetDeletedPrefix(`${item.id}-seg_`);
+        const job = getJob(item.id);
+        if (job) ensureMediaEntryForRestoredJob(job);
       }
       if (result.imported.length > 0) void refreshStatusLibrary();
       res.setHeader("Cache-Control", "no-store");
@@ -2778,6 +2931,12 @@ app.get("/hls/:jobId/:file", async (req, res) => {
   if (!fs.existsSync(playlistPath)) return res.status(404).end("Introuvable");
 
   try {
+    await resolveJobSegments(job);
+    if (job.segments.some((segment) => !segment?.webUri)) {
+      return res
+        .status(502)
+        .end("Images des segments introuvables dans la bibliothèque TikTok : vérifie TIKTOK_ORG_ID et TIKTOK_COOKIE.");
+    }
     const urls = await resolveImageUrls(job.segments.map((segment) => segment.webUri));
     const segmentUrls = {};
     for (const segment of job.segments) {
@@ -2877,7 +3036,13 @@ app.get("/hls-direct/:jobId/:file", async (req, res) => {
   const entry = Array.isArray(job.segments)
     ? job.segments.find((segment) => segment.segment === file)
     : null;
-  if (!entry?.webUri) return res.status(404).end("Introuvable");
+  if (!entry) return res.status(404).end("Introuvable");
+  if (!entry.webUri) await resolveJobSegments(job);
+  if (!entry?.webUri) {
+    return res
+      .status(502)
+      .end("Image du segment introuvable dans la bibliothèque TikTok : vérifie TIKTOK_ORG_ID et TIKTOK_COOKIE.");
+  }
 
   try {
     const urls = await resolveImageUrls([entry.webUri]);
@@ -2994,8 +3159,16 @@ app.get("/api/public/player/:jobId/master.m3u8", async (req, res) => {
   const entries = Array.isArray(job.segments)
     ? job.segments.filter((segment) => segment?.segment)
     : [];
-  if (entries.length === 0 || entries.some((segment) => !segment.webUri)) {
+  if (entries.length === 0) {
     return sendPublicTextError(res, 404, "Vidéo introuvable ou retirée.");
+  }
+  if (entries.some((segment) => !segment.webUri)) await resolveJobSegments(job);
+  if (entries.some((segment) => !segment.webUri)) {
+    return sendPublicTextError(
+      res,
+      502,
+      "Images des segments introuvables dans la bibliothèque TikTok : vérifie que TIKTOK_ORG_ID et TIKTOK_COOKIE pointent sur le bon compte."
+    );
   }
 
   try {

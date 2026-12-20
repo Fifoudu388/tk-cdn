@@ -86,11 +86,11 @@ const server = http.createServer(async (req, res) => {
       const data = JSON.parse((await readBody(req)).toString("utf8") || "{}");
       const list = Array.isArray(data.images) ? data.images : [];
       for (const item of list) {
-        const webUri = `img_${nextImage++}`;
+        const webUri = item?.webUri ? String(item.webUri) : `img_${nextImage++}`;
         const name = typeof item === "string" ? item : String(item?.name || `image_${nextImage}`);
         images.set(webUri, {
           webUri,
-          fileId: String(nextFileId++),
+          fileId: item?.fileId ? String(item.fileId) : String(nextFileId++),
           name,
           uploadName: name,
           bytes: Buffer.from("png"),
