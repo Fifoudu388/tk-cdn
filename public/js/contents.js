@@ -45,6 +45,8 @@
     user: null,
     isAdmin: false,
     recovering: false,
+    libraryFollowUps: 0,
+    libraryTimer: null,
   };
 
   const dateFmt = new Intl.DateTimeFormat("fr-FR", {
@@ -346,17 +348,19 @@
     ).join("");
   }
 
-  async function load() {
+  async function load({ silent = false } = {}) {
     if (state.loading) return;
     state.loading = true;
-    showMessage("");
-    empty.hidden = true;
-    toolbar.hidden = true;
-    listPaintToken += 1;
-    list.innerHTML = "";
-    skeleton.hidden = false;
-    renderSkeleton();
-    refreshBtn.disabled = true;
+    if (!silent) {
+      showMessage("");
+      empty.hidden = true;
+      toolbar.hidden = true;
+      listPaintToken += 1;
+      list.innerHTML = "";
+      skeleton.hidden = false;
+      renderSkeleton();
+      refreshBtn.disabled = true;
+    }
 
     try {
       // Liste allégée : les segments sont chargés au clic sur « Voir les segments ».
@@ -378,6 +382,17 @@
 
       render();
       if (payload.warning) showMessage(payload.warning, "warning");
+      // La bibliothèque TikTok est lue en arrière-plan : on recharge la liste
+      // dès qu'elle est prête pour afficher les archives retrouvées.
+      if (payload.libraryPending && state.libraryFollowUps < 25) {
+        state.libraryFollowUps += 1;
+        clearTimeout(state.libraryTimer);
+        state.libraryTimer = setTimeout(() => {
+          if (state.loaded && !state.loading) load({ silent: true });
+        }, 1200);
+      } else if (!payload.libraryPending) {
+        state.libraryFollowUps = 0;
+      }
     } catch (err) {
       skeleton.hidden = true;
       showMessage(`Impossible de charger les contenus : ${err.message}`);

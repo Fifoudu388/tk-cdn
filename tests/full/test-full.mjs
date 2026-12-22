@@ -5398,6 +5398,11 @@ try {
         libWarm.status === 200 && libCached.status === 200 && c1.status === 200 && c2.status === 200 && m2.status === 200 && h2 === h1,
         "Bibliothèque TikTok : lue une fois puis servie par le cache partagé (library + contents + media)"
       );
+      check(
+        typeof c1.data?.libraryPending === "boolean" &&
+          typeof m2.data?.libraryPending === "boolean",
+        "Listes /api/contents et /api/media : instantané mémoire et indicateur libraryPending (aucune attente TikTok)"
+      );
       const coverName = `${crypto.randomUUID()}-cover-bench`;
       await mockCall("/__mock/seed-images", { method: "POST", json: { images: [{ name: coverName }] } });
       const seededCover = (await mockState()).images.find((image) => image.name === coverName);
@@ -5474,8 +5479,12 @@ try {
           /lookupLibraryImages\(\{ webUris/.test(stateLib) &&
           /includeSegments/.test(serverSrc) &&
           /contentSegments/.test(serverSrc) &&
-          /scheduleStateBackup\("archive de contenu envoyée"/.test(serverSrc),
-        "Perf : suppression TikTok par lots, couvertures d'état en parallèle, listes allégées et état envoyé en arrière-plan"
+          /scheduleStateBackup\("archive de contenu envoyée"/.test(serverSrc) &&
+          /getLibrarySnapshot/.test(serverSrc) &&
+          /refreshLibraryInBackground/.test(serverSrc) &&
+          /libraryPending/.test(mediaUi) &&
+          /libraryPending/.test(fs.readFileSync(path.join(ROOT, "public", "js", "contents.js"), "utf8")),
+        "Perf : suppression TikTok par lots, couvertures d'état en parallèle, listes allégées, bibliothèque en arrière-plan (snapshot) et état envoyé en arrière-plan"
       );
     } finally {
       await stopServer(server13);

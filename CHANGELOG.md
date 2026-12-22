@@ -2,6 +2,14 @@
 
 ## Non publié — 22 décembre 2026
 
+### Listes du Dashboard jamais bloquées par TikTok (production)
+
+- **Cause des ~10 s en production** : `GET /api/media?light=1` et `GET /api/contents?light=1` appelaient `collectContents`, qui attendait `listLibraryCached()`. Le cache de bibliothèque expirait au bout de 15 s, et `/api/status` (sondé dès l'ouverture du Dashboard) forçait aussi une nouvelle lecture complète. La bibliothèque TikTok était lue page par page, 20 pages au maximum, soit ~10 s depuis Wispbyte. Les deux requêtes attendaient la même lecture en cours et répondaient donc ensemble à ~10,17 s, même avec `?light=1` et une réponse de 1,7 Ko.
+- **Instantané mémoire et lecture en arrière-plan** (`lib/tiktok.js`, `server.js`, `public/js/media.js`, `public/js/contents.js`) : `getLibrarySnapshot()` renvoie immédiatement le dernier instantané connu, même ancien. `refreshLibraryInBackground()` relance la lecture TikTok sans bloquer la réponse, avec un délai de 15 s après un échec pour éviter une boucle d'appels. Les réponses `/api/media` et `/api/contents` exposent `libraryPending` ; le Dashboard recharge silencieusement la liste toutes les 1,2 s tant que la lecture est en cours, puis s'arrête dès qu'elle est finie. La lecture est aussi lancée au démarrage du serveur.
+- **Pagination TikTok en parallèle** (`lib/tiktok.js`) : `listLibrary` demande 4 pages à la fois au lieu d'une, en gardant l'ordre et l'arrêt sur une page incomplète : 20 pages passent de 20 allers-retours successifs à 5 vagues. Cela accélère aussi `/api/library`, `/api/status` et les restaurations qui attendent encore la bibliothèque.
+- **Mesure des routes** (`server.js`) : en-tête `Server-Timing: app;dur=<ms>` sur `/api/media` et `/api/contents`, et journal `[slow]` au-delà de 1,5 s pour repérer une lenteur en production.
+- **Mesure locale avec TikTok ralenti** (`tmp/slow-tiktok-bench.mjs`, 20 pages × 500 ms = 10 s avant correction) : voir la réponse pour les temps avant/après et vérifier que les deux routes répondent en quelques dizaines de ms pendant la lecture en arrière-plan.
+
 ### Rapidité API, catalogue, Dropbox et suppression d'un média
 
 - **Mesures locales** (`scripts/perf-bench.mjs`, 100 contenus × 100 segments, mock TikTok historique ; nouveau bench local `tmp/io-bench.mjs`, 60 contenus × 100 segments et 30 couvertures, non versionné) : l'API principale, les payloads, l'envoi/restauration Dropbox et la suppression d'un contenu de 100 segments ont été mesurés avant puis après correction. Les temps locaux utilisent un mock sans latence réseau ; les appels évités sont comptés par les compteurs du mock.

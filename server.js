@@ -131,9 +131,11 @@ import {
 import { getWorkerPackage, workerPackageInfo } from "./lib/worker-package.js";
 import {
   deleteImages,
+  getLibrarySnapshot,
   listLibrary,
   listLibraryCached,
   lookupLibraryImages,
+  refreshLibraryInBackground,
   resolveImageUrls,
   uploadPng,
   webUriFromImageUrl,
@@ -1276,10 +1278,22 @@ async function collectContents(user, { includeSegments = true } = {}) {
   const localIds = new Set(allLocalJobs.map((job) => job.id));
   const libraryByJob = new Map();
   let libraryError = null;
+  let libraryPending = false;
+  let libraryUpdatedAt = null;
 
   if (config.tiktokConfigured) {
+    // Jamais d'attente TikTok ici : la liste répond avec l'instantané mémoire
+    // (même ancien). Une lecture en arrière-plan le met à jour, et l'interface
+    // recharge la liste une fois le rafraîchissement terminé.
+    const snapshot = getLibrarySnapshot();
+    libraryUpdatedAt = snapshot.fetchedAt;
+    if (!snapshot.fresh) {
+      const refresh = refreshLibraryInBackground();
+      libraryPending = Boolean(refresh) || snapshot.pending;
+    }
+    if (snapshot.error && !snapshot.fresh) libraryError = snapshot.error;
     try {
-      const images = (await listLibraryCached()).filter((image) => !isRecentlyDeleted(image));
+      const images = snapshot.images.filter((image) => !isRecentlyDeleted(image));
       for (const image of images) {
         const match = SEGMENT_IMAGE_RE.exec(image.name || "");
         if (!match) continue;
@@ -1323,6 +1337,8 @@ async function collectContents(user, { includeSegments = true } = {}) {
   return {
     contents,
     warning: libraryError ? `Bibliothèque TikTok indisponible : ${libraryError}` : null,
+    libraryPending,
+    libraryUpdatedAt,
     dropboxConfigured: config.dropboxConfigured,
     dropboxBackupIntervalMinutes: config.dropboxBackupIntervalMinutes,
   };
@@ -1507,6 +1523,7 @@ function enrichMediaItem(content, entry, folders, isAdmin) {
 }
 
 app.get("/api/media", async (req, res) => {
+  const startedAt = performance.now();
   try {
     // ?light=1 : listes sans le tableau complet des segments (chargé par
     // /api/media/:id/segments à l'ouverture de la fiche). Contrat par défaut
@@ -1518,11 +1535,16 @@ app.get("/api/media", async (req, res) => {
     const items = collected.contents.map((content) =>
       enrichMediaItem(content, state.items[content.id], state.folders, isAdmin)
     );
+    const durationMs = Math.round(performance.now() - startedAt);
     res.setHeader("Cache-Control", "no-store");
+    res.setHeader("Server-Timing", `app;dur=${durationMs}`);
+    if (durationMs > 1500) console.warn(`[slow] GET /api/media ${durationMs} ms`);
     res.json({
       folders: state.folders,
       items,
       warning: collected.warning,
+      libraryPending: collected.libraryPending,
+      libraryUpdatedAt: collected.libraryUpdatedAt,
       dropboxConfigured: collected.dropboxConfigured,
       dropboxBackupIntervalMinutes: collected.dropboxBackupIntervalMinutes,
       user: publicUser(req.user),
@@ -1955,14 +1977,26 @@ function publicCover(cover) {
 }
 
 app.get("/api/contents", async (req, res) => {
+  const startedAt = performance.now();
   try {
     const light = req.query.light === "1" || req.query.light === "true";
-    const { contents, warning, dropboxConfigured, dropboxBackupIntervalMinutes } =
-      await collectContents(req.user, { includeSegments: !light });
+    const {
+      contents,
+      warning,
+      libraryPending,
+      libraryUpdatedAt,
+      dropboxConfigured,
+      dropboxBackupIntervalMinutes,
+    } = await collectContents(req.user, { includeSegments: !light });
+    const durationMs = Math.round(performance.now() - startedAt);
     res.setHeader("Cache-Control", "no-store");
+    res.setHeader("Server-Timing", `app;dur=${durationMs}`);
+    if (durationMs > 1500) console.warn(`[slow] GET /api/contents ${durationMs} ms`);
     res.json({
       contents,
       warning,
+      libraryPending,
+      libraryUpdatedAt,
       dropboxConfigured,
       dropboxBackupIntervalMinutes,
       user: publicUser(req.user),
@@ -3835,6 +3869,9 @@ const httpServer = app.listen(config.port, config.host, () => {
   // Précompression gzip/brotli des assets en arrière-plan (sans bloquer le
   // démarrage ni les premières requêtes).
   void assets.warm();
+  // Première lecture TikTok en arrière-plan : le premier Dashboard trouve un
+  // instantané prêt sans attendre TikTok dans les routes de liste.
+  void refreshLibraryInBackground();
 });
 // Un envoi de 5 à 8 Go peut dépasser 5 minutes. Le délai maximal de réception
 // d'une requête HTTP (300 s par défaut avec Node) est désactivé ; les en-têtes

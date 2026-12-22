@@ -121,6 +121,8 @@
     shareFolderId: null,
     shareBusy: false,
     deleting: false,
+    libraryFollowUps: 0,
+    libraryTimer: null,
   };
 
   try {
@@ -373,6 +375,17 @@
       render();
       if (payload.warning) showMessage(payload.warning, "warning");
       else showMessage("");
+      // La bibliothèque TikTok est lue en arrière-plan : on recharge la liste
+      // dès qu'elle est prête pour afficher les archives retrouvées.
+      if (payload.libraryPending && state.libraryFollowUps < 25) {
+        state.libraryFollowUps += 1;
+        clearTimeout(state.libraryTimer);
+        state.libraryTimer = setTimeout(() => {
+          if (state.loaded && !state.loading) load({ silent: true });
+        }, 1200);
+      } else if (!payload.libraryPending) {
+        state.libraryFollowUps = 0;
+      }
     } catch (err) {
       skeletonEl.hidden = true;
       listSection.hidden = false;
