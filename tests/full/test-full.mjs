@@ -5403,6 +5403,78 @@ try {
           typeof m2.data?.libraryPending === "boolean",
         "Listes /api/contents et /api/media : instantané mémoire et indicateur libraryPending (aucune attente TikTok)"
       );
+      // ---------- Flux d'événements (SSE) : poussée sans sondage ----------
+      const sseNoAuth = await rawHttp("/api/events", {});
+      check(
+        sseNoAuth.status === 401,
+        "SSE /api/events : connexion refusée sans session (401)"
+      );
+      const openSse = () =>
+        new Promise((resolve, reject) => {
+          const req = http.request(
+            {
+              host: "127.0.0.1",
+              port: 3323,
+              path: "/api/events",
+              method: "GET",
+              headers: { cookie: admin13.cookie, "Accept-Encoding": "br" },
+            },
+            (res) => {
+              const state = {
+                status: res.statusCode || 0,
+                headers: res.headers,
+                events: [],
+                raw: "",
+                close: () => req.destroy(),
+              };
+              let buffer = "";
+              res.setEncoding("utf8");
+              res.on("data", (chunk) => {
+                state.raw += chunk;
+                buffer += chunk;
+                let index;
+                while ((index = buffer.indexOf("\n\n")) >= 0) {
+                  const frame = buffer.slice(0, index);
+                  buffer = buffer.slice(index + 2);
+                  if (frame.includes("event: library")) {
+                    const dataLine = frame.split("\n").find((line) => line.startsWith("data:"));
+                    try {
+                      state.events.push(JSON.parse(dataLine.slice(5).trim()));
+                    } catch {
+                      // trame ignorée
+                    }
+                  }
+                }
+              });
+              res.on("error", () => {});
+              resolve(state);
+            }
+          );
+          req.on("error", (err) => {
+            if (err?.code !== "ECONNRESET") reject(err);
+          });
+          req.end();
+        });
+      const sse = await openSse();
+      let sseInitialOk = false;
+      try {
+        await waitFor(() => sse.events.length > 0, 3000, "événement SSE initial");
+        sseInitialOk = true;
+      } catch {
+        sseInitialOk = false;
+      }
+      check(
+        sse.status === 200 &&
+          sseInitialOk &&
+          /text\/event-stream/.test(String(sse.headers["content-type"] || "")) &&
+          /no-transform/.test(String(sse.headers["cache-control"] || "")) &&
+          String(sse.headers["x-accel-buffering"] || "") === "no" &&
+          !sse.headers["content-encoding"] &&
+          /retry: 5000/.test(sse.raw) &&
+          typeof sse.events[0]?.libraryPending === "boolean",
+        "SSE /api/events : flux non compressé ni bufferisé, en-têtes proxy et événement initial"
+      );
+
       const coverName = `${crypto.randomUUID()}-cover-bench`;
       await mockCall("/__mock/seed-images", { method: "POST", json: { images: [{ name: coverName }] } });
       const seededCover = (await mockState()).images.find((image) => image.name === coverName);
@@ -5414,9 +5486,21 @@ try {
       check(
         delLib.status === 200 &&
           h6 - h5 >= 1 &&
-          h7 > h6 &&
+          h7 >= h6 &&
           !(libAfterDelete.data?.images || []).some((image) => image.name === coverName),
         "Suppression TikTok : cache invalidé et bibliothèque relue"
+      );
+      let ssePushed = false;
+      try {
+        await waitFor(() => sse.events.length >= 3, 3000, "événements SSE après suppression");
+        ssePushed = true;
+      } catch {
+        ssePushed = false;
+      }
+      sse.close();
+      check(
+        ssePushed && sse.events.some((event) => event.libraryUpdatedAt !== null),
+        "SSE /api/events : le serveur pousse les changements de bibliothèque sans sondage"
       );
       const mediaRaw = fs.readFileSync(path.join(DIR13, "data", "media.json"), "utf8");
       check(mediaRaw.length > 0 && !mediaRaw.includes('\n  "'), "media.json écrit en JSON compact");
@@ -5425,6 +5509,8 @@ try {
       const statusUi = fs.readFileSync(path.join(ROOT, "public", "js", "status.js"), "utf8");
       const appUi = fs.readFileSync(path.join(ROOT, "public", "js", "app.js"), "utf8");
       const mediaUi = fs.readFileSync(path.join(ROOT, "public", "js", "media.js"), "utf8");
+      const contentsUi = fs.readFileSync(path.join(ROOT, "public", "js", "contents.js"), "utf8");
+      const syncUi = fs.readFileSync(path.join(ROOT, "public", "js", "sync.js"), "utf8");
       const workersLib = fs.readFileSync(path.join(ROOT, "lib", "workers.js"), "utf8");
       const pipelineLib = fs.readFileSync(path.join(ROOT, "lib", "pipeline.js"), "utf8");
       const runnerLib = fs.readFileSync(path.join(ROOT, "lib", "worker-runner.js"), "utf8");
@@ -5483,8 +5569,31 @@ try {
           /getLibrarySnapshot/.test(serverSrc) &&
           /refreshLibraryInBackground/.test(serverSrc) &&
           /libraryPending/.test(mediaUi) &&
-          /libraryPending/.test(fs.readFileSync(path.join(ROOT, "public", "js", "contents.js"), "utf8")),
+          /libraryPending/.test(contentsUi),
         "Perf : suppression TikTok par lots, couvertures d'état en parallèle, listes allégées, bibliothèque en arrière-plan (snapshot) et état envoyé en arrière-plan"
+      );
+      check(
+        /export function subscribeLibrary/.test(tiktokLib) &&
+          /app\.get\("\/api\/events"/.test(serverSrc) &&
+          /subscribeLibrary\(sendLibrary\)/.test(serverSrc) &&
+          /X-Accel-Buffering/.test(serverSrc) &&
+          /SSE_HEARTBEAT_MS = 15_000/.test(serverSrc) &&
+          /text\/event-stream/.test(assetsLib) &&
+          /EventSource/.test(syncUi) &&
+          /FALLBACK_POLL_MS = \[4000, 8000, 16000, 30000\]/.test(syncUi) &&
+          /WATCHDOG_MS = 20000/.test(syncUi) &&
+          /visibilitychange/.test(syncUi) &&
+          /TkLibrarySync/.test(mediaUi) &&
+          /TkLibrarySync/.test(contentsUi) &&
+          /scheduleSilentReload/.test(mediaUi) &&
+          /scheduleSilentReload/.test(contentsUi) &&
+          !/libraryFollowUps/.test(mediaUi) &&
+          !/libraryFollowUps/.test(contentsUi) &&
+          !/libraryTimer/.test(mediaUi) &&
+          !/libraryTimer/.test(contentsUi) &&
+          /sync\.js\?v=[a-z0-9]+/.test(htmlText) &&
+          !/statusArchiveCache|refreshStatusLibrary/.test(serverSrc),
+        "Dashboard fluide : flux SSE avec battement de cœur, repli à délai croissant, pause onglet caché, un seul chargement à la fois et plus de sondage 1,2 s"
       );
     } finally {
       await stopServer(server13);

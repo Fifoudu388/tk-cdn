@@ -45,8 +45,10 @@
     user: null,
     isAdmin: false,
     recovering: false,
-    libraryFollowUps: 0,
-    libraryTimer: null,
+    libraryWaiting: false,
+    libraryUpdatedAt: null,
+    reloadQueued: false,
+    fingerprint: "",
   };
 
   const dateFmt = new Intl.DateTimeFormat("fr-FR", {
@@ -348,8 +350,30 @@
     ).join("");
   }
 
+  function hashText(value) {
+    let hash = 2166136261;
+    for (let i = 0; i < value.length; i++) {
+      hash ^= value.charCodeAt(i);
+      hash = Math.imul(hash, 16777619);
+    }
+    return `${value.length}:${(hash >>> 0).toString(16)}`;
+  }
+
+  // Un seul chargement à la fois : une demande arrivée pendant un chargement
+  // est rejouée juste après au lieu de lancer une requête concurrente.
+  function scheduleSilentReload() {
+    if (state.loading) {
+      state.reloadQueued = true;
+      return;
+    }
+    load({ silent: true });
+  }
+
   async function load({ silent = false } = {}) {
-    if (state.loading) return;
+    if (state.loading) {
+      state.reloadQueued = true;
+      return;
+    }
     state.loading = true;
     if (!silent) {
       showMessage("");
@@ -365,40 +389,82 @@
     try {
       // Liste allégée : les segments sont chargés au clic sur « Voir les segments ».
       const response = await fetch("/api/contents?light=1");
-      const payload = await response.json().catch(() => ({}));
+      const text = await response.text();
+      let payload = {};
+      try {
+        payload = text ? JSON.parse(text) : {};
+      } catch {
+        payload = {};
+      }
       if (!response.ok) throw new Error(payload.error || `Erreur HTTP ${response.status}`);
 
-      state.items = Array.isArray(payload.contents) ? payload.contents : [];
+      const contents = Array.isArray(payload.contents) ? payload.contents : [];
+      // Empreinte du contenu utile : si rien n'a changé, aucun rendu n'est
+      // refait (pas de clignotement, sélection et segments ouverts gardés).
+      const fingerprint = hashText(JSON.stringify([contents, payload.warning || null]));
+      const changed = fingerprint !== state.fingerprint;
+      if (changed) {
+        state.items = contents;
+        state.fingerprint = fingerprint;
+      }
       state.dropboxConfigured = Boolean(payload.dropboxConfigured);
       state.dropboxBackupIntervalMinutes = Number(payload.dropboxBackupIntervalMinutes) || 30;
       state.user = payload.user || null;
       state.isAdmin = payload.user?.role === "admin";
       state.loaded = true;
+      state.libraryUpdatedAt = payload.libraryUpdatedAt ?? null;
       updateDropboxNotice();
 
       const existing = new Set(state.items.map((item) => item.id));
       state.selected = new Set([...state.selected].filter((id) => existing.has(id)));
       state.expanded = new Set([...state.expanded].filter((id) => existing.has(id)));
 
-      render();
+      // La bibliothèque TikTok est lue en arrière-plan : le flux SSE prévient
+      // dès qu'elle est prête (aucun sondage en boucle).
+      const pending = Boolean(payload.libraryPending);
+      if (pending) {
+        state.libraryWaiting = true;
+        window.TkLibrarySync?.setWaiting("contents", true);
+      } else {
+        if (state.libraryWaiting) window.TkLibrarySync?.setWaiting("contents", false);
+        state.libraryWaiting = false;
+      }
+
+      if (changed) render();
       if (payload.warning) showMessage(payload.warning, "warning");
-      // La bibliothèque TikTok est lue en arrière-plan : on recharge la liste
-      // dès qu'elle est prête pour afficher les archives retrouvées.
-      if (payload.libraryPending && state.libraryFollowUps < 25) {
-        state.libraryFollowUps += 1;
-        clearTimeout(state.libraryTimer);
-        state.libraryTimer = setTimeout(() => {
-          if (state.loaded && !state.loading) load({ silent: true });
-        }, 1200);
-      } else if (!payload.libraryPending) {
-        state.libraryFollowUps = 0;
+      else showMessage("");
+
+      // Le flux a peut-être annoncé la fin de lecture pendant ce chargement.
+      const known = window.TkLibrarySync?.getState?.();
+      if (
+        pending &&
+        known &&
+        known.libraryPending === false &&
+        known.libraryUpdatedAt != null &&
+        String(known.libraryUpdatedAt) !== String(state.libraryUpdatedAt)
+      ) {
+        scheduleSilentReload();
       }
     } catch (err) {
-      skeleton.hidden = true;
-      showMessage(`Impossible de charger les contenus : ${err.message}`);
+      if (silent && state.loaded) {
+        // La liste reste à l'écran ; nouvel essai automatique à délai croissant.
+        showMessage(`Mise à jour impossible : ${err.message}. Nouvelle tentative automatique…`, "warning");
+      } else {
+        skeleton.hidden = true;
+        showMessage(`Impossible de charger les contenus : ${err.message}. Nouvelle tentative automatique…`);
+      }
+      state.libraryWaiting = true;
+      window.TkLibrarySync?.setWaiting("contents", true);
+      window.TkLibrarySync?.markFailure?.();
     } finally {
       state.loading = false;
       refreshBtn.disabled = false;
+      if (state.reloadQueued) {
+        state.reloadQueued = false;
+        setTimeout(() => {
+          if (state.loaded && !state.loading) load({ silent: true });
+        }, 150);
+      }
     }
   }
 
@@ -932,6 +998,22 @@
 
   // ---------- Point d'entrée ----------
 
+  // Le flux SSE prévient quand la bibliothèque TikTok est prête : on relit la
+  // liste une seule fois, silencieusement, seulement si elle a changé.
+  window.TkLibrarySync?.subscribe((info) => {
+    if (info.reason === "library") {
+      const changed =
+        state.loaded &&
+        info.libraryUpdatedAt != null &&
+        String(info.libraryUpdatedAt) !== String(state.libraryUpdatedAt ?? "");
+      if (changed || (state.libraryWaiting && !info.libraryPending)) {
+        scheduleSilentReload();
+      }
+    } else if (info.reason === "check") {
+      if (state.libraryWaiting || (info.force && state.loaded)) scheduleSilentReload();
+    }
+  });
+
   window.TkContents = {
     init() {
       if (!state.loaded && !state.loading) load();
@@ -940,10 +1022,13 @@
       if (!state.loaded && !state.loading) load();
     },
     refreshIfLoaded() {
-      if (state.loaded) {
-        state.selected.clear();
-        load();
+      if (!state.loaded) return;
+      state.selected.clear();
+      if (state.loading) {
+        state.reloadQueued = true;
+        return;
       }
+      load();
     },
     onContentAdded() {
       state.selected.clear();

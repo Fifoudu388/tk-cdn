@@ -132,11 +132,13 @@ import { getWorkerPackage, workerPackageInfo } from "./lib/worker-package.js";
 import {
   deleteImages,
   getLibrarySnapshot,
+  invalidateLibraryCache,
   listLibrary,
   listLibraryCached,
   lookupLibraryImages,
   refreshLibraryInBackground,
   resolveImageUrls,
+  subscribeLibrary,
   uploadPng,
   webUriFromImageUrl,
 } from "./lib/tiktok.js";
@@ -807,6 +809,87 @@ app.use(
 app.get("/vendor/hls.min.js", (req, res) => {
   if (assets.sendEntry(req, res, hlsPath)) return;
   res.sendFile(hlsPath);
+});
+
+// Flux d'événements (Server-Sent Events) : le serveur pousse l'état de la
+// bibliothèque TikTok dès qu'une lecture en arrière-plan se termine, échoue
+// ou quand le cache est invalidé. Le Dashboard n'a plus besoin de sonder les
+// listes en boucle. Sans flux (proxy qui bufferise, navigateur ancien), il
+// bascule sur un sondage lent à délai croissant.
+const SSE_MAX_CLIENTS = 100;
+const SSE_HEARTBEAT_MS = 15_000;
+let sseClients = 0;
+
+function libraryEventPayload(snapshot) {
+  return {
+    libraryPending: Boolean(snapshot.pending),
+    libraryUpdatedAt: snapshot.fetchedAt || null,
+    libraryLoaded: Boolean(snapshot.loaded),
+    libraryFresh: Boolean(snapshot.fresh),
+    libraryError: snapshot.error || null,
+    libraryVersion: snapshot.version || 0,
+  };
+}
+
+app.get("/api/events", (req, res) => {
+  if (sseClients >= SSE_MAX_CLIENTS) {
+    res.setHeader("Retry-After", "10");
+    return res.status(503).json({ error: "Trop de connexions en direct. Nouvelle tentative automatique." });
+  }
+  sseClients += 1;
+  res.status(200);
+  res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
+  res.setHeader("Cache-Control", "no-cache, no-store, no-transform");
+  res.setHeader("Connection", "keep-alive");
+  // Empêche nginx et les proxys équivalents de mettre le flux en tampon.
+  res.setHeader("X-Accel-Buffering", "no");
+  res.flushHeaders?.();
+  res.socket?.setNoDelay?.(true);
+  res.socket?.setTimeout?.(0);
+  res.write("retry: 5000\n\n");
+
+  let closed = false;
+  let lastSent = "";
+  const sendLibrary = (snapshot) => {
+    if (closed) return;
+    const serialized = JSON.stringify(libraryEventPayload(snapshot));
+    if (serialized === lastSent) return;
+    lastSent = serialized;
+    try {
+      res.write(`event: library\ndata: ${serialized}\n\n`);
+    } catch {
+      // Connexion fermée entre-temps : le nettoyage suit.
+    }
+  };
+
+  const unsubscribe = subscribeLibrary(sendLibrary);
+  const snapshot = getLibrarySnapshot();
+  sendLibrary(snapshot);
+  // À l'ouverture du Dashboard, la bibliothèque est rafraîchie une seule fois
+  // en arrière-plan si elle n'est plus fraîche (jamais d'attente bloquante).
+  if (!snapshot.fresh) refreshLibraryInBackground();
+
+  // Battement de cœur régulier : garde la connexion ouverte derrière les
+  // proxys sans générer de nouvelle requête HTTP.
+  const heartbeat = setInterval(() => {
+    if (closed) return;
+    try {
+      res.write(": ping\n\n");
+    } catch {
+      // Nettoyage dans close.
+    }
+  }, SSE_HEARTBEAT_MS);
+
+  const cleanup = () => {
+    if (closed) return;
+    closed = true;
+    clearInterval(heartbeat);
+    unsubscribe();
+    sseClients = Math.max(0, sseClients - 1);
+  };
+  req.on("close", cleanup);
+  res.on("close", cleanup);
+  res.on("error", cleanup);
 });
 
 app.get("/api/config", (req, res) => {
@@ -2622,7 +2705,10 @@ async function recoverFromDropbox(owner) {
   // on relit l'état réel de media.json après leur création.
   const finalMedia = mediaStoreSummary();
 
-  if (recovered.length > 0 || parsedState) void refreshStatusLibrary();
+  if (recovered.length > 0 || parsedState) {
+    invalidateLibraryCache();
+    void refreshLibraryInBackground();
+  }
   return {
     recovered,
     skipped,
@@ -2794,7 +2880,10 @@ app.post("/api/contents/import", requireTiktok, (req, res) => {
         const job = getJob(item.id);
         if (job) ensureMediaEntryForRestoredJob(job);
       }
-      if (result.imported.length > 0) void refreshStatusLibrary();
+      if (result.imported.length > 0) {
+        invalidateLibraryCache();
+        void refreshLibraryInBackground();
+      }
       res.setHeader("Cache-Control", "no-store");
       res.json({ ok: true, ...result });
     } catch (err) {
@@ -2877,7 +2966,9 @@ app.delete("/api/contents/:id", requireTiktok, async (req, res) => {
     const deletedIds = results.filter((result) => result.ok).map((result) => result.fileId);
     rememberDeleted({ fileIds: deletedIds, prefix: `${id}-seg_` });
     if (deletedIds.length > 0) {
-      removeFromStatusLibraryCache({ fileIds: deletedIds, prefix: `${id}-seg_` });
+      // La bibliothèque en cache est relue en arrière-plan ; les images
+      // supprimées restent masquées immédiatement par isRecentlyDeleted.
+      void refreshLibraryInBackground();
     }
     res.json({ ok: true, id, deletedImages: results.length });
   } catch (err) {
@@ -2998,57 +3089,16 @@ app.get("/api/jobs/:id", (req, res) => {
 
 // ---------- Status : suivi en direct de toutes les conversions ----------
 
-// Cache court de la bibliothèque TikTok pour les archives : évite d'interroger
-// TikTok à chaque sondage du Status (1 s). Rafraîchi en arrière-plan.
-const statusArchiveCache = {
-  images: [],
-  fetchedAt: 0,
-  error: null,
-  pending: null,
-};
-const STATUS_LIBRARY_TTL = 20_000;
-
-// Retire tout de suite les images supprimées du cache Status : la liste TikTok
-// peut mettre quelques secondes à les retirer, ce qui afficherait une fausse archive.
-function removeFromStatusLibraryCache({ fileIds = [], prefix = null } = {}) {
-  const ids = new Set(fileIds.map(String));
-  statusArchiveCache.images = statusArchiveCache.images.filter((image) => {
-    if (ids.has(String(image.fileId))) return false;
-    if (prefix && String(image.name || "").startsWith(prefix)) return false;
-    return true;
-  });
-}
-
-function refreshStatusLibrary() {
-  if (!config.tiktokConfigured || statusArchiveCache.pending) return statusArchiveCache.pending;
-  statusArchiveCache.pending = (async () => {
-    try {
-      const images = (await listLibraryCached({ force: true })).filter(
-        (image) => !isRecentlyDeleted(image)
-      );
-      statusArchiveCache.images = images;
-      statusArchiveCache.error = null;
-      statusArchiveCache.fetchedAt = Date.now();
-    } catch (err) {
-      statusArchiveCache.error = err.message;
-      console.warn("[status] bibliothèque TikTok indisponible :", err.message);
-    } finally {
-      statusArchiveCache.pending = null;
-    }
-  })();
-  return statusArchiveCache.pending;
-}
-
 app.get("/api/status", async (req, res) => {
   try {
     const now = Date.now();
-    if (
-      config.tiktokConfigured &&
-      !statusArchiveCache.pending &&
-      (!statusArchiveCache.fetchedAt || now - statusArchiveCache.fetchedAt > STATUS_LIBRARY_TTL)
-    ) {
-      void refreshStatusLibrary();
-    }
+    // Même instantané mémoire que les listes Médias et Contenus : jamais
+    // d'attente TikTok, une seule lecture partagée en arrière-plan (fini le
+    // rafraîchissement forcé toutes les 20 s qui relisait 20 pages TikTok).
+    const snapshot = config.tiktokConfigured ? getLibrarySnapshot() : null;
+    // Une lecture seulement si aucun instantané n'existe encore (démarrage) :
+    // les sondages Status au repos ne relancent jamais TikTok.
+    if (snapshot && !snapshot.loaded) refreshLibraryInBackground();
 
     const allLocalJobs = listJobs();
     const localIds = new Set(allLocalJobs.map((job) => job.id));
@@ -3056,8 +3106,8 @@ app.get("/api/status", async (req, res) => {
     const jobs = localJobs.map((job) => publicJob(job, now));
 
     const archivesByJob = new Map();
-    if (isAdminUser(req.user)) {
-      for (const image of statusArchiveCache.images) {
+    if (isAdminUser(req.user) && snapshot) {
+      for (const image of snapshot.images) {
         if (isRecentlyDeleted(image)) continue;
         const match = SEGMENT_IMAGE_RE.exec(image.name || "");
         if (!match) continue;
@@ -3106,8 +3156,8 @@ app.get("/api/status", async (req, res) => {
     const recentJobs = jobs.filter((job) => !job.active).slice(0, 20);
     const activeCount = activeJobs.length;
     const warnings = [];
-    if (statusArchiveCache.error) {
-      warnings.push(`Bibliothèque TikTok indisponible : ${statusArchiveCache.error}`);
+    if (snapshot?.error && !snapshot.fresh) {
+      warnings.push(`Bibliothèque TikTok indisponible : ${snapshot.error}`);
     }
 
     res.setHeader("Cache-Control", "no-store");
@@ -3161,7 +3211,10 @@ app.delete("/api/library", requireTiktok, express.json(), async (req, res) => {
     const deletedIds = results.filter((result) => result.ok).map((result) => result.fileId);
     if (deletedIds.length > 0) {
       rememberDeleted({ fileIds: deletedIds });
-      removeFromStatusLibraryCache({ fileIds: deletedIds });
+      // Relecture unique en arrière-plan : le flux SSE prévient le Dashboard
+      // quand la liste TikTok est à jour (les images supprimées restent
+      // masquées par isRecentlyDeleted pendant ce temps).
+      void refreshLibraryInBackground();
     }
     res.json({ results });
   } catch (err) {

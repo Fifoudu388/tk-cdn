@@ -121,8 +121,10 @@
     shareFolderId: null,
     shareBusy: false,
     deleting: false,
-    libraryFollowUps: 0,
-    libraryTimer: null,
+    libraryWaiting: false,
+    libraryUpdatedAt: null,
+    reloadQueued: false,
+    fingerprint: "",
   };
 
   try {
@@ -336,28 +338,67 @@
     emptyEl.hidden = true;
   }
 
+  function hashText(value) {
+    let hash = 2166136261;
+    for (let i = 0; i < value.length; i++) {
+      hash ^= value.charCodeAt(i);
+      hash = Math.imul(hash, 16777619);
+    }
+    return `${value.length}:${(hash >>> 0).toString(16)}`;
+  }
+
+  // Un seul chargement à la fois : une demande arrivée pendant un chargement
+  // est rejouée juste après au lieu de lancer une requête concurrente.
+  function scheduleSilentReload() {
+    if (state.loading) {
+      state.reloadQueued = true;
+      return;
+    }
+    load({ silent: true });
+  }
+
   async function load({ silent = false } = {}) {
-    if (state.loading) return;
+    if (state.loading) {
+      state.reloadQueued = true;
+      return;
+    }
     state.loading = true;
     refreshBtn.disabled = true;
     if (!silent) {
       showMessage("");
       showSkeleton();
     }
+    const scrollY = window.scrollY;
     try {
       // Liste allégée : les segments sont chargés à l'ouverture de la fiche.
       const response = await fetch("/api/media?light=1", { cache: "no-store" });
-      const payload = await response.json().catch(() => ({}));
+      const text = await response.text();
+      let payload = {};
+      try {
+        payload = text ? JSON.parse(text) : {};
+      } catch {
+        payload = {};
+      }
       if (!response.ok) throw new Error(payload.error || `Erreur HTTP ${response.status}`);
 
-      state.folders = Array.isArray(payload.folders) ? payload.folders : [];
-      state.items = Array.isArray(payload.items) ? payload.items : [];
+      const folders = Array.isArray(payload.folders) ? payload.folders : [];
+      const items = Array.isArray(payload.items) ? payload.items : [];
+      // Empreinte du contenu utile : si la liste n'a pas changé, aucun rendu
+      // n'est refait (pas de clignotement ni de perte de défilement).
+      const fingerprint = hashText(JSON.stringify([folders, items, payload.warning || null]));
+      const changed = fingerprint !== state.fingerprint;
+      if (changed) {
+        state.folders = folders;
+        state.items = items;
+        state.fingerprint = fingerprint;
+      }
       if (payload.user?.username) state.username = payload.user.username;
       if (payload.user?.role) state.userRole = payload.user.role;
       state.dropboxConfigured = Boolean(payload.dropboxConfigured);
       state.dropboxBackupIntervalMinutes = Number(payload.dropboxBackupIntervalMinutes) || 30;
       state.loaded = true;
       state.loadedAt = Date.now();
+      state.libraryUpdatedAt = payload.libraryUpdatedAt ?? null;
 
       const folderIds = new Set(state.folders.map((folder) => folder.id));
       if (
@@ -372,27 +413,59 @@
         state.playingItemId = null;
       }
 
-      render();
+      // La bibliothèque TikTok est lue en arrière-plan : le flux SSE prévient
+      // dès qu'elle est prête (aucun sondage en boucle).
+      const pending = Boolean(payload.libraryPending);
+      if (pending) {
+        state.libraryWaiting = true;
+        window.TkLibrarySync?.setWaiting("media", true);
+      } else {
+        if (state.libraryWaiting) window.TkLibrarySync?.setWaiting("media", false);
+        state.libraryWaiting = false;
+      }
+
+      if (changed) {
+        // Mise à jour silencieuse : fiche ouverte et position de lecture
+        // conservées, peinture complète en une fois pour éviter tout saut.
+        if (silent && state.openItemId) updateBadge();
+        else render({ instant: silent });
+        if (silent) window.scrollTo(0, scrollY);
+      }
       if (payload.warning) showMessage(payload.warning, "warning");
       else showMessage("");
-      // La bibliothèque TikTok est lue en arrière-plan : on recharge la liste
-      // dès qu'elle est prête pour afficher les archives retrouvées.
-      if (payload.libraryPending && state.libraryFollowUps < 25) {
-        state.libraryFollowUps += 1;
-        clearTimeout(state.libraryTimer);
-        state.libraryTimer = setTimeout(() => {
-          if (state.loaded && !state.loading) load({ silent: true });
-        }, 1200);
-      } else if (!payload.libraryPending) {
-        state.libraryFollowUps = 0;
+
+      // Le flux a peut-être annoncé la fin de lecture pendant ce chargement.
+      const known = window.TkLibrarySync?.getState?.();
+      if (
+        pending &&
+        known &&
+        known.libraryPending === false &&
+        known.libraryUpdatedAt != null &&
+        String(known.libraryUpdatedAt) !== String(state.libraryUpdatedAt)
+      ) {
+        scheduleSilentReload();
       }
     } catch (err) {
-      skeletonEl.hidden = true;
-      listSection.hidden = false;
-      showMessage(`Impossible de charger les médias : ${err.message}`);
+      if (silent && state.loaded) {
+        // La liste reste à l'écran ; nouvel essai automatique à délai croissant.
+        showMessage(`Mise à jour impossible : ${err.message}. Nouvelle tentative automatique…`, "warning");
+      } else {
+        skeletonEl.hidden = true;
+        listSection.hidden = false;
+        showMessage(`Impossible de charger les médias : ${err.message}. Nouvelle tentative automatique…`);
+      }
+      state.libraryWaiting = true;
+      window.TkLibrarySync?.setWaiting("media", true);
+      window.TkLibrarySync?.markFailure?.();
     } finally {
       state.loading = false;
       refreshBtn.disabled = false;
+      if (state.reloadQueued) {
+        state.reloadQueued = false;
+        setTimeout(() => {
+          if (state.loaded && !state.loading) load({ silent: true });
+        }, 150);
+      }
     }
   }
 
@@ -431,9 +504,14 @@
 
   let listPaintToken = 0;
 
-  function paintList(rows) {
+  function paintList(rows, { instant = false } = {}) {
     const token = ++listPaintToken;
     const CHUNK = 60;
+    if (instant) {
+      // Mise à jour silencieuse : tout d'un coup, la hauteur ne bouge pas.
+      listEl.innerHTML = rows.join("");
+      return;
+    }
     listEl.innerHTML = rows.slice(0, CHUNK).join("");
     if (rows.length <= CHUNK) return;
     let index = CHUNK;
@@ -446,14 +524,14 @@
     setTimeout(paintMore, 0);
   }
 
-  function render() {
+  function render({ instant = false } = {}) {
     updateBadge();
     if (!state.loaded) return;
     if (state.openItemId && itemById(state.openItemId)) {
       renderDetail();
       return;
     }
-    renderBrowser();
+    renderBrowser({ instant });
   }
 
   function currentScopeLabel() {
@@ -626,7 +704,7 @@
       </span>`;
   }
 
-  function renderBrowser() {
+  function renderBrowser({ instant = false } = {}) {
     browser.hidden = false;
     detail.hidden = true;
     skeletonEl.hidden = true;
@@ -718,7 +796,8 @@
 
     listEl.dataset.view = state.view;
     paintList(
-      sorted.map((item) => (state.view === "grid" ? gridCardHtml(item) : rowHtml(item)))
+      sorted.map((item) => (state.view === "grid" ? gridCardHtml(item) : rowHtml(item))),
+      { instant }
     );
     if (sorted.length > 0) {
       emptyEl.hidden = true;
@@ -2325,6 +2404,22 @@
 
   // ---------- Point d'entrée ----------
 
+  // Le flux SSE prévient quand la bibliothèque TikTok est prête : on relit la
+  // liste une seule fois, silencieusement, seulement si elle a changé.
+  window.TkLibrarySync?.subscribe((info) => {
+    if (info.reason === "library") {
+      const changed =
+        state.loaded &&
+        info.libraryUpdatedAt != null &&
+        String(info.libraryUpdatedAt) !== String(state.libraryUpdatedAt ?? "");
+      if (changed || (state.libraryWaiting && !info.libraryPending)) {
+        scheduleSilentReload();
+      }
+    } else if (info.reason === "check") {
+      if (state.libraryWaiting || (info.force && state.loaded)) scheduleSilentReload();
+    }
+  });
+
   window.TkMedia = {
     init() {
       if (!state.loaded && !state.loading) load();
@@ -2337,7 +2432,12 @@
       if (Date.now() - (state.loadedAt || 0) > 10_000) load({ silent: true });
     },
     refreshIfLoaded() {
-      if (state.loaded && !state.loading) load({ silent: true });
+      if (!state.loaded) return;
+      if (state.loading) {
+        state.reloadQueued = true;
+        return;
+      }
+      load({ silent: true });
     },
   };
 })();

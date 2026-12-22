@@ -37,6 +37,11 @@
   const ACTIVE_IDLE_POLL_MS = 3000;
   const BACKGROUND_POLL_MS = 10_000;
   const BACKGROUND_ACTIVE_POLL_MS = 4000;
+  // Au repos prolongé (aucune conversion, aucun envoi) : cadence très lente.
+  // Le premier retour sur l'onglet ou un envoi réveille la cadence rapide.
+  const IDLE_SLOW_POLL_MS = 30_000;
+  const ACTIVE_IDLE_STEPS = 5;
+  let idlePolls = 0;
 
   const timeFmt = new Intl.DateTimeFormat("fr-FR", {
     hour: "2-digit",
@@ -518,13 +523,16 @@
     // Onglet en arrière-plan : aucun sondage tant que la page est cachée.
     if (document.hidden) return;
     const running = hasRunningWork();
-    const delay = state.activeTab
-      ? running
-        ? ACTIVE_POLL_MS
-        : ACTIVE_IDLE_POLL_MS
-      : running
-        ? BACKGROUND_ACTIVE_POLL_MS
-        : BACKGROUND_POLL_MS;
+    if (running) idlePolls = 0;
+    else idlePolls += 1;
+    let delay;
+    if (running) {
+      delay = state.activeTab ? ACTIVE_POLL_MS : BACKGROUND_ACTIVE_POLL_MS;
+    } else if (state.activeTab) {
+      delay = idlePolls <= ACTIVE_IDLE_STEPS ? ACTIVE_IDLE_POLL_MS : IDLE_SLOW_POLL_MS;
+    } else {
+      delay = idlePolls <= 1 ? BACKGROUND_POLL_MS : IDLE_SLOW_POLL_MS;
+    }
     pollTimer = setTimeout(() => {
       pollTimer = null;
       fetchStatus().finally(schedule);
@@ -533,6 +541,7 @@
 
   function refreshNow() {
     if (state.loading) return;
+    idlePolls = 0;
     fetchStatus();
   }
 
@@ -552,6 +561,7 @@
         pollTimer = null;
         return;
       }
+      idlePolls = 0;
       refreshNow();
       schedule();
     });
@@ -570,6 +580,7 @@
     deactivate() {
       if (!state.activeTab) return;
       state.activeTab = false;
+      idlePolls = 0;
       schedule();
     },
     refresh: refreshNow,
