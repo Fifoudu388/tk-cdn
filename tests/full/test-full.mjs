@@ -4,6 +4,7 @@
 // disparue de TikTok. TikTok et Dropbox sont simulés par mock-server.mjs.
 import crypto from "node:crypto";
 import fs from "node:fs";
+import vm from "node:vm";
 import http from "node:http";
 import path from "node:path";
 import { spawn, spawnSync } from "node:child_process";
@@ -5614,6 +5615,237 @@ try {
           /\[502, 503, 504\]\.includes\(response\.status\)/.test(playerUi),
         "Player public : cache d'URLs rempli par la bibliothèque et conservé sur disque, scan TikTok partagé en vagues, préchauffage à l'ouverture du player et manifeste borné à 6 s avec 503 réessayé"
       );
+
+      // ---------- Dashboard : rafraîchissement manuel avec liste identique ----------
+      {
+        const makeElement = () => {
+          const listeners = new Map();
+          const el = {
+            hidden: false,
+            innerHTML: "",
+            textContent: "",
+            className: "",
+            title: "",
+            value: "",
+            checked: false,
+            indeterminate: false,
+            disabled: false,
+            dataset: {},
+            style: {},
+            childElementCount: 0,
+            classList: { add() {}, remove() {}, toggle() {}, contains: () => false },
+            addEventListener(type, fn) {
+              if (!listeners.has(type)) listeners.set(type, []);
+              listeners.get(type).push(fn);
+            },
+            removeEventListener() {},
+            dispatch(type, event = {}) {
+              for (const fn of listeners.get(type) || []) {
+                fn({ target: el, preventDefault() {}, stopPropagation() {}, ...event });
+              }
+            },
+            querySelector: () => makeElement(),
+            querySelectorAll: () => [],
+            closest: () => null,
+            contains: () => false,
+            appendChild() {},
+            remove() {},
+            insertAdjacentHTML() {},
+            setAttribute() {},
+            getAttribute: () => null,
+            removeAttribute() {},
+            focus() {},
+            select() {},
+            click() {},
+            showModal() {},
+            close() {},
+            scrollIntoView() {},
+            getBoundingClientRect: () => ({ top: 0, bottom: 0, left: 0, right: 0, width: 0, height: 0 }),
+          };
+          return el;
+        };
+        const makeDashboardContext = (routes) => {
+          const elements = new Map();
+          const subscribers = [];
+          const document = {
+            hidden: false,
+            body: makeElement(),
+            documentElement: { style: { setProperty() {} } },
+            getElementById(id) {
+              if (!elements.has(id)) elements.set(id, makeElement());
+              return elements.get(id);
+            },
+            querySelector: () => makeElement(),
+            querySelectorAll: () => [],
+            createElement: () => makeElement(),
+            addEventListener() {},
+          };
+          const window = {
+            location: { origin: "http://localhost" },
+            innerWidth: 1200,
+            innerHeight: 800,
+            scrollY: 0,
+            scrollTo() {},
+            addEventListener() {},
+            confirm: () => false,
+            TkLibrarySync: {
+              subscribe(fn) {
+                subscribers.push(fn);
+              },
+              setWaiting() {},
+              markFailure() {},
+              getState: () => ({}),
+            },
+            TkToast() {},
+          };
+          const fetch = async (input) => {
+            const payload = routes[String(input)] ?? {};
+            return {
+              ok: true,
+              status: 200,
+              text: async () => JSON.stringify(payload),
+              json: async () => payload,
+            };
+          };
+          return {
+            sandbox: {
+              window,
+              document,
+              fetch,
+              localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+              navigator: {},
+              setTimeout,
+              clearTimeout,
+              requestAnimationFrame: (cb) => setTimeout(cb, 0),
+              console,
+            },
+            elements,
+            subscribers,
+          };
+        };
+        const flush = () => new Promise((resolve) => setTimeout(resolve, 30));
+        const trackPaints = (el) => {
+          let html = "";
+          const counter = { paints: 0 };
+          Object.defineProperty(el, "innerHTML", {
+            get: () => html,
+            set: (value) => {
+              html = String(value);
+              counter.paints += 1;
+            },
+          });
+          return counter;
+        };
+
+        const contentsPayload = {
+          contents: [
+            {
+              id: "c1",
+              name: "Tombé du ciel",
+              status: "done",
+              origin: "local",
+              archivable: true,
+              createdAt: 1700000000000,
+              playerUrl: "/player/c1",
+              publicPlayerUrl: "/player/c1",
+              segmentsTotal: 1,
+            },
+          ],
+          user: { username: "Rafael", role: "admin" },
+          dropboxConfigured: true,
+          libraryUpdatedAt: 1,
+        };
+        const contentsCtx = makeDashboardContext({ "/api/contents?light=1": contentsPayload });
+        vm.runInNewContext(contentsUi, contentsCtx.sandbox);
+        const contentList = contentsCtx.elements.get("contentList");
+        const contentSkeleton = contentsCtx.elements.get("contentSkeleton");
+        const contentRefresh = contentsCtx.elements.get("contentRefresh");
+        const contentPaints = trackPaints(contentList);
+        contentsCtx.sandbox.window.TkContents.init();
+        await flush();
+        check(
+          contentSkeleton.hidden === true &&
+            contentList.innerHTML.includes("Tombé du ciel") &&
+            contentPaints.paints > 0,
+          "Contenus : chargement initial affiché (cartes visibles, squelette caché)"
+        );
+        const paintsBeforeRefresh = contentPaints.paints;
+        contentRefresh.dispatch("click");
+        const skeletonShownDuringRefresh = contentSkeleton.hidden === false && contentList.innerHTML === "";
+        await flush();
+        check(
+          skeletonShownDuringRefresh &&
+            contentSkeleton.hidden === true &&
+            contentList.innerHTML.includes("Tombé du ciel") &&
+            contentPaints.paints > paintsBeforeRefresh,
+          "Contenus : rafraîchissement manuel avec réponse identique réaffiche les cartes et cache le squelette"
+        );
+        const paintsAfterRefresh = contentPaints.paints;
+        for (const fn of contentsCtx.subscribers) {
+          fn({ reason: "library", libraryUpdatedAt: 2, libraryPending: false });
+        }
+        await flush();
+        check(
+          contentSkeleton.hidden === true &&
+            contentList.innerHTML.includes("Tombé du ciel") &&
+            contentPaints.paints === paintsAfterRefresh,
+          "Contenus : mise à jour silencieuse identique ne repeint pas la liste (pas de clignotement)"
+        );
+
+        const mediaPayload = {
+          folders: [],
+          items: [
+            {
+              id: "m1",
+              name: "Film du ciel",
+              status: "done",
+              createdAt: 1700000000000,
+              folderId: null,
+              playerUrl: "/player/m1",
+              segmentsTotal: 2,
+            },
+          ],
+          user: { username: "Rafael", role: "admin" },
+          dropboxConfigured: false,
+          libraryUpdatedAt: 1,
+        };
+        const mediaCtx = makeDashboardContext({ "/api/media?light=1": mediaPayload });
+        vm.runInNewContext(mediaUi, mediaCtx.sandbox);
+        const mediaList = mediaCtx.elements.get("mediaList");
+        const mediaSkeleton = mediaCtx.elements.get("mediaSkeleton");
+        const mediaRefresh = mediaCtx.elements.get("mediaRefresh");
+        const mediaPaints = trackPaints(mediaList);
+        mediaCtx.sandbox.window.TkMedia.init();
+        await flush();
+        check(
+          mediaSkeleton.hidden === true &&
+            mediaList.innerHTML.includes("Film du ciel") &&
+            mediaPaints.paints > 0,
+          "Médias : chargement initial affiché (liste visible, squelette caché)"
+        );
+        const mediaPaintsBeforeRefresh = mediaPaints.paints;
+        mediaRefresh.dispatch("click");
+        const mediaSkeletonDuringRefresh = mediaSkeleton.hidden === false;
+        await flush();
+        check(
+          mediaSkeletonDuringRefresh &&
+            mediaSkeleton.hidden === true &&
+            mediaList.innerHTML.includes("Film du ciel") &&
+            mediaPaints.paints > mediaPaintsBeforeRefresh,
+          "Médias : rafraîchissement manuel avec réponse identique réaffiche la liste et cache le squelette"
+        );
+        const mediaPaintsAfterRefresh = mediaPaints.paints;
+        for (const fn of mediaCtx.subscribers) {
+          fn({ reason: "library", libraryUpdatedAt: 2, libraryPending: false });
+        }
+        await flush();
+        check(
+          mediaSkeleton.hidden === true &&
+            mediaList.innerHTML.includes("Film du ciel") &&
+            mediaPaints.paints === mediaPaintsAfterRefresh,
+          "Médias : mise à jour silencieuse identique ne repeint pas la liste (pas de clignotement)"
+        );
+      }
     } finally {
       await stopServer(server13);
     }

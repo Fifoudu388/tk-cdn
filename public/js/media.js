@@ -424,7 +424,9 @@
         state.libraryWaiting = false;
       }
 
-      if (changed) {
+      // Rafraîchissement manuel : le squelette a remplacé la liste, il faut
+      // donc toujours repeindre, même si rien n'a changé.
+      if (changed || !silent) {
         // Mise à jour silencieuse : fiche ouverte et position de lecture
         // conservées, peinture complète en une fois pour éviter tout saut.
         if (silent && state.openItemId) updateBadge();

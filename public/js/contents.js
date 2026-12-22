@@ -430,7 +430,9 @@
         state.libraryWaiting = false;
       }
 
-      if (changed) render();
+      // Rafraîchissement manuel : la liste a été vidée et le squelette
+      // affiché, il faut donc toujours repeindre, même si rien n'a changé.
+      if (changed || !silent) render();
       if (payload.warning) showMessage(payload.warning, "warning");
       else showMessage("");
 

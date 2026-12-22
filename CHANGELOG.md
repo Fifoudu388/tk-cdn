@@ -2,6 +2,13 @@
 
 ## Non publié — 22 décembre 2026
 
+### Dashboard : rafraîchissement manuel bloqué sur le squelette
+
+- **Cause** : dans `public/js/contents.js`, le rafraîchissement manuel (bouton « Actualiser » ou rechargement) vidait la liste et affichait le squelette, puis ne redessinait les cartes que si l'empreinte du contenu avait changé (`if (changed) render()`). Quand la réponse `/api/contents?light=1` était identique à la précédente, `render()` n'était jamais appelé : le squelette restait visible et la liste restait vide, alors que la requête répondait bien en ~100 ms. Le même défaut existait dans `public/js/media.js` (`showSkeleton()` puis `if (changed) render()`) pour le bouton « Actualiser » de l'onglet Médias.
+- **Correction** (`public/js/contents.js`, `public/js/media.js`) : un chargement non silencieux repeint toujours la liste (`if (changed || !silent) render()`), puisqu'il a vidé la liste et affiché le squelette. Les mises à jour silencieuses (SSE, retours automatiques) gardent l'empreinte et ne repeignent rien si le contenu est identique : pas de clignotement, sélection, fiche ouverte et défilement conservés.
+- **Onglets vérifiés** : `public/js/library.js`, `public/js/status.js` et `public/js/workers.js` n'utilisent pas d'empreinte avec rendu conditionnel ; ils appellent toujours `render()` et cachent le squelette après le chargement. Aucun changement nécessaire.
+- **Tests** : `tests/full/test-full.mjs` exécute désormais `contents.js` et `media.js` dans un DOM simulé et vérifie qu'un rafraîchissement manuel avec une réponse identique réaffiche les cartes et cache le squelette, qu'un chargement initial affiche la liste, et qu'une mise à jour silencieuse identique ne repeint pas la liste.
+
 ### Player public : manifeste rapide et fiable (timeout hls.js)
 
 - **Cause du timeout `manifestLoadTimeOut` (8 s)** : `GET /api/public/player/:job/master.m3u8` appelait `resolveImageUrls` pour les URLs signées de tous les segments. Le cache d'URLs n'était rempli que par les recherches ciblées (`lookupLibraryImages`), jamais par la lecture de la bibliothèque (`listLibrary`) ni conservé après un redémarrage. Après le déploiement, le cache mémoire était vide : chaque premier manifeste relisait la bibliothèque TikTok page par page, en série, depuis la page 1, jusqu'à retrouver les images du film (25 pages et 6,3 s en local avec 250 ms par page et un film ancien ; davantage en production avec des pages plus lentes, au-delà du timeout de 8 s de hls.js). Les trois tentatives de hls.js lançaient en plus trois scans concurrents. Vérifié sans effet du flux SSE ni de Cloudflare : en-têtes `no-store` normaux et réponse 403 en 0,44 s pour la même URL.
