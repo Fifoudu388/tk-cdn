@@ -5595,6 +5595,25 @@ try {
           !/statusArchiveCache|refreshStatusLibrary/.test(serverSrc),
         "Dashboard fluide : flux SSE avec battement de cœur, repli à délai croissant, pause onglet caché, un seul chargement à la fois et plus de sondage 1,2 s"
       );
+      const playerUi = fs.readFileSync(path.join(ROOT, "public", "js", "player.js"), "utf8");
+      check(
+        /URL_SCAN_CONCURRENCY = 6/.test(tiktokLib) &&
+          /url-cache\.json/.test(tiktokLib) &&
+          /prefetchImageUrls/.test(tiktokLib) &&
+          /resolveImageUrlsBounded/.test(tiktokLib) &&
+          /cacheImageUrl\(image\)/.test(tiktokLib) &&
+          /prefetchImageUrls\(remoteUris\(\)\)/.test(serverSrc) &&
+          /warmJobPlayback\(link\.job\)/.test(serverSrc) &&
+          /warmJobPlayback\(item\.job\)/.test(serverSrc) &&
+          /resolveImageUrlsBounded\(remoteUris/.test(serverSrc) &&
+          /PLAYLIST_PREPARE_WAIT_MS = 6000/.test(serverSrc) &&
+          /sendPlaylistPreparing/.test(serverSrc) &&
+          /Retry-After/.test(serverSrc) &&
+          /segmentLookupPending/.test(serverSrc) &&
+          /MANIFEST_RETRY_DELAYS_MS/.test(playerUi) &&
+          /\[502, 503, 504\]\.includes\(response\.status\)/.test(playerUi),
+        "Player public : cache d'URLs rempli par la bibliothèque et conservé sur disque, scan TikTok partagé en vagues, préchauffage à l'ouverture du player et manifeste borné à 6 s avec 503 réessayé"
+      );
     } finally {
       await stopServer(server13);
     }

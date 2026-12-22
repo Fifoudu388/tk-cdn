@@ -87,14 +87,29 @@ async function main() {
     () => null,
     (err) => err
   );
-  const manifestCheck = fetch(manifestUrl, { cache: "no-store" }).then(
-    async (response) => {
-      if (response.ok) return { ok: true };
-      const text = await response.text().catch(() => "");
-      return { ok: false, status: response.status, text };
-    },
-    () => ({ ok: false, network: true })
-  );
+  // Le serveur peut répondre 503 pendant qu'il prépare les URLs des segments
+  // (scan TikTok en arrière-plan) : on réessaie avec un délai court au lieu
+  // d'afficher une erreur ou de laisser hls.js dépasser son timeout de 8 s.
+  const MANIFEST_RETRY_DELAYS_MS = [1000, 1500, 2000, 2500, 3000, 3000, 3000, 3000, 3000, 3000];
+  const manifestCheck = (async () => {
+    let last = { ok: false, network: true };
+    for (let attempt = 0; attempt <= MANIFEST_RETRY_DELAYS_MS.length; attempt++) {
+      try {
+        const response = await fetch(manifestUrl, { cache: "no-store" });
+        if (response.ok) return { ok: true };
+        const text = await response.text().catch(() => "");
+        last = { ok: false, status: response.status, text };
+        if (![502, 503, 504].includes(response.status)) return last;
+      } catch {
+        last = { ok: false, network: true };
+      }
+      const delay = MANIFEST_RETRY_DELAYS_MS[attempt];
+      if (delay === undefined) break;
+      if (attempt === 0) overlayText.textContent = "Préparation de la vidéo…";
+      await new Promise((resolve) => setTimeout(resolve, delay));
+    }
+    return last;
+  })();
 
   const swError = await swReady;
   if (swError) {

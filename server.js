@@ -136,8 +136,10 @@ import {
   listLibrary,
   listLibraryCached,
   lookupLibraryImages,
+  prefetchImageUrls,
   refreshLibraryInBackground,
   resolveImageUrls,
+  resolveImageUrlsBounded,
   subscribeLibrary,
   uploadPng,
   webUriFromImageUrl,
@@ -763,6 +765,9 @@ app.get("/player.html", async (req, res) => {
     if (!play) {
       return sendPublicPageError(res, 403, "Impossible de créer un jeton de lecture pour cette adresse IP.");
     }
+    // Lance la résolution des URLs de segments tout de suite : le player
+    // demande le manifeste moins d'une seconde après cette page.
+    warmJobPlayback(link.job);
     try {
       const html = assets.readHtml(playerPagePath);
       if (!html) throw new Error("Page du player introuvable.");
@@ -939,6 +944,7 @@ function requireTiktok(req, res, next) {
 // restauration). Limité dans le temps pour ne pas relire TikTok à chaque essai.
 const segmentLookupAttempts = new Map();
 const segmentLookupResults = new Map();
+const segmentLookupPending = new Map();
 const SEGMENT_LOOKUP_RETRY_MS = 5000;
 const LOCAL_SEGMENT_RE = /^seg_\d{5}\.ts$/;
 
@@ -983,6 +989,13 @@ async function resolveJobSegments(job, { force = false } = {}) {
     }
     return job;
   }
+  const inflight = segmentLookupPending.get(job.id);
+  if (inflight && !force) {
+    // Une recherche est déjà en cours (player ouvert, autre tentative) : on
+    // partage son résultat au lieu d'en lancer une seconde.
+    await inflight.catch(() => {});
+    return job;
+  }
   const now = Date.now();
   const lastAttempt = segmentLookupAttempts.get(job.id) || 0;
   if (!force && now - lastAttempt < SEGMENT_LOOKUP_RETRY_MS) return job;
@@ -1001,6 +1014,7 @@ async function resolveJobSegments(job, { force = false } = {}) {
     if (!names.includes(expected)) names.push(expected);
     if (segment.fileId != null && String(segment.fileId)) fileIds.push(String(segment.fileId));
   }
+  const task = (async () => {
   try {
     const found = await lookupLibraryImages({ names, fileIds });
     let changed = false;
@@ -1065,7 +1079,32 @@ async function resolveJobSegments(job, { force = false } = {}) {
       error: err.userMessage || err.message || "erreur TikTok",
     });
   }
+  })();
+  segmentLookupPending.set(job.id, task);
+  try {
+    await task;
+  } finally {
+    if (segmentLookupPending.get(job.id) === task) segmentLookupPending.delete(job.id);
+  }
   return job;
+}
+
+// Prépare en arrière-plan les URLs signées d'un contenu dès l'ouverture du
+// player : la demande du manifeste qui suit trouve les URLs prêtes au lieu de
+// lancer un scan TikTok pendant que hls.js attend (timeout de 8 s).
+function warmJobPlayback(job) {
+  if (!job || !Array.isArray(job.segments) || job.segments.length === 0) return;
+  const entries = job.segments.filter((segment) => segment?.segment);
+  const remoteUris = () =>
+    entries
+      .filter((segment) => segment.webUri && !hasLocalSegment(job.id, segment.segment))
+      .map((segment) => segment.webUri);
+  prefetchImageUrls(remoteUris());
+  if (entries.some((segment) => !segment.webUri && !hasLocalSegment(job.id, segment.segment))) {
+    void resolveJobSegments(job)
+      .then(() => prefetchImageUrls(remoteUris()))
+      .catch(() => {});
+  }
 }
 
 // Message court et précis quand des segments n'ont aucune image exploitable :
@@ -3468,6 +3507,28 @@ function checkPublicPlayback(req, res, rawJobId) {
   return { job, jobId, token };
 }
 
+// Attente maximale du manifeste public avant de répondre 503 : reste sous le
+// timeout de 8 s de hls.js (manifestLoadTimeOut).
+const PLAYLIST_PREPARE_WAIT_MS = 6000;
+
+function waitAtMost(promise, ms) {
+  if (ms <= 0) return Promise.resolve();
+  let timer = null;
+  return Promise.race([
+    promise.catch(() => {}),
+    new Promise((resolve) => {
+      timer = setTimeout(resolve, ms);
+    }),
+  ]).finally(() => {
+    if (timer) clearTimeout(timer);
+  });
+}
+
+function sendPlaylistPreparing(res) {
+  res.setHeader("Retry-After", "2");
+  sendPublicTextError(res, 503, "Préparation de la vidéo en cours. Nouvelle tentative automatique…");
+}
+
 // Playlist publique éphémère : la clé porte le jeton de lecture éphémère
 // (jamais le jeton stable du lien de partage). Les segments pointent
 // directement sur les URLs signées et fraîches du CDN TikTok, résolues à
@@ -3488,17 +3549,34 @@ app.get("/api/public/player/:jobId/master.m3u8", async (req, res) => {
   if (entries.length === 0) {
     return sendPublicTextError(res, 404, "Vidéo introuvable ou retirée.");
   }
+  // Le player hls.js abandonne au bout de 8 s : on répond toujours avant.
+  // Si les URLs TikTok ne sont pas encore prêtes, le serveur répond 503
+  // aussitôt (le scan continue en arrière-plan) au lieu de laisser la requête
+  // bloquée jusqu'au timeout du navigateur.
+  const startedAt = Date.now();
   if (entries.some((segment) => !segment.webUri && !hasLocalSegment(jobId, segment.segment))) {
-    await resolveJobSegments(job);
+    await waitAtMost(resolveJobSegments(job), 2500);
   }
   const issue = missingSegmentIssue(job);
-  if (issue) return sendPublicTextError(res, 502, issue);
+  if (issue) {
+    if (segmentLookupPending.has(job.id)) return sendPlaylistPreparing(res);
+    return sendPublicTextError(res, 502, issue);
+  }
 
   try {
     const remoteUris = entries
       .filter((segment) => !hasLocalSegment(jobId, segment.segment))
       .map((segment) => segment.webUri);
-    const urls = remoteUris.length > 0 ? await resolveImageUrls(remoteUris) : new Map();
+    const waitMs = Math.max(0, PLAYLIST_PREPARE_WAIT_MS - (Date.now() - startedAt));
+    const resolution =
+      remoteUris.length > 0
+        ? await resolveImageUrlsBounded(remoteUris, { waitMs })
+        : { urls: new Map(), missing: [], resolving: false };
+    if (resolution.missing.length > 0) {
+      if (resolution.resolving) return sendPlaylistPreparing(res);
+      return sendPublicTextError(res, 502, "Segment indisponible.");
+    }
+    const urls = resolution.urls;
     const query = encodeURIComponent(token);
     const segmentUrls = {};
     for (const segment of entries) {
@@ -3754,6 +3832,7 @@ app.get("/partage/:token/video/:jobId", async (req, res) => {
       "Impossible de créer une session de lecture pour cette adresse IP."
     );
   }
+  warmJobPlayback(item.job);
   setPublicFolderHeaders(res);
   try {
     const html = assets.readHtml(playerPagePath);
