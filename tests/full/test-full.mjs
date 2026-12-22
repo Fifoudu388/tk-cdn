@@ -5425,6 +5425,9 @@ try {
       const runnerLib = fs.readFileSync(path.join(ROOT, "lib", "worker-runner.js"), "utf8");
       const serverSrc = fs.readFileSync(path.join(ROOT, "server.js"), "utf8");
       const assetsLib = fs.readFileSync(path.join(ROOT, "lib", "assets.js"), "utf8");
+      const coversLib = fs.readFileSync(path.join(ROOT, "lib", "covers.js"), "utf8");
+      const stateLib = fs.readFileSync(path.join(ROOT, "lib", "state.js"), "utf8");
+      const tiktokLib = fs.readFileSync(path.join(ROOT, "lib", "tiktok.js"), "utf8");
       check(
         /if \(document\.hidden\) return;/.test(statusUi) &&
           /ACTIVE_POLL_MS = 1000/.test(statusUi) &&
@@ -5459,10 +5462,20 @@ try {
       check(
         /hls\.light\.min\.js/.test(serverSrc) &&
           /fetchCoverImage/.test(serverSrc) &&
-          /COVER_CACHE_MAX_BYTES/.test(serverSrc) &&
+          /COVER_CACHE_MAX_BYTES/.test(coversLib) &&
+          /export async function fetchCoverImage/.test(coversLib) &&
           /assets\.rewriteHtml\(/.test(serverSrc) &&
           /\.woff2/.test(assetsLib),
-        "Serveur : hls.js allégé, cache mémoire des couvertures, polices et pages partagées versionnées"
+        "Serveur : hls.js allégé, cache mémoire des couvertures (module partagé), polices et pages partagées versionnées"
+      );
+      check(
+        /DELETE_BATCH_SIZE/.test(tiktokLib) &&
+          /COVER_FETCH_CONCURRENCY/.test(stateLib) &&
+          /lookupLibraryImages\(\{ webUris/.test(stateLib) &&
+          /includeSegments/.test(serverSrc) &&
+          /contentSegments/.test(serverSrc) &&
+          /scheduleStateBackup\("archive de contenu envoyée"/.test(serverSrc),
+        "Perf : suppression TikTok par lots, couvertures d'état en parallèle, listes allégées et état envoyé en arrière-plan"
       );
     } finally {
       await stopServer(server13);

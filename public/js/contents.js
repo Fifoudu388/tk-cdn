@@ -161,8 +161,8 @@
     const expanded = state.expanded.has(item.id);
     const duration = formatDuration(item.duration);
     const size = formatSize(item.size);
-    const segments = Array.isArray(item.segments) ? item.segments : [];
-    const segCount = item.segmentsTotal || segments.length || item.segmentsUploaded || 0;
+    const segments = Array.isArray(item.segments) ? item.segments : null;
+    const segCount = item.segmentsTotal || segments?.length || item.segmentsUploaded || 0;
     const missingImage = Number(item.segmentsWithoutImage) || 0;
     const canPlay = Boolean(item.playerUrl);
     const dropbox = item.dropbox && typeof item.dropbox === "object" ? item.dropbox : null;
@@ -213,16 +213,20 @@
         `<button type="button" class="btn ghost btn-sm" data-action="rename">${ICON.pencil}<span>Renommer</span></button>`
       );
     }
-    if (segments.length > 0) {
+    if (segCount > 0) {
       actions.push(
-        `<button type="button" class="btn ghost btn-sm" data-action="segments" aria-expanded="${expanded}">${ICON.chevron}<span>${expanded ? "Masquer" : "Voir"} les segments (${segments.length})</span></button>`
+        `<button type="button" class="btn ghost btn-sm" data-action="segments" aria-expanded="${expanded}">${ICON.chevron}<span>${expanded ? "Masquer" : "Voir"} les segments (${segments ? segments.length : segCount})</span></button>`
       );
     }
 
     const segmentsHtml = expanded
-      ? `<div class="content-segments">${segments
-          .map((segment) => `<span class="segment-chip">${escapeHtml(segment.name)}</span>`)
-          .join("")}</div>`
+      ? `<div class="content-segments">${
+          segments
+            ? segments
+                .map((segment) => `<span class="segment-chip">${escapeHtml(segment.name)}</span>`)
+                .join("")
+            : '<span class="muted">Chargement des segments…</span>'
+        }</div>`
       : "";
 
     const recoveredNote =
@@ -297,6 +301,26 @@
     selectAll.indeterminate = count > 0 && count < total;
   }
 
+  let listPaintToken = 0;
+
+  function paintCards(items) {
+    const token = ++listPaintToken;
+    const CHUNK = 40;
+    list.innerHTML = items.slice(0, CHUNK).map(cardHtml).join("");
+    if (items.length <= CHUNK) return;
+    let index = CHUNK;
+    const paintMore = () => {
+      if (token !== listPaintToken) return;
+      list.insertAdjacentHTML(
+        "beforeend",
+        items.slice(index, index + CHUNK).map(cardHtml).join("")
+      );
+      index += CHUNK;
+      if (index < items.length) setTimeout(paintMore, 0);
+    };
+    setTimeout(paintMore, 0);
+  }
+
   function render() {
     skeleton.hidden = true;
     const items = state.items;
@@ -306,7 +330,7 @@
 
     empty.hidden = items.length !== 0;
     toolbar.hidden = items.length === 0;
-    list.innerHTML = items.map(cardHtml).join("");
+    paintCards(items);
     updateSelectionUi();
   }
 
@@ -328,13 +352,15 @@
     showMessage("");
     empty.hidden = true;
     toolbar.hidden = true;
+    listPaintToken += 1;
     list.innerHTML = "";
     skeleton.hidden = false;
     renderSkeleton();
     refreshBtn.disabled = true;
 
     try {
-      const response = await fetch("/api/contents");
+      // Liste allégée : les segments sont chargés au clic sur « Voir les segments ».
+      const response = await fetch("/api/contents?light=1");
       const payload = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(payload.error || `Erreur HTTP ${response.status}`);
 
@@ -598,7 +624,12 @@
       if (payload.stateWarning) {
         showMessage(`Archive envoyée, mais sauvegarde d'état incomplète : ${payload.stateWarning}`, "warning");
       }
-      toast("Archive et état envoyés sur Dropbox.", "ok");
+      toast(
+        payload.stateScheduled
+          ? "Archive envoyée sur Dropbox. Sauvegarde d'état lancée en arrière-plan."
+          : "Archive et état envoyés sur Dropbox.",
+        "ok"
+      );
     } catch (err) {
       if (!item.dropbox || item.dropbox.status !== "error") {
         item.dropbox = { ...(item.dropbox || {}), status: "error", error: err.message };
@@ -705,7 +736,17 @@
     exportContents(ids, exportBtn);
   });
 
-  list.addEventListener("click", (event) => {
+  async function loadSegments(item) {
+    try {
+      const response = await fetch(`/api/contents/${encodeURIComponent(item.id)}/segments`);
+      const payload = await response.json().catch(() => ({}));
+      item.segments = response.ok && Array.isArray(payload.segments) ? payload.segments : [];
+    } catch {
+      item.segments = [];
+    }
+  }
+
+  list.addEventListener("click", async (event) => {
     const button = event.target.closest("[data-action]");
     if (!button) return;
     const card = button.closest(".content-card");
@@ -726,9 +767,17 @@
     } else if (action === "rename") {
       openRename(item);
     } else if (action === "segments") {
-      if (state.expanded.has(item.id)) state.expanded.delete(item.id);
-      else state.expanded.add(item.id);
-      render();
+      if (state.expanded.has(item.id)) {
+        state.expanded.delete(item.id);
+        render();
+      } else {
+        state.expanded.add(item.id);
+        render();
+        if (!Array.isArray(item.segments)) {
+          await loadSegments(item);
+          if (state.expanded.has(item.id)) render();
+        }
+      }
     }
   });
 

@@ -343,7 +343,8 @@
       showSkeleton();
     }
     try {
-      const response = await fetch("/api/media", { cache: "no-store" });
+      // Liste allégée : les segments sont chargés à l'ouverture de la fiche.
+      const response = await fetch("/api/media?light=1", { cache: "no-store" });
       const payload = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(payload.error || `Erreur HTTP ${response.status}`);
 
@@ -413,6 +414,23 @@
     viewListBtn.setAttribute("aria-pressed", String(state.view === "list"));
     viewGridBtn.setAttribute("aria-pressed", String(state.view === "grid"));
     if (sortSelect.value !== state.sort) sortSelect.value = state.sort;
+  }
+
+  let listPaintToken = 0;
+
+  function paintList(rows) {
+    const token = ++listPaintToken;
+    const CHUNK = 60;
+    listEl.innerHTML = rows.slice(0, CHUNK).join("");
+    if (rows.length <= CHUNK) return;
+    let index = CHUNK;
+    const paintMore = () => {
+      if (token !== listPaintToken) return;
+      listEl.insertAdjacentHTML("beforeend", rows.slice(index, index + CHUNK).join(""));
+      index += CHUNK;
+      if (index < rows.length) setTimeout(paintMore, 0);
+    };
+    setTimeout(paintMore, 0);
   }
 
   function render() {
@@ -686,9 +704,9 @@
     listCount.textContent = sorted.length > 0 ? plural(sorted.length, "média") : "";
 
     listEl.dataset.view = state.view;
-    listEl.innerHTML = sorted
-      .map((item) => (state.view === "grid" ? gridCardHtml(item) : rowHtml(item)))
-      .join("");
+    paintList(
+      sorted.map((item) => (state.view === "grid" ? gridCardHtml(item) : rowHtml(item)))
+    );
     if (sorted.length > 0) {
       emptyEl.hidden = true;
       emptyEl.innerHTML = "";
@@ -1024,9 +1042,23 @@
     render();
   }
 
-  function openDetail(itemId) {
+  async function ensureSegments(item) {
+    if (!item || Array.isArray(item.segments)) return;
+    try {
+      const response = await fetch(`/api/media/${encodeURIComponent(item.id)}/segments`);
+      const payload = await response.json().catch(() => ({}));
+      item.segments = response.ok && Array.isArray(payload.segments) ? payload.segments : [];
+    } catch {
+      item.segments = [];
+    }
+  }
+
+  async function openDetail(itemId) {
     const item = itemById(itemId);
     if (!item || item.trashedAt) return;
+    if (!Array.isArray(item.segments)) await ensureSegments(item);
+    const stillThere = itemById(itemId);
+    if (!stillThere) return;
     state.openItemId = itemId;
     state.playingItemId = null;
     state.detailTab = "info";
@@ -1888,7 +1920,8 @@
     }
   });
 
-  function openCoverDialog(item) {
+  async function openCoverDialog(item) {
+    if (!Array.isArray(item.segments)) await ensureSegments(item);
     state.coverItemId = item.id;
     coverDialogError.hidden = true;
     coverDialogError.textContent = "";

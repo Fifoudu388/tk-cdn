@@ -26,6 +26,7 @@ import {
   verifyDirectLinkToken,
 } from "./lib/auth.js";
 import { config } from "./lib/config.js";
+import { fetchCoverImage } from "./lib/covers.js";
 import {
   backupSignature,
   downloadRemoteArchive,
@@ -1116,24 +1117,57 @@ function isJobResumable(job) {
   );
 }
 
-function contentFromJob(job, libraryByJob = new Map()) {
+function contentFromJob(job, libraryByJob = new Map(), { includeSegments = true } = {}) {
   const segments = Array.isArray(job.segments) ? job.segments : [];
-  const seen = new Set();
-  const list = [];
-  for (const segment of segments) {
-    const name =
-      segment.name ||
-      (segment.segment ? `${job.id}-${String(segment.segment).replace(/\.ts$/, "")}` : null);
-    if (!name || seen.has(name)) continue;
-    seen.add(name);
-    list.push({ name });
-  }
-  for (const image of libraryByJob.get(job.id) || []) {
-    if (seen.has(image.name)) continue;
-    seen.add(image.name);
-    list.push({ name: image.name });
-  }
-  list.sort((a, b) => a.name.localeCompare(b.name));
+  const libraryImages = libraryByJob.get(job.id) || [];
+  const segmentName = (segment) =>
+    segment.name ||
+    (segment.segment ? `${job.id}-${String(segment.segment).replace(/\.ts$/, "")}` : null);
+  const buildList = () => {
+    const seen = new Set();
+    const list = [];
+    for (const segment of segments) {
+      const name = segmentName(segment);
+      if (!name || seen.has(name)) continue;
+      seen.add(name);
+      list.push({ name });
+    }
+    for (const image of libraryImages) {
+      if (seen.has(image.name)) continue;
+      seen.add(image.name);
+      list.push({ name: image.name });
+    }
+    list.sort((a, b) => a.name.localeCompare(b.name));
+    return list;
+  };
+  const list = includeSegments ? buildList() : null;
+  const countSegments = () => {
+    if (list) return list.length;
+    const seen = new Set();
+    for (const segment of segments) {
+      const name = segmentName(segment);
+      if (name) seen.add(name);
+    }
+    for (const image of libraryImages) {
+      if (image.name) seen.add(image.name);
+    }
+    return seen.size;
+  };
+  // Un seul readdirSync par contenu au lieu d'un existsSync par segment.
+  let localFiles = null;
+  const hasLocal = (file) => {
+    if (!LOCAL_SEGMENT_RE.test(String(file || ""))) return false;
+    if (!localFiles) {
+      try {
+        localFiles = UUID_RE.test(String(job.id))
+          ? new Set(fs.readdirSync(path.join(config.outputsDir, job.id)))
+          : new Set();
+      } catch {
+        localFiles = new Set();
+      }
+    }
+    return localFiles.has(file);
+  };
 
   return {
     id: job.id,
@@ -1159,17 +1193,16 @@ function contentFromJob(job, libraryByJob = new Map()) {
     status:
       job.status === "done" ? "done" : job.status === "error" ? "error" : "processing",
     error: job.error || null,
-    segmentsTotal: job.segmentsTotal || list.length || null,
-    segmentsUploaded: job.segmentsUploaded ?? list.length,
+    segmentsTotal: job.segmentsTotal || countSegments() || null,
+    segmentsUploaded: job.segmentsUploaded ?? countSegments(),
     segmentsWithoutImage: segments.filter(
-      (segment) =>
-        segment?.segment && !segment.webUri && !hasLocalSegment(job.id, segment.segment)
+      (segment) => segment?.segment && !segment.webUri && !hasLocal(segment.segment)
     ).length,
     localSegments: segments.filter(
-      (segment) => segment?.segment && hasLocalSegment(job.id, segment.segment)
+      (segment) => segment?.segment && hasLocal(segment.segment)
     ).length,
     playerUrl: job.status === "done" && job.playerUrl ? job.playerUrl : null,
-    segments: list,
+    ...(includeSegments ? { segments: list } : {}),
     incomplete: !job.name || job.duration == null,
     archivable:
       job.status === "done" &&
@@ -1204,7 +1237,7 @@ function publicDropboxState(job) {
   };
 }
 
-function contentFromLibrary(id, images) {
+function contentFromLibrary(id, images, { includeSegments = true } = {}) {
   const sorted = [...images].sort((a, b) => a.name.localeCompare(b.name));
   const first = sorted[0];
   return {
@@ -1223,7 +1256,7 @@ function contentFromLibrary(id, images) {
     segmentsTotal: sorted.length,
     segmentsUploaded: sorted.length,
     playerUrl: null,
-    segments: sorted.map((image) => ({ name: image.name })),
+    ...(includeSegments ? { segments: sorted.map((image) => ({ name: image.name })) } : {}),
     incomplete: true,
     archivable: false,
     resumable: false,
@@ -1236,7 +1269,7 @@ function contentFromLibrary(id, images) {
 // locaux ont disparu (segments nommés <uuid>-seg_xxxxx), les plus récents d'abord.
 // Les listes sont filtrées par propriétaire ; les archives orphelines
 // (anciennes images sans job.json) appartiennent à l'admin.
-async function collectContents(user) {
+async function collectContents(user, { includeSegments = true } = {}) {
   const allLocalJobs = listJobs();
   const allJobsById = new Map(allLocalJobs.map((job) => [job.id, job]));
   const localJobs = allLocalJobs.filter((job) => ownsJob(job, user));
@@ -1269,7 +1302,7 @@ async function collectContents(user) {
 
   const isAdmin = isAdminUser(user);
   const contents = localJobs.map((job) => {
-    const content = contentFromJob(job, libraryByJob);
+    const content = contentFromJob(job, libraryByJob, { includeSegments });
     // Bouton « Copier le lien m3u8 » : admin uniquement, jamais envoyé aux users.
     if (isAdmin && content.archivable) content.m3u8Direct = true;
     if (content.origin === "local" && content.status === "done" && content.playerUrl) {
@@ -1284,7 +1317,7 @@ async function collectContents(user) {
   });
   for (const [id, images] of libraryByJob) {
     if (localIds.has(id)) continue;
-    contents.push(contentFromLibrary(id, images));
+    contents.push(contentFromLibrary(id, images, { includeSegments }));
   }
   contents.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
   return {
@@ -1292,6 +1325,34 @@ async function collectContents(user) {
     warning: libraryError ? `Bibliothèque TikTok indisponible : ${libraryError}` : null,
     dropboxConfigured: config.dropboxConfigured,
     dropboxBackupIntervalMinutes: config.dropboxBackupIntervalMinutes,
+  };
+}
+
+// Liste des segments d'un contenu (chargée à la demande par l'interface :
+// les listes /api/media et /api/contents ne transportent plus les 100 noms).
+async function contentSegments(req, id) {
+  if (!UUID_RE.test(id)) {
+    return { error: [400, "Identifiant de contenu invalide."] };
+  }
+  const job = getJob(id);
+  if (job) {
+    if (!ownsJob(job, req.user)) return { error: [404, "Contenu introuvable."] };
+    return { segments: contentFromJob(job, new Map(), { includeSegments: true }).segments };
+  }
+  if (!isAdminUser(req.user)) return { error: [404, "Contenu introuvable."] };
+  let library;
+  try {
+    library = await listLibraryCached();
+  } catch (err) {
+    return { error: [502, `Impossible de vérifier la bibliothèque TikTok : ${err.message}`] };
+  }
+  const prefix = `${id}-seg_`;
+  const images = library.filter(
+    (image) => String(image.name || "").startsWith(prefix) && !isRecentlyDeleted(image)
+  );
+  if (images.length === 0) return { error: [404, "Contenu introuvable."] };
+  return {
+    segments: contentFromLibrary(id, images, { includeSegments: true }).segments,
   };
 }
 
@@ -1447,7 +1508,11 @@ function enrichMediaItem(content, entry, folders, isAdmin) {
 
 app.get("/api/media", async (req, res) => {
   try {
-    const collected = await collectContents(req.user);
+    // ?light=1 : listes sans le tableau complet des segments (chargé par
+    // /api/media/:id/segments à l'ouverture de la fiche). Contrat par défaut
+    // inchangé pour les tests et les clients existants.
+    const light = req.query.light === "1" || req.query.light === "true";
+    const collected = await collectContents(req.user, { includeSegments: !light });
     const state = getMediaState(req.user.username);
     const isAdmin = isAdminUser(req.user);
     const items = collected.contents.map((content) =>
@@ -1468,6 +1533,13 @@ app.get("/api/media", async (req, res) => {
       error: err instanceof MediaError ? err.message : err.message,
     });
   }
+});
+
+app.get("/api/media/:id/segments", async (req, res) => {
+  res.setHeader("Cache-Control", "no-store");
+  const { segments, error } = await contentSegments(req, String(req.params.id || "").toLowerCase());
+  if (error) return res.status(error[0]).json({ error: error[1] });
+  res.json({ id: req.params.id, segments });
 });
 
 app.post("/api/media/folders", express.json(), (req, res) => {
@@ -1644,57 +1716,6 @@ app.post("/api/media/:id/public-link/reset", (req, res) => {
 // La couverture n'est plus lue sur le disque local : elle est résolue à la
 // demande depuis la bibliothèque TikTok (URL CDN signée fraîche), puis servie
 // par tk-cdn. Une ancienne couverture locale est migrée une seule fois.
-// Cache mémoire des images de couverture : les octets d'une image TikTok sont
-// identiques pour un même web_uri. Les visites suivantes (autre appareil,
-// autre onglet, liste rechargée) n'attendent plus le CDN TikTok.
-const COVER_CACHE_MAX_BYTES = 32 * 1024 * 1024;
-const coverCache = new Map(); // webUri -> { bytes, type }
-const coverInflight = new Map(); // webUri -> Promise
-let coverCacheBytes = 0;
-function rememberCover(webUri, entry) {
-  const previous = coverCache.get(webUri);
-  if (previous) coverCacheBytes -= previous.bytes.length;
-  coverCache.delete(webUri);
-  coverCache.set(webUri, entry);
-  coverCacheBytes += entry.bytes.length;
-  while (coverCacheBytes > COVER_CACHE_MAX_BYTES && coverCache.size > 1) {
-    const [oldKey, oldEntry] = coverCache.entries().next().value;
-    coverCache.delete(oldKey);
-    coverCacheBytes -= oldEntry.bytes.length;
-  }
-}
-async function fetchCoverImage(webUri, { useCache = true } = {}) {
-  const cached = useCache ? coverCache.get(webUri) : null;
-  if (cached) {
-    coverCache.delete(webUri);
-    coverCache.set(webUri, cached);
-    return cached;
-  }
-  if (useCache && coverInflight.has(webUri)) return coverInflight.get(webUri);
-  const pending = (async () => {
-    const urls = await resolveImageUrls([webUri]);
-    const cdnUrl = urls.get(webUri);
-    if (!cdnUrl) throw new Error("URL TikTok absente.");
-    const upstream = await fetch(cdnUrl, { signal: AbortSignal.timeout(30_000) }).catch((err) => {
-      throw new Error(`TikTok injoignable (${err.message}).`);
-    });
-    if (!upstream.ok) {
-      throw new Error(`TikTok a répondu HTTP ${upstream.status} pour la couverture.`);
-    }
-    const bytes = Buffer.from(await upstream.arrayBuffer());
-    if (!bytes.length || bytes.length > 15 * 1024 * 1024) {
-      throw new Error("Réponse TikTok invalide pour la couverture.");
-    }
-    const entry = { bytes, type: upstream.headers.get("content-type") || "image/png" };
-    if (useCache) rememberCover(webUri, entry);
-    return entry;
-  })().finally(() => {
-    if (useCache) coverInflight.delete(webUri);
-  });
-  if (useCache) coverInflight.set(webUri, pending);
-  return pending;
-}
-
 app.get("/api/media/:id/cover", async (req, res) => {
   const access = mediaAccess(req, req.params.id);
   if (access.error) return res.status(access.error[0]).json({ error: access.error[1] });
@@ -1935,8 +1956,9 @@ function publicCover(cover) {
 
 app.get("/api/contents", async (req, res) => {
   try {
+    const light = req.query.light === "1" || req.query.light === "true";
     const { contents, warning, dropboxConfigured, dropboxBackupIntervalMinutes } =
-      await collectContents(req.user);
+      await collectContents(req.user, { includeSegments: !light });
     res.setHeader("Cache-Control", "no-store");
     res.json({
       contents,
@@ -1949,6 +1971,13 @@ app.get("/api/contents", async (req, res) => {
     console.error("[contents]", err);
     res.status(500).json({ error: err.message });
   }
+});
+
+app.get("/api/contents/:id/segments", async (req, res) => {
+  res.setHeader("Cache-Control", "no-store");
+  const { segments, error } = await contentSegments(req, String(req.params.id || "").toLowerCase());
+  if (error) return res.status(error[0]).json({ error: error[1] });
+  res.json({ id: req.params.id, segments });
 });
 
 // Lien m3u8 direct (admin seulement) : URL signée, valable 24 h, qui marche
@@ -2418,6 +2447,7 @@ async function recoverFromDropbox(owner) {
     );
   }
 
+  const pendingDownloads = [];
   for (const file of files) {
     const id = file.contentId;
     if (id && (getJob(id) || fs.existsSync(path.join(config.outputsDir, id)))) {
@@ -2432,14 +2462,37 @@ async function recoverFromDropbox(owner) {
       });
       continue;
     }
+    pendingDownloads.push(file);
+  }
 
-    let buffer;
-    try {
-      buffer = await downloadRemoteArchive(file.path);
-    } catch (err) {
-      failed.push({ id, file: file.name, error: err.userMessage || err.message });
+  // Téléchargements Dropbox par lots (3 archives en parallèle), puis import
+  // dans l'ordre des fichiers pour garder un résultat déterministe.
+  const downloadedArchives = new Map();
+  let downloadCursor = 0;
+  const downloadWorker = async () => {
+    for (;;) {
+      const index = downloadCursor++;
+      if (index >= pendingDownloads.length) return;
+      const file = pendingDownloads[index];
+      try {
+        downloadedArchives.set(file, await downloadRemoteArchive(file.path));
+      } catch (err) {
+        downloadedArchives.set(file, { error: err.userMessage || err.message });
+      }
+    }
+  };
+  await Promise.all(
+    Array.from({ length: Math.min(3, pendingDownloads.length) }, downloadWorker)
+  );
+
+  for (const file of pendingDownloads) {
+    const id = file.contentId;
+    const downloaded = downloadedArchives.get(file);
+    if (downloaded && !Buffer.isBuffer(downloaded) && downloaded.error) {
+      failed.push({ id, file: file.name, error: downloaded.error });
       continue;
     }
+    const buffer = downloaded;
 
     try {
       const result = await importBackupArchive(
@@ -2638,26 +2691,13 @@ app.post("/api/contents/:id/dropbox", async (req, res) => {
   }
   try {
     const dropbox = await sendContentToDropbox(id, { automatic: false });
-    let state = null;
-    let stateWarning = null;
-    if (isAdminUser(req.user)) {
-      try {
-        state = await sendStateToDropbox({ automatic: false });
-        if (state?.warnings?.length) stateWarning = state.warnings.join(" ");
-      } catch (err) {
-        stateWarning = err.userMessage || err.message;
-      }
-    } else {
-      // Un non-admin ne doit jamais recevoir les avertissements globaux
-      // (ils contiennent les titres des médias des autres comptes).
-      try {
-        await sendStateToDropbox({ automatic: true });
-      } catch (err) {
-        console.warn("[dropbox state]", err.userMessage || err.message);
-      }
-    }
+    // La sauvegarde d'état complète (comptes, jobs, couvertures TikTok) peut
+    // être lourde : elle part en arrière-plan, sans retenir la réponse. Les
+    // changements rapprochés sont regroupés et un état identique n'est pas
+    // renvoyé (signature). Aucun avertissement global n'est exposé au client.
+    scheduleStateBackup("archive de contenu envoyée", { delayMs: 0 });
     res.setHeader("Cache-Control", "no-store");
-    res.json({ ok: true, dropbox, state, stateWarning });
+    res.json({ ok: true, dropbox, state: null, stateWarning: null, stateScheduled: true });
   } catch (err) {
     console.error(`[dropbox ${id}]`, err.userMessage || err.message);
     res
@@ -2754,7 +2794,9 @@ app.delete("/api/contents/:id", requireTiktok, async (req, res) => {
 
   let library;
   try {
-    library = await listLibrary();
+    // Cache court (15 s) invalidé à chaque envoi/suppression : évite de relire
+    // toutes les pages TikTok avant chaque suppression.
+    library = await listLibraryCached();
   } catch (err) {
     console.error("[contents]", err);
     return res.status(502).json({
