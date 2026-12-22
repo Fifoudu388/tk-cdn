@@ -1,5 +1,16 @@
 # Journal des modifications
 
+## Non publié — 22 décembre 2026
+
+### Page d'accueil publique (landing) aux couleurs de Visionary
+
+- **Landing publique sur `/`** (`public/home.html`, `server.js`) : un visiteur sans session reçoit une vraie page d'accueil publique (fond sombre, très grosse typo blanche Sora, accent violet `#8b7cff`, tokens et polices de Visionary). Une session ouverte sur `/` reçoit toujours le Dashboard `index.html`, sans changement. Les autres pages privées sans session redirigent toujours vers `/login`, et les API, `/hls` et `/key` restent refusés (401).
+- **Contenu réel de tk-cdn, sans fausse promesse** : hero avec bouton **Se connecter** vers `/login` et visuel vivant à droite ; section **3 étapes** (conversion FFmpeg HLS + AES-128, camouflage PNG et envoi dans TikTok Business, lecture via CDN TikTok + service worker) ; section **Fonctionnalités** (HLS chiffré, PNG TikTok, file de workers FFmpeg, dossiers et médias, liens publics et partage de dossier, player public / iframe / Visionary, archives et Dropbox, suivi et reprise) ; **FAQ** en accordéon (`<details>`) ; CTA final ; énorme mot-symbole `[ tk-cdn ]` en pied de page. Aucune fonction FTP ni statistiques pays.
+- **Démo locale légère** : dépôt ou choix d'un fichier vidéo dans le navigateur ; nom, taille, résolution, durée et nombre estimé de segments (6 s par segment, comme le serveur) s'affichent sans aucun envoi. Limite de 8 Go rappelée ; format non lisible par le navigateur géré sans erreur ; exemple affiché avant le dépôt.
+- **Léger et autonome** : CSS et JS intégrés dans `home.html` (aucune image, aucun script ni feuille locale, seule la police Google Fonts est chargée), compressé en brotli/gzip par `lib/assets.js`. Aucun débordement horizontal prévu ; grilles adaptées à 1060, 960, 860, 620 et 380 px.
+- **Connexion intégrée** (`public/login.html`, `public/style.css`, `public/js/app.js`) : lien **Retour à l'accueil**, marque cliquable vers `/`, carte avec liseré et halo violet, même fond que la landing, textes alignés. Le bouton **Déconnexion** ramène à la landing publique (`/`). Le cache-busting de `style.css` reste automatique (`?v=<empreinte>` recalculée par `lib/assets.js`) dans `login.html`, `index.html`, `player.html` et les pages de partage.
+- **Tests ajoutés** (`7t` dans `tests/full/test-full.mjs`) : `/` public sans session (landing sans Dashboard, en-têtes de sécurité, `no-store`, brotli, autonome sans script externe ni image), lien retour sur `/login` et `style.css?v=`, session ouverte → Dashboard, `/login` avec session → redirection `/`, déconnexion → landing, page inconnue → `/login`, API privée → 401, `/style.css` public toujours servi.
+
 ## Non publié — 20 décembre 2026
 
 ### Restauration Dropbox : web_uri avec « / », compteur Médias, diagnostic de lecture

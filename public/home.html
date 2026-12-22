@@ -1,0 +1,1539 @@
+<!doctype html>
+<html lang="fr">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>tk-cdn — Tes vidéos, hébergées par le CDN de TikTok</title>
+    <meta
+      name="description"
+      content="tk-cdn convertit une vidéo en HLS chiffré AES-128, cache chaque segment dans un PNG et le sert depuis le CDN de TikTok. Dashboard privé, lecteur public, workers FFmpeg et sauvegarde Dropbox."
+    />
+    <meta name="robots" content="index, follow" />
+    <meta name="theme-color" content="#07080d" />
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect width='24' height='24' rx='6' fill='%238b7cff'/%3E%3Cpath d='M9 6.5v11l8.5-5.5z' fill='white'/%3E%3C/svg%3E" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Sora:wght@500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <style>
+      :root {
+        color-scheme: dark;
+        --bg: #07080d;
+        --panel: #0c0e17;
+        --surface: rgba(255, 255, 255, 0.045);
+        --surface-2: rgba(255, 255, 255, 0.07);
+        --border: rgba(255, 255, 255, 0.09);
+        --border-strong: rgba(255, 255, 255, 0.18);
+        --text: #f3f5fa;
+        --muted: #98a1b6;
+        --faint: #6b748a;
+        --accent: #8b7cff;
+        --accent-soft: #b3a8ff;
+        --accent-2: #3ddbb4;
+        --radius: 18px;
+        --font-display: "Sora", system-ui, -apple-system, "Segoe UI", sans-serif;
+        --font-body: "Inter", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+        --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      }
+
+      * {
+        box-sizing: border-box;
+      }
+
+      html {
+        scroll-behavior: smooth;
+        scroll-padding-top: 86px;
+        -webkit-text-size-adjust: 100%;
+      }
+
+      body {
+        margin: 0;
+        min-height: 100vh;
+        overflow-x: hidden;
+        background: var(--bg);
+        color: var(--text);
+        font-family: var(--font-body);
+        font-size: 16px;
+        line-height: 1.5;
+        -webkit-font-smoothing: antialiased;
+      }
+
+      body::before {
+        content: "";
+        position: fixed;
+        inset: 0;
+        z-index: -1;
+        pointer-events: none;
+        background:
+          radial-gradient(58rem 34rem at 8% -10%, rgba(139, 124, 255, 0.26), transparent 62%),
+          radial-gradient(46rem 28rem at 98% 4%, rgba(61, 219, 180, 0.1), transparent 60%),
+          radial-gradient(44rem 28rem at 50% 112%, rgba(139, 124, 255, 0.1), transparent 62%);
+      }
+
+      a {
+        color: inherit;
+      }
+
+      :focus-visible {
+        outline: 2px solid var(--accent);
+        outline-offset: 3px;
+        border-radius: 6px;
+      }
+
+      .sr-only {
+        position: absolute;
+        width: 1px;
+        height: 1px;
+        padding: 0;
+        margin: -1px;
+        overflow: hidden;
+        clip: rect(0 0 0 0);
+        white-space: nowrap;
+        border: 0;
+      }
+
+      .shell {
+        width: 100%;
+        max-width: 1200px;
+        margin: 0 auto;
+        padding: 0 1.5rem;
+      }
+
+      /* ---------- Barre de navigation ---------- */
+
+      .nav {
+        position: sticky;
+        top: 0;
+        z-index: 30;
+        background: rgba(7, 8, 13, 0.74);
+        border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+        -webkit-backdrop-filter: blur(18px);
+        backdrop-filter: blur(18px);
+      }
+
+      .nav-inner {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 1rem;
+        min-height: 68px;
+      }
+
+      .brand {
+        display: inline-flex;
+        align-items: center;
+        gap: 0.6rem;
+        text-decoration: none;
+        font-family: var(--font-display);
+        font-weight: 700;
+        font-size: 1.05rem;
+        letter-spacing: -0.02em;
+        color: var(--text);
+      }
+
+      .brand-mark {
+        width: 32px;
+        height: 32px;
+        border-radius: 10px;
+        display: grid;
+        place-items: center;
+        color: #fff;
+        background: linear-gradient(135deg, var(--accent), #4f46e5 60%, #2ec4b6);
+        box-shadow: 0 8px 24px -8px rgba(139, 124, 255, 0.7);
+        flex: none;
+      }
+
+      .brand-mark svg {
+        width: 17px;
+        height: 17px;
+      }
+
+      .brand-name span {
+        color: var(--accent-soft);
+      }
+
+      .nav-links {
+        display: flex;
+        align-items: center;
+        gap: 1.75rem;
+      }
+
+      .nav-links a {
+        color: var(--muted);
+        text-decoration: none;
+        font-size: 0.9rem;
+        font-weight: 500;
+        transition: color 0.2s;
+      }
+
+      .nav-links a:hover {
+        color: var(--text);
+      }
+
+      .nav-login {
+        display: inline-flex;
+        align-items: center;
+        gap: 0.4rem;
+        padding: 0.55rem 1rem;
+        border-radius: 999px;
+        border: 1px solid var(--border-strong);
+        background: rgba(255, 255, 255, 0.04);
+        color: var(--text);
+        text-decoration: none;
+        font-size: 0.88rem;
+        font-weight: 600;
+        white-space: nowrap;
+        transition: border-color 0.2s, background 0.2s, color 0.2s;
+      }
+
+      .nav-login:hover {
+        border-color: rgba(139, 124, 255, 0.65);
+        background: rgba(139, 124, 255, 0.14);
+      }
+
+      /* ---------- Hero ---------- */
+
+      .hero {
+        display: grid;
+        grid-template-columns: minmax(0, 1.04fr) minmax(0, 0.96fr);
+        gap: clamp(2.2rem, 5vw, 4.5rem);
+        align-items: center;
+        padding: clamp(3.4rem, 8vw, 6.2rem) 0 clamp(3.4rem, 7vw, 5.4rem);
+      }
+
+      .hero-copy {
+        min-width: 0;
+      }
+
+      .eyebrow {
+        display: inline-flex;
+        align-items: center;
+        gap: 0.5rem;
+        margin: 0 0 1.3rem;
+        padding: 0.35rem 0.75rem;
+        border-radius: 999px;
+        font-size: 0.72rem;
+        font-weight: 600;
+        letter-spacing: 0.16em;
+        text-transform: uppercase;
+        color: var(--accent-2);
+        background: rgba(61, 219, 180, 0.08);
+        border: 1px solid rgba(61, 219, 180, 0.2);
+      }
+
+      .eyebrow i {
+        width: 5px;
+        height: 5px;
+        border-radius: 999px;
+        background: currentColor;
+        opacity: 0.7;
+      }
+
+      .hero h1 {
+        margin: 0 0 1.4rem;
+        font-family: var(--font-display);
+        font-weight: 700;
+        font-size: clamp(2.7rem, 5.6vw, 4.9rem);
+        line-height: 0.98;
+        letter-spacing: -0.045em;
+        text-wrap: balance;
+      }
+
+      .hero h1 .hl {
+        color: var(--accent-soft);
+      }
+
+      .hero-lead {
+        margin: 0 0 2rem;
+        max-width: 47ch;
+        color: var(--muted);
+        font-size: clamp(1rem, 1.2vw, 1.12rem);
+        line-height: 1.65;
+      }
+
+      .hero-actions {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 0.75rem;
+        margin-bottom: 1.25rem;
+      }
+
+      .btn {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        gap: 0.5rem;
+        padding: 0.85rem 1.4rem;
+        border-radius: 12px;
+        border: 1px solid transparent;
+        font: inherit;
+        font-size: 0.95rem;
+        font-weight: 600;
+        line-height: 1.2;
+        text-decoration: none;
+        white-space: nowrap;
+        cursor: pointer;
+        transition: transform 0.18s, box-shadow 0.2s, background 0.2s, border-color 0.2s;
+      }
+
+      .btn svg {
+        width: 18px;
+        height: 18px;
+        flex: none;
+      }
+
+      .btn-primary {
+        color: #0b0a18;
+        background: linear-gradient(135deg, #b0a4ff, #7c6cff 55%, #5b8cff);
+        box-shadow: 0 14px 30px -14px rgba(124, 108, 255, 0.9);
+      }
+
+      .btn-primary:hover {
+        transform: translateY(-1px);
+        box-shadow: 0 18px 36px -14px rgba(124, 108, 255, 1);
+      }
+
+      .btn-ghost {
+        color: var(--text);
+        background: rgba(255, 255, 255, 0.05);
+        border-color: var(--border-strong);
+      }
+
+      .btn-ghost:hover {
+        border-color: rgba(139, 124, 255, 0.55);
+        background: rgba(139, 124, 255, 0.12);
+      }
+
+      .hero-note {
+        margin: 0;
+        color: var(--faint);
+        font-size: 0.82rem;
+      }
+
+      /* ---------- Démo locale ---------- */
+
+      .hero-visual {
+        min-width: 0;
+      }
+
+      .demo-stage {
+        position: relative;
+        isolation: isolate;
+      }
+
+      .demo-stage::before {
+        content: "";
+        position: absolute;
+        z-index: -1;
+        inset: 14% -5% -7% 16%;
+        border-radius: 20px;
+        background: linear-gradient(135deg, #8b7cff, #5b4be8 55%, #4f46e5);
+        box-shadow: 0 30px 80px -30px rgba(124, 108, 255, 0.75);
+      }
+
+      .demo-card {
+        position: relative;
+        padding: 1.25rem;
+        border-radius: var(--radius);
+        border: 1px solid var(--border);
+        background: linear-gradient(180deg, rgba(22, 24, 38, 0.96), rgba(12, 14, 23, 0.97));
+        box-shadow: 0 30px 70px -30px rgba(0, 0, 0, 0.9);
+        transition: border-color 0.2s, box-shadow 0.2s;
+      }
+
+      .demo-card.is-drag {
+        border-color: rgba(139, 124, 255, 0.8);
+        box-shadow: 0 0 0 3px rgba(139, 124, 255, 0.22), 0 30px 70px -30px rgba(0, 0, 0, 0.9);
+      }
+
+      .demo-head {
+        display: flex;
+        align-items: flex-start;
+        gap: 0.85rem;
+      }
+
+      .demo-icon {
+        width: 36px;
+        height: 36px;
+        border-radius: 10px;
+        display: grid;
+        place-items: center;
+        flex: none;
+        color: var(--accent-soft);
+        background: rgba(139, 124, 255, 0.14);
+        border: 1px solid rgba(139, 124, 255, 0.26);
+      }
+
+      .demo-icon svg {
+        width: 18px;
+        height: 18px;
+      }
+
+      .demo-copy {
+        flex: 1;
+        min-width: 0;
+      }
+
+      .demo-title {
+        margin: 0 0 0.25rem;
+        font-size: 0.92rem;
+        font-weight: 600;
+        line-height: 1.4;
+      }
+
+      .demo-sub {
+        margin: 0;
+        color: var(--muted);
+        font-size: 0.78rem;
+        line-height: 1.45;
+      }
+
+      .demo-choose {
+        flex: none;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        padding: 0.6rem 0.9rem;
+        border-radius: 10px;
+        border: 1px solid var(--border-strong);
+        background: rgba(255, 255, 255, 0.06);
+        color: var(--text);
+        font-size: 0.82rem;
+        font-weight: 600;
+        white-space: nowrap;
+        cursor: pointer;
+        transition: border-color 0.2s, background 0.2s;
+      }
+
+      .demo-choose:hover {
+        border-color: rgba(139, 124, 255, 0.6);
+        background: rgba(139, 124, 255, 0.14);
+      }
+
+      .demo-file {
+        display: flex;
+        align-items: center;
+        gap: 0.8rem;
+        margin-top: 1.1rem;
+        padding-top: 1.1rem;
+        border-top: 1px solid var(--border);
+      }
+
+      .demo-thumb {
+        width: 54px;
+        height: 40px;
+        border-radius: 9px;
+        display: grid;
+        place-items: center;
+        flex: none;
+        color: var(--accent-soft);
+        background:
+          radial-gradient(24px 16px at 30% 30%, rgba(139, 124, 255, 0.35), transparent 70%),
+          rgba(255, 255, 255, 0.05);
+        border: 1px solid var(--border);
+      }
+
+      .demo-thumb svg {
+        width: 20px;
+        height: 20px;
+      }
+
+      .demo-file-meta {
+        flex: 1;
+        min-width: 0;
+      }
+
+      .demo-name {
+        margin: 0;
+        font-size: 0.92rem;
+        font-weight: 600;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+
+      .demo-size {
+        margin: 0.1rem 0 0;
+        color: var(--muted);
+        font-size: 0.78rem;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+
+      .demo-badge {
+        flex: none;
+        padding: 0.2rem 0.55rem;
+        border-radius: 999px;
+        border: 1px solid rgba(139, 124, 255, 0.4);
+        background: rgba(139, 124, 255, 0.13);
+        color: var(--accent-soft);
+        font-size: 0.68rem;
+        font-weight: 600;
+        letter-spacing: 0.02em;
+      }
+
+      .demo-bars {
+        display: grid;
+        grid-template-columns: repeat(auto-fill, minmax(7px, 1fr));
+        gap: 4px;
+        align-content: start;
+        height: 42px;
+        margin-top: 1rem;
+        overflow: hidden;
+      }
+
+      .demo-bars .seg {
+        height: 7px;
+        border-radius: 2px;
+        background: linear-gradient(180deg, #c3baff, #7c6cff);
+        opacity: 0.9;
+      }
+
+      .demo-bars .seg:nth-child(5n + 2) {
+        opacity: 0.62;
+      }
+
+      .demo-bars .seg:nth-child(7n + 4) {
+        opacity: 0.78;
+      }
+
+      .demo-bars-label {
+        margin: 0.6rem 0 0;
+        color: var(--muted);
+        font-size: 0.78rem;
+      }
+
+      .demo-stats {
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 0.85rem 1rem;
+        margin: 1.1rem 0 0;
+        padding-top: 1.1rem;
+        border-top: 1px solid var(--border);
+      }
+
+      .demo-stats div {
+        min-width: 0;
+      }
+
+      .demo-stats dt {
+        color: var(--faint);
+        font-size: 0.7rem;
+        font-weight: 600;
+        letter-spacing: 0.04em;
+        text-transform: uppercase;
+      }
+
+      .demo-stats dd {
+        margin: 0.2rem 0 0;
+        font-size: 0.86rem;
+        font-weight: 600;
+        overflow-wrap: anywhere;
+      }
+
+      .demo-link {
+        margin-top: 1.1rem;
+        padding: 0.75rem 0.85rem;
+        border-radius: 12px;
+        border: 1px solid var(--border);
+        background: rgba(7, 8, 13, 0.6);
+      }
+
+      .demo-link-label {
+        display: block;
+        color: var(--faint);
+        font-size: 0.68rem;
+        font-weight: 600;
+        letter-spacing: 0.04em;
+        text-transform: uppercase;
+        margin-bottom: 0.25rem;
+      }
+
+      .demo-link code {
+        display: block;
+        font-family: var(--mono);
+        font-size: 0.76rem;
+        color: var(--accent-soft);
+        overflow-wrap: anywhere;
+      }
+
+      .demo-note {
+        margin: 0.85rem 0 0;
+        color: var(--faint);
+        font-size: 0.75rem;
+      }
+
+      .demo-note.is-warn {
+        color: #ffc46b;
+      }
+
+      /* ---------- Sections ---------- */
+
+      .section {
+        padding: clamp(3.4rem, 7vw, 5.6rem) 0;
+        border-top: 1px solid rgba(255, 255, 255, 0.06);
+      }
+
+      .section-head {
+        margin-bottom: clamp(2rem, 4vw, 3rem);
+      }
+
+      .section-kicker {
+        margin: 0 0 0.8rem;
+        color: var(--accent-soft);
+        font-family: var(--font-display);
+        font-size: 0.76rem;
+        font-weight: 600;
+        letter-spacing: 0.18em;
+        text-transform: uppercase;
+      }
+
+      .section-head h2 {
+        margin: 0 0 0.9rem;
+        font-family: var(--font-display);
+        font-weight: 700;
+        font-size: clamp(2rem, 4vw, 3.3rem);
+        line-height: 1.04;
+        letter-spacing: -0.04em;
+        text-wrap: balance;
+      }
+
+      .section-head p {
+        margin: 0;
+        max-width: 58ch;
+        color: var(--muted);
+        font-size: 1rem;
+        line-height: 1.65;
+      }
+
+      /* ---------- 3 étapes ---------- */
+
+      .steps {
+        display: grid;
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+        gap: 1rem;
+        counter-reset: step;
+      }
+
+      .step {
+        position: relative;
+        display: flex;
+        flex-direction: column;
+        gap: 0.7rem;
+        padding: 1.6rem;
+        border-radius: var(--radius);
+        border: 1px solid var(--border);
+        background:
+          radial-gradient(18rem 9rem at 0% 0%, rgba(139, 124, 255, 0.12), transparent 70%),
+          linear-gradient(180deg, rgba(255, 255, 255, 0.045), rgba(255, 255, 255, 0.018));
+      }
+
+      .step-num {
+        font-family: var(--font-display);
+        font-size: 0.8rem;
+        font-weight: 600;
+        letter-spacing: 0.16em;
+        color: var(--accent-soft);
+      }
+
+      .step h3 {
+        margin: 0;
+        font-family: var(--font-display);
+        font-size: 1.22rem;
+        font-weight: 600;
+        letter-spacing: -0.02em;
+      }
+
+      .step p {
+        margin: 0;
+        color: var(--muted);
+        font-size: 0.92rem;
+        line-height: 1.65;
+      }
+
+      .step code,
+      .faq-item code {
+        font-family: var(--mono);
+        font-size: 0.85em;
+        color: var(--accent-soft);
+        background: rgba(139, 124, 255, 0.1);
+        padding: 0.1rem 0.35rem;
+        border-radius: 6px;
+      }
+
+      /* ---------- Fonctionnalités ---------- */
+
+      .features {
+        display: grid;
+        grid-template-columns: repeat(4, minmax(0, 1fr));
+        gap: 1rem;
+      }
+
+      .feature {
+        display: flex;
+        flex-direction: column;
+        gap: 0.75rem;
+        padding: 1.4rem;
+        border-radius: var(--radius);
+        border: 1px solid var(--border);
+        background: linear-gradient(180deg, rgba(255, 255, 255, 0.042), rgba(255, 255, 255, 0.018));
+        transition: border-color 0.2s, transform 0.2s;
+      }
+
+      .feature:hover {
+        border-color: rgba(139, 124, 255, 0.38);
+        transform: translateY(-2px);
+      }
+
+      .feature-icon {
+        width: 38px;
+        height: 38px;
+        border-radius: 11px;
+        display: grid;
+        place-items: center;
+        color: var(--accent-soft);
+        background: rgba(139, 124, 255, 0.12);
+        border: 1px solid rgba(139, 124, 255, 0.24);
+      }
+
+      .feature-icon svg {
+        width: 19px;
+        height: 19px;
+      }
+
+      .feature h3 {
+        margin: 0;
+        font-family: var(--font-display);
+        font-size: 1.02rem;
+        font-weight: 600;
+        letter-spacing: -0.015em;
+      }
+
+      .feature p {
+        margin: 0;
+        color: var(--muted);
+        font-size: 0.88rem;
+        line-height: 1.6;
+      }
+
+      /* ---------- FAQ ---------- */
+
+      .faq-grid {
+        display: grid;
+        grid-template-columns: minmax(0, 0.8fr) minmax(0, 1.2fr);
+        gap: clamp(1.5rem, 4vw, 4rem);
+        align-items: start;
+      }
+
+      .faq-list {
+        display: flex;
+        flex-direction: column;
+        gap: 0.65rem;
+      }
+
+      .faq-item {
+        border-radius: 14px;
+        border: 1px solid var(--border);
+        background: linear-gradient(180deg, rgba(255, 255, 255, 0.04), rgba(255, 255, 255, 0.016));
+        overflow: hidden;
+      }
+
+      .faq-item summary {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 1rem;
+        padding: 1.05rem 1.2rem;
+        list-style: none;
+        cursor: pointer;
+        font-family: var(--font-display);
+        font-size: 0.98rem;
+        font-weight: 600;
+        letter-spacing: -0.01em;
+      }
+
+      .faq-item summary::-webkit-details-marker {
+        display: none;
+      }
+
+      .faq-icon {
+        flex: none;
+        width: 24px;
+        height: 24px;
+        border-radius: 8px;
+        display: grid;
+        place-items: center;
+        color: var(--accent-soft);
+        background: rgba(139, 124, 255, 0.12);
+        font-family: var(--font-body);
+        font-size: 1rem;
+        line-height: 1;
+        transition: transform 0.2s;
+      }
+
+      .faq-item[open] .faq-icon {
+        transform: rotate(45deg);
+      }
+
+      .faq-item[open] summary {
+        color: var(--accent-soft);
+      }
+
+      .faq-body {
+        padding: 0 1.2rem 1.15rem;
+        color: var(--muted);
+        font-size: 0.9rem;
+        line-height: 1.65;
+      }
+
+      .faq-body p {
+        margin: 0;
+      }
+
+      /* ---------- CTA final ---------- */
+
+      .cta-panel {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 1.5rem 2.5rem;
+        flex-wrap: wrap;
+        padding: clamp(1.6rem, 4vw, 2.8rem);
+        border-radius: 24px;
+        border: 1px solid rgba(139, 124, 255, 0.3);
+        background:
+          radial-gradient(34rem 18rem at 8% 0%, rgba(139, 124, 255, 0.22), transparent 68%),
+          linear-gradient(180deg, rgba(255, 255, 255, 0.05), rgba(255, 255, 255, 0.02));
+      }
+
+      .cta-panel h2 {
+        margin: 0 0 0.6rem;
+        font-family: var(--font-display);
+        font-weight: 700;
+        font-size: clamp(1.7rem, 3.4vw, 2.6rem);
+        line-height: 1.06;
+        letter-spacing: -0.035em;
+        text-wrap: balance;
+      }
+
+      .cta-panel p {
+        margin: 0;
+        color: var(--muted);
+        font-size: 0.95rem;
+        max-width: 52ch;
+      }
+
+      .cta-actions {
+        display: flex;
+        flex-direction: column;
+        align-items: flex-start;
+        gap: 0.6rem;
+      }
+
+      .cta-small {
+        color: var(--faint);
+        font-size: 0.78rem;
+      }
+
+      /* ---------- Pied de page ---------- */
+
+      .foot {
+        padding: clamp(2.6rem, 5vw, 4rem) 0 1.6rem;
+        border-top: 1px solid rgba(255, 255, 255, 0.06);
+        overflow: hidden;
+      }
+
+      .wordmark {
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        gap: clamp(0.35rem, 1.8vw, 1.6rem);
+        margin: 0 0 clamp(1.6rem, 4vw, 2.8rem);
+        font-family: var(--font-display);
+        font-weight: 700;
+        font-size: clamp(2.7rem, 15.5vw, 13.5rem);
+        line-height: 0.86;
+        letter-spacing: -0.06em;
+        white-space: nowrap;
+        user-select: none;
+      }
+
+      .wordmark .bracket {
+        color: var(--accent);
+        font-weight: 600;
+        font-size: 0.82em;
+      }
+
+      .foot-inner {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 0.8rem 1.5rem;
+        flex-wrap: wrap;
+        padding-top: 1.2rem;
+        border-top: 1px solid rgba(255, 255, 255, 0.06);
+      }
+
+      .foot-note,
+      .foot-copy {
+        margin: 0;
+        color: var(--faint);
+        font-size: 0.78rem;
+      }
+
+      .foot-links {
+        display: flex;
+        align-items: center;
+        gap: 1.1rem;
+        flex-wrap: wrap;
+      }
+
+      .foot-links a {
+        color: var(--muted);
+        text-decoration: none;
+        font-size: 0.82rem;
+        transition: color 0.2s;
+      }
+
+      .foot-links a:hover {
+        color: var(--text);
+      }
+
+      /* ---------- Responsive ---------- */
+
+      @media (max-width: 1060px) {
+        .features {
+          grid-template-columns: repeat(2, minmax(0, 1fr));
+        }
+      }
+
+      @media (max-width: 960px) {
+        .hero {
+          grid-template-columns: minmax(0, 1fr);
+          padding-top: clamp(2.6rem, 7vw, 4rem);
+        }
+
+        .hero-copy {
+          max-width: 640px;
+        }
+
+        .hero-visual {
+          max-width: 620px;
+          width: 100%;
+        }
+
+        .demo-stage::before {
+          inset: 14% -3% -6% 16%;
+        }
+
+        .faq-grid {
+          grid-template-columns: minmax(0, 1fr);
+        }
+      }
+
+      @media (max-width: 860px) {
+        .nav-links {
+          display: none;
+        }
+
+        .steps {
+          grid-template-columns: minmax(0, 1fr);
+        }
+      }
+
+      @media (max-width: 620px) {
+        .shell {
+          padding: 0 1.1rem;
+        }
+
+        .nav-inner {
+          min-height: 62px;
+        }
+
+        .hero {
+          gap: 2.4rem;
+          padding-bottom: 3.2rem;
+        }
+
+        .hero-actions .btn {
+          flex: 1 1 auto;
+        }
+
+        .features {
+          grid-template-columns: minmax(0, 1fr);
+        }
+
+        .demo-card {
+          padding: 1rem;
+        }
+
+        .demo-head {
+          flex-wrap: wrap;
+        }
+
+        .demo-choose {
+          width: 100%;
+        }
+
+        .demo-stage::before {
+          inset: 12% -2% -4% 12%;
+        }
+
+        .cta-actions {
+          width: 100%;
+        }
+
+        .cta-actions .btn {
+          width: 100%;
+        }
+
+        .foot-inner {
+          flex-direction: column;
+          align-items: flex-start;
+        }
+      }
+
+      @media (max-width: 380px) {
+        .hero h1 {
+          font-size: 2.3rem;
+        }
+
+        .demo-stats {
+          grid-template-columns: minmax(0, 1fr);
+        }
+      }
+
+      @media (prefers-reduced-motion: reduce) {
+        *,
+        *::before,
+        *::after {
+          animation-duration: 0.01ms !important;
+          animation-iteration-count: 1 !important;
+          transition-duration: 0.01ms !important;
+          scroll-behavior: auto !important;
+        }
+      }
+    </style>
+  </head>
+  <body class="home-page">
+    <header class="nav">
+      <div class="shell nav-inner">
+        <a class="brand" href="#accueil" aria-label="tk-cdn, accueil">
+          <span class="brand-mark" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="currentColor"><path d="M8 5.2v13.6a.6.6 0 0 0 .92.5l10.6-6.8a.6.6 0 0 0 0-1L8.92 4.7A.6.6 0 0 0 8 5.2Z" /></svg>
+          </span>
+          <span class="brand-name">tk<span>·</span>cdn</span>
+        </a>
+        <nav class="nav-links" aria-label="Navigation principale">
+          <a href="#fonctionnalites">Fonctionnalités</a>
+          <a href="#etapes">Comment ça marche</a>
+          <a href="#faq">FAQ</a>
+        </nav>
+        <a class="nav-login" href="/login">Se connecter</a>
+      </div>
+    </header>
+
+    <main id="accueil">
+      <section class="shell hero" aria-labelledby="heroTitle">
+        <div class="hero-copy">
+          <p class="eyebrow">HLS <i></i> AES-128 <i></i> PNG</p>
+          <h1 id="heroTitle">Tes vidéos, hébergées par le <span class="hl">CDN de TikTok</span>.</h1>
+          <p class="hero-lead">
+            tk-cdn convertit une vidéo en HLS chiffré, cache chaque segment dans les pixels d'un
+            PNG et l'envoie dans ta bibliothèque TikTok Business. Le lecteur les récupère
+            directement sur le CDN de TikTok.
+          </p>
+          <div class="hero-actions">
+            <a class="btn btn-primary" href="/login">
+              <span>Se connecter</span>
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14m0 0-5-5m5 5-5 5" /></svg>
+            </a>
+            <a class="btn btn-ghost" href="#etapes">Comment ça marche</a>
+          </div>
+          <p class="hero-note">Accès privé · Démo éducative · Aucun flux vidéo ne passe par le serveur en lecture publique.</p>
+        </div>
+
+        <div class="hero-visual">
+          <div class="demo-stage">
+            <div class="demo-card" id="demoCard">
+              <div class="demo-head">
+                <span class="demo-icon" aria-hidden="true">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 16V4m0 0 4 4m-4-4L8 8M4 16v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2" /></svg>
+                </span>
+                <div class="demo-copy">
+                  <p class="demo-title">Dépose une vidéo ici pour voir ce que tk-cdn en fait.</p>
+                  <p class="demo-sub">Rien n'est envoyé : tout se calcule dans ton navigateur.</p>
+                </div>
+                <label class="demo-choose" for="demoFile">Choisir une vidéo</label>
+                <input
+                  id="demoFile"
+                  class="sr-only"
+                  type="file"
+                  accept="video/*,.mkv,.mov,.webm,.avi,.ts,.m4v"
+                  aria-label="Choisir une vidéo à analyser localement"
+                />
+              </div>
+
+              <div class="demo-file">
+                <span class="demo-thumb" aria-hidden="true">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2.5" /><path d="M7 4v16M17 4v16M3 9h4M3 15h4M17 9h4M17 15h4" /></svg>
+                </span>
+                <div class="demo-file-meta">
+                  <p class="demo-name" id="demoName">exemple-ile.mp4</p>
+                  <p class="demo-size" id="demoSize">Exemple · 1,8 Go · 42:00</p>
+                </div>
+                <span class="demo-badge" id="demoBadge">Exemple</span>
+              </div>
+
+              <div class="demo-bars" id="demoBars" aria-hidden="true"></div>
+              <p class="demo-bars-label" id="demoSegments">420 segments estimés · 6 s chacun</p>
+
+              <dl class="demo-stats">
+                <div>
+                  <dt>Résolution</dt>
+                  <dd id="demoRes">1920 × 1080</dd>
+                </div>
+                <div>
+                  <dt>Durée</dt>
+                  <dd id="demoDur">42:00</dd>
+                </div>
+                <div>
+                  <dt>Chiffrement</dt>
+                  <dd>AES-128 · clé aléatoire</dd>
+                </div>
+                <div>
+                  <dt>Sortie</dt>
+                  <dd>HLS · segments .ts</dd>
+                </div>
+              </dl>
+
+              <div class="demo-link">
+                <span class="demo-link-label">Lien de lecture public</span>
+                <code id="demoLink">/player.html?job=…&amp;t=…</code>
+              </div>
+              <p class="demo-note" id="demoNote" role="status" aria-live="polite">
+                Estimation locale — aucune donnée n'est envoyée.
+              </p>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="section" id="etapes" aria-labelledby="etapesTitle">
+        <div class="shell">
+          <div class="section-head">
+            <p class="section-kicker">Comment ça marche</p>
+            <h2 id="etapesTitle">Trois étapes, aucun serveur vidéo.</h2>
+            <p>
+              Le serveur garde les comptes, les médias et les petites fichiers de lecture. Les
+              images et les segments vivent sur TikTok.
+            </p>
+          </div>
+          <div class="steps">
+            <article class="step">
+              <span class="step-num">01</span>
+              <h3>Conversion</h3>
+              <p>
+                FFmpeg réencode la vidéo en H.264 + AAC, la découpe en segments de quelques
+                secondes et chiffre chaque segment en AES-128 avec une clé aléatoire.
+              </p>
+            </article>
+            <article class="step">
+              <span class="step-num">02</span>
+              <h3>Camouflage et envoi</h3>
+              <p>
+                Chaque segment est écrit dans les pixels d'un PNG, puis envoyé dans la
+                bibliothèque Images de ton compte TikTok Business. Le serveur ne garde qu'un ou
+                deux segments locaux à la fois.
+              </p>
+            </article>
+            <article class="step">
+              <span class="step-num">03</span>
+              <h3>Lecture</h3>
+              <p>
+                Le lecteur public demande la playlist et la clé à tk-cdn, puis télécharge les PNG
+                directement sur le CDN de TikTok. Un service worker extrait le segment et hls.js
+                le déchiffre.
+              </p>
+            </article>
+          </div>
+        </div>
+      </section>
+
+      <section class="section" id="fonctionnalites" aria-labelledby="fonctionnalitesTitle">
+        <div class="shell">
+          <div class="section-head">
+            <p class="section-kicker">Fonctionnalités</p>
+            <h2 id="fonctionnalitesTitle">Tout ce que fait tk-cdn.</h2>
+            <p>
+              Un dashboard privé pour convertir, ranger et partager tes vidéos. Voici ce qui est
+              déjà en place, sans promesse en plus.
+            </p>
+          </div>
+          <div class="features">
+            <article class="feature">
+              <span class="feature-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="10.5" width="14" height="9.5" rx="2.5" /><path d="M8.5 10.5V8a3.5 3.5 0 0 1 7 0v2.5" /></svg>
+              </span>
+              <h3>HLS chiffré AES-128</h3>
+              <p>Chaque vidéo devient un flux HLS découpé en segments chiffrés avec une clé aléatoire.</p>
+            </article>
+            <article class="feature">
+              <span class="feature-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2.5" /><circle cx="8.5" cy="9.5" r="1.5" /><path d="m21 15-5-5-9 9" /></svg>
+              </span>
+              <h3>Segments cachés dans des PNG</h3>
+              <p>Les segments sont stockés dans les pixels d'images de ton compte TikTok Business, sur le CDN de TikTok.</p>
+            </article>
+            <article class="feature">
+              <span class="feature-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="6.5" rx="2" /><rect x="3" y="13.5" width="18" height="6.5" rx="2" /><path d="M7 7.25h.01M7 16.75h.01" /></svg>
+              </span>
+              <h3>File de workers FFmpeg</h3>
+              <p>Le serveur central garde l'état. Un ou plusieurs workers lancent FFmpeg en parallèle et envoient les segments.</p>
+            </article>
+            <article class="feature">
+              <span class="feature-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 7.5a2 2 0 0 1 2-2h4l2 2h7a2 2 0 0 1 2 2v7.5a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2V7.5Z" /></svg>
+              </span>
+              <h3>Dossiers et médias</h3>
+              <p>Range les vidéos dans des dossiers et sous-dossiers, avec titres, descriptions, couvertures et corbeille.</p>
+            </article>
+            <article class="feature">
+              <span class="feature-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M10 13a5 5 0 0 0 7.07 0l2.12-2.12a5 5 0 0 0-7.07-7.07L11 4.93M14 11a5 5 0 0 0-7.07 0L4.81 13.12a5 5 0 0 0 7.07 7.07L13 19.07" /></svg>
+              </span>
+              <h3>Liens publics et partage de dossier</h3>
+              <p>Partage une vidéo ou un dossier en lecture seule, sans compte. Chaque lecture utilise un jeton temporaire lié à l'adresse IP (4 h).</p>
+            </article>
+            <article class="feature">
+              <span class="feature-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M8 5.2v13.6a.6.6 0 0 0 .92.5l10.6-6.8a.6.6 0 0 0 0-1L8.92 4.7A.6.6 0 0 0 8 5.2Z" /></svg>
+              </span>
+              <h3>Player public, iframe et Visionary</h3>
+              <p>Le lecteur hls.js s'ouvre en plein écran, dans l'iframe du dashboard ou depuis Visionary, sur mobile comme sur PC.</p>
+            </article>
+            <article class="feature">
+              <span class="feature-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h16v11a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V7Zm0 0 8 6 8-6" /><path d="M9 3.5h6" /></svg>
+              </span>
+              <h3>Archives et sauvegarde Dropbox</h3>
+              <p>Un ZIP par contenu (playlist, clé, liste des segments) et une sauvegarde complète de l'état sur Dropbox, avec restauration.</p>
+            </article>
+            <article class="feature">
+              <span class="feature-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12h4l2.5-7 4 14 2.5-7H21" /></svg>
+              </span>
+              <h3>Suivi en direct et reprise</h3>
+              <p>Suis chaque conversion en temps réel, par fichier ou par lien. Un contenu en échec peut reprendre ses segments restants.</p>
+            </article>
+          </div>
+        </div>
+      </section>
+
+      <section class="section" id="faq" aria-labelledby="faqTitle">
+        <div class="shell faq-grid">
+          <div class="section-head">
+            <p class="section-kicker">FAQ</p>
+            <h2 id="faqTitle">Questions fréquentes.</h2>
+            <p>Les réponses courtes sur le stockage, la lecture et le partage.</p>
+          </div>
+          <div class="faq-list">
+            <details class="faq-item">
+              <summary>
+                <span>Où sont stockées mes vidéos ?</span>
+                <span class="faq-icon" aria-hidden="true">+</span>
+              </summary>
+              <div class="faq-body">
+                <p>
+                  Les segments sont cachés dans des PNG rangés dans la bibliothèque Images de ton
+                  compte TikTok Business. Le serveur garde seulement la playlist
+                  (<code>master.m3u8</code>), la clé AES (<code>enc.key</code>) et la fiche du
+                  contenu (<code>job.json</code>). Les archives Dropbox sont de petits ZIP sans
+                  les segments.
+                </p>
+              </div>
+            </details>
+            <details class="faq-item">
+              <summary>
+                <span>Le flux vidéo passe-t-il par tk-cdn ?</span>
+                <span class="faq-icon" aria-hidden="true">+</span>
+              </summary>
+              <div class="faq-body">
+                <p>
+                  Non en lecture publique. Le navigateur télécharge les PNG directement depuis le
+                  CDN de TikTok, puis le service worker extrait le segment et hls.js le déchiffre.
+                  Seuls la playlist et la clé de 16 octets passent par tk-cdn. Exception : le lien
+                  <code>m3u8</code> direct admin et les segments locaux restaurés.
+                </p>
+              </div>
+            </details>
+            <details class="faq-item">
+              <summary>
+                <span>Comment partager une vidéo sans compte ?</span>
+                <span class="faq-icon" aria-hidden="true">+</span>
+              </summary>
+              <div class="faq-body">
+                <p>
+                  Chaque média prêt a un lien public stable
+                  (<code>/player.html?job=…&amp;t=…</code>). Un dossier peut aussi être partagé
+                  en lecture seule avec un lien <code>/partage/&lt;jeton&gt;</code>. Le
+                  propriétaire peut réinitialiser ou désactiver le lien à tout moment.
+                </p>
+              </div>
+            </details>
+            <details class="faq-item">
+              <summary>
+                <span>Que se passe-t-il si une image TikTok manque ?</span>
+                <span class="faq-icon" aria-hidden="true">+</span>
+              </summary>
+              <div class="faq-body">
+                <p>
+                  Le segment correspondant n'est plus lisible et la vidéo ne peut pas être lue en
+                  entier. tk-cdn indique combien de segments manquent et pourquoi. Une archive
+                  Dropbox restaure la playlist et la clé, mais pas les images supprimées de TikTok.
+                </p>
+              </div>
+            </details>
+            <details class="faq-item">
+              <summary>
+                <span>Quelles ressources faut-il pour le dashboard ?</span>
+                <span class="faq-icon" aria-hidden="true">+</span>
+              </summary>
+              <div class="faq-body">
+                <p>
+                  Le dashboard reste léger : il tourne sur un petit serveur (512 Mo de RAM, 1 Go
+                  de disque dans notre cas). Le serveur ne garde qu'un ou deux segments locaux
+                  pendant une conversion et délègue FFmpeg aux workers.
+                </p>
+              </div>
+            </details>
+            <details class="faq-item">
+              <summary>
+                <span>Qui peut accéder au dashboard ?</span>
+                <span class="faq-icon" aria-hidden="true">+</span>
+              </summary>
+              <div class="faq-body">
+                <p>
+                  L'accès est privé : il faut un identifiant et un mot de passe. L'inscription
+                  publique est fermée. Les liens de lecture publics et les dossiers partagés
+                  restent accessibles sans compte, en lecture seule.
+                </p>
+              </div>
+            </details>
+          </div>
+        </div>
+      </section>
+
+      <section class="section" id="contact" aria-labelledby="ctaTitle">
+        <div class="shell">
+          <div class="cta-panel">
+            <div>
+              <h2 id="ctaTitle">Prêt à convertir ta première vidéo ?</h2>
+              <p>
+                Dépose un fichier ou un lien, suis la conversion, puis partage le lien de lecture
+                ou le dossier.
+              </p>
+            </div>
+            <div class="cta-actions">
+              <a class="btn btn-primary" href="/login">
+                <span>Se connecter</span>
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14m0 0-5-5m5 5-5 5" /></svg>
+              </a>
+              <span class="cta-small">Accès privé · Démo éducative</span>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <footer class="foot">
+      <div class="shell">
+        <div class="wordmark" aria-hidden="true">
+          <span class="bracket">[</span><span>tk-cdn</span><span class="bracket">]</span>
+        </div>
+        <div class="foot-inner">
+          <p class="foot-note">
+            Démo éducative · les images sont stockées sur ton compte TikTok Business.
+          </p>
+          <nav class="foot-links" aria-label="Liens de pied de page">
+            <a href="#fonctionnalites">Fonctionnalités</a>
+            <a href="#etapes">Comment ça marche</a>
+            <a href="#faq">FAQ</a>
+            <a href="/login">Se connecter</a>
+          </nav>
+          <p class="foot-copy">© 2026 tk-cdn</p>
+        </div>
+      </div>
+    </footer>
+
+    <script>
+      (() => {
+        const card = document.getElementById("demoCard");
+        const input = document.getElementById("demoFile");
+        const bars = document.getElementById("demoBars");
+        const nameEl = document.getElementById("demoName");
+        const sizeEl = document.getElementById("demoSize");
+        const badgeEl = document.getElementById("demoBadge");
+        const resEl = document.getElementById("demoRes");
+        const durEl = document.getElementById("demoDur");
+        const segEl = document.getElementById("demoSegments");
+        const noteEl = document.getElementById("demoNote");
+        if (!card || !input || !bars) return;
+
+        const SEG_SECONDS = 6;
+        const MAX_BYTES = 8 * 1024 * 1024 * 1024;
+
+        function renderBars(count) {
+          const shown = Math.max(1, Math.min(count || 1, 72));
+          const frag = document.createDocumentFragment();
+          for (let i = 0; i < shown; i += 1) {
+            const seg = document.createElement("span");
+            seg.className = "seg";
+            frag.appendChild(seg);
+          }
+          bars.replaceChildren(frag);
+        }
+
+        function formatSize(bytes) {
+          if (!Number.isFinite(bytes) || bytes <= 0) return "Taille inconnue";
+          const units = ["o", "Ko", "Mo", "Go"];
+          let value = bytes;
+          let unit = 0;
+          while (value >= 1024 && unit < units.length - 1) {
+            value /= 1024;
+            unit += 1;
+          }
+          const digits = value >= 100 || unit === 0 ? 0 : 1;
+          return `${value.toFixed(digits).replace(".", ",")} ${units[unit]}`;
+        }
+
+        function formatDuration(seconds) {
+          const total = Math.round(seconds);
+          const h = Math.floor(total / 3600);
+          const m = Math.floor((total % 3600) / 60);
+          const s = total % 60;
+          const ss = String(s).padStart(2, "0");
+          return h > 0 ? `${h}:${String(m).padStart(2, "0")}:${ss}` : `${m}:${ss}`;
+        }
+
+        function setNote(text, warn) {
+          noteEl.textContent = text;
+          noteEl.classList.toggle("is-warn", Boolean(warn));
+        }
+
+        function resetToExample() {
+          nameEl.textContent = "exemple-ile.mp4";
+          sizeEl.textContent = "Exemple · 1,8 Go · 42:00";
+          badgeEl.textContent = "Exemple";
+          resEl.textContent = "1920 × 1080";
+          durEl.textContent = "42:00";
+          segEl.textContent = "420 segments estimés · 6 s chacun";
+          renderBars(64);
+          setNote("Estimation locale — aucune donnée n'est envoyée.", false);
+        }
+
+        function inspect(file) {
+          if (!file) return;
+          if (file.size > MAX_BYTES) {
+            setNote("Ce fichier dépasse la limite de 8 Go du serveur.", true);
+            return;
+          }
+          nameEl.textContent = file.name || "vidéo";
+          sizeEl.textContent = `${formatSize(file.size)} · analyse locale`;
+          badgeEl.textContent = "Aperçu local";
+          resEl.textContent = "Analyse…";
+          durEl.textContent = "Analyse…";
+          segEl.textContent = "Lecture des métadonnées de la vidéo…";
+          renderBars(36);
+          setNote("Lecture locale du fichier — rien n'est envoyé.", false);
+
+          const url = URL.createObjectURL(file);
+          const probe = document.createElement("video");
+          probe.preload = "metadata";
+          probe.muted = true;
+          probe.playsInline = true;
+          let settled = false;
+
+          const finish = (ok) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            probe.removeAttribute("src");
+            URL.revokeObjectURL(url);
+            if (ok) {
+              setNote("Estimation locale — rien n'est envoyé. La conversion réelle utilise FFmpeg.", false);
+            } else {
+              setNote("Métadonnées illisibles dans ce navigateur. La conversion réelle utilise FFmpeg.", false);
+            }
+          };
+
+          const timer = setTimeout(() => {
+            if (settled) return;
+            resEl.textContent = "Inconnue";
+            durEl.textContent = "Inconnue";
+            segEl.textContent = "Segments estimés après conversion";
+            finish(false);
+          }, 4000);
+
+          probe.addEventListener("loadedmetadata", () => {
+            const duration = Number.isFinite(probe.duration) ? probe.duration : 0;
+            if (probe.videoWidth && probe.videoHeight) {
+              resEl.textContent = `${probe.videoWidth} × ${probe.videoHeight}`;
+            } else {
+              resEl.textContent = "Inconnue";
+            }
+            if (duration > 0) {
+              durEl.textContent = formatDuration(duration);
+              const count = Math.max(1, Math.ceil(duration / SEG_SECONDS));
+              segEl.textContent = `${count.toLocaleString("fr-FR")} segments estimés · ${SEG_SECONDS} s chacun`;
+              sizeEl.textContent = `${formatSize(file.size)} · ${formatDuration(duration)}`;
+              renderBars(count);
+            } else {
+              durEl.textContent = "Inconnue";
+              segEl.textContent = "Segments estimés après conversion";
+              renderBars(24);
+            }
+            finish(true);
+          });
+
+          probe.addEventListener("error", () => {
+            resEl.textContent = "Inconnue";
+            durEl.textContent = "Inconnue";
+            segEl.textContent = "Segments estimés après conversion";
+            renderBars(24);
+            finish(false);
+          });
+
+          probe.src = url;
+        }
+
+        input.addEventListener("change", () => {
+          inspect(input.files && input.files[0]);
+          input.value = "";
+        });
+
+        ["dragenter", "dragover"].forEach((type) => {
+          card.addEventListener(type, (event) => {
+            event.preventDefault();
+            card.classList.add("is-drag");
+          });
+        });
+        ["dragleave", "drop"].forEach((type) => {
+          card.addEventListener(type, (event) => {
+            event.preventDefault();
+            card.classList.remove("is-drag");
+            if (type === "drop" && event.dataTransfer && event.dataTransfer.files) {
+              inspect(event.dataTransfer.files[0]);
+            }
+          });
+        });
+
+        resetToExample();
+      })();
+    </script>
+  </body>
+</html>

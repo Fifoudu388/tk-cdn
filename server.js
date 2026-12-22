@@ -288,6 +288,7 @@ const archiveUpload = multer({
 // ---------- Connexion, sessions et contrôle d'accès ----------
 
 const loginPagePath = path.join(config.publicDir, "login.html");
+const homePagePath = path.join(config.publicDir, "home.html");
 
 app.get("/login", (req, res) => {
   if (getSessionUser(req)) return res.redirect(302, "/");
@@ -646,6 +647,15 @@ app.use((req, res, next) => {
     res.setHeader("Access-Control-Expose-Headers", CORS_EXPOSED_HEADERS);
   }
   next();
+});
+
+// Page d'accueil publique : la landing pour les visiteurs, le Dashboard pour
+// les sessions ouvertes. Aucune donnée privée n'est servie sans session.
+app.get("/", (req, res, next) => {
+  if (getSessionUser(req)) return next();
+  if (assets.sendEntry(req, res, homePagePath, { cacheControl: "no-store" })) return;
+  res.setHeader("Cache-Control", "no-store");
+  res.sendFile(homePagePath);
 });
 
 app.use((req, res, next) => {

@@ -68,9 +68,9 @@ logoutBtn?.addEventListener("click", async () => {
   try {
     await fetch("/api/auth/logout", { method: "POST" });
   } catch {
-    // Même si le serveur ne répond pas, on revient à la page de connexion.
+    // Même si le serveur ne répond pas, on revient à l'accueil public.
   }
-  window.location.replace("/login");
+  window.location.replace("/");
 });
 
 const MAX_FILE_SIZE = 8 * 1024 * 1024 * 1024; // 8 Go, comme le serveur

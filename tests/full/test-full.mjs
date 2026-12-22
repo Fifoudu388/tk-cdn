@@ -5995,6 +5995,142 @@ try {
     }
   }
 
+  console.log("7t. Page d'accueil publique (landing) et intégration de la connexion");
+  {
+    const DIR17 = path.join(FULL_DIR, "run17");
+    fs.rmSync(DIR17, { recursive: true, force: true });
+    const server17 = await startServer(DIR17, 3327);
+    try {
+      const landingRes = await fetch(`${server17.base}/`, {
+        headers: { Accept: "text/html" },
+        redirect: "manual",
+      });
+      const landingHtml = await landingRes.text();
+      check(
+        landingRes.status === 200 &&
+          (landingRes.headers.get("content-type") || "").includes("text/html") &&
+          landingHtml.includes('class="home-page"') &&
+          landingHtml.includes('href="/login"') &&
+          landingHtml.includes('id="etapes"') &&
+          landingHtml.includes('id="fonctionnalites"') &&
+          landingHtml.includes('id="faq"') &&
+          landingHtml.includes('id="demoFile"') &&
+          !landingHtml.includes('class="topbar"') &&
+          !landingHtml.includes("/js/app.js"),
+        "Landing publique : servie sur / sans session, sans le Dashboard"
+      );
+      check(
+        String(landingRes.headers.get("cache-control") || "").includes("no-store") &&
+          landingRes.headers.get("x-content-type-options") === "nosniff" &&
+          landingRes.headers.get("x-frame-options") === "SAMEORIGIN" &&
+          landingRes.headers.get("referrer-policy") === "no-referrer" &&
+          !landingRes.headers.get("x-powered-by"),
+        "Landing publique : no-store et en-têtes de sécurité"
+      );
+      check(
+        !/<script[^>]+src=/.test(landingHtml) && !/<img\b/.test(landingHtml) && !/<link[^>]+stylesheet[^>]+href="\/(?!\/)/.test(landingHtml),
+        "Landing publique : autonome (style et script intégrés, aucune image, aucun fichier local)"
+      );
+      const landingHead = await fetch(`${server17.base}/`, {
+        method: "HEAD",
+        headers: { Accept: "text/html" },
+      });
+      eq(landingHead.status, 200, "Landing publique : HEAD / répond 200");
+      const landingBr = await new Promise((resolve, reject) => {
+        http
+          .get(
+            {
+              host: "127.0.0.1",
+              port: 3327,
+              path: "/",
+              headers: { Accept: "text/html", "Accept-Encoding": "br" },
+            },
+            (res) => {
+              const chunks = [];
+              res.on("data", (chunk) => chunks.push(chunk));
+              res.on("end", () =>
+                resolve({
+                  status: res.statusCode || 0,
+                  headers: res.headers,
+                  length: Buffer.concat(chunks).length,
+                })
+              );
+            }
+          )
+          .on("error", reject);
+      });
+      check(
+        landingBr.status === 200 &&
+          landingBr.headers["content-encoding"] === "br" &&
+          landingBr.length > 0 &&
+          landingBr.length < Buffer.byteLength(landingHtml) * 0.5,
+        "Landing publique : compressée en brotli"
+      );
+      const loginHtml = await (await fetch(`${server17.base}/login`)).text();
+      check(
+        loginHtml.includes('href="/"') &&
+          loginHtml.includes('class="login-back"') &&
+          /\/style\.css\?v=[a-z0-9]+/.test(loginHtml),
+        "Page de connexion : retour vers la landing et style.css versionné"
+      );
+      const visitor17 = makeClient(server17.base);
+      eq(
+        (await visitor17.login(ADMIN_USER, ADMIN_PASS)).status,
+        200,
+        "Connexion depuis la landing"
+      );
+      const dashboardRes = await visitor17.request("GET", "/");
+      const dashboardHtml = String(dashboardRes.data || "");
+      check(
+        dashboardRes.status === 200 &&
+          dashboardHtml.includes('class="topbar"') &&
+          dashboardHtml.includes("/js/app.js") &&
+          !dashboardHtml.includes('class="home-page"') &&
+          /\/style\.css\?v=[a-z0-9]+/.test(dashboardHtml),
+        "Session ouverte : / sert toujours le Dashboard avec style.css versionné"
+      );
+      const loginWithSession = await fetch(`${server17.base}/login`, {
+        headers: { cookie: visitor17.cookie },
+        redirect: "manual",
+      });
+      check(
+        loginWithSession.status === 302 && loginWithSession.headers.get("location") === "/",
+        "Session ouverte : /login redirige vers le Dashboard"
+      );
+      eq(
+        (await visitor17.request("POST", "/api/auth/logout")).status,
+        200,
+        "Déconnexion après la landing"
+      );
+      const afterLogout = await fetch(`${server17.base}/`, {
+        headers: { Accept: "text/html" },
+        redirect: "manual",
+      });
+      const afterLogoutHtml = await afterLogout.text();
+      check(
+        afterLogout.status === 200 && afterLogoutHtml.includes('class="home-page"'),
+        "Après déconnexion : / redevient la landing publique"
+      );
+      const unknownPage = await fetch(`${server17.base}/page-inconnue`, {
+        headers: { Accept: "text/html" },
+        redirect: "manual",
+      });
+      check(
+        unknownPage.status === 302 && unknownPage.headers.get("location") === "/login",
+        "Page privée sans session : toujours redirigée vers /login"
+      );
+      const landingApi = await visitor17.request("GET", "/api/media");
+      eq(landingApi.status, 401, "API privée toujours refusée sans session (401)");
+      const staticCss = await fetch(`${server17.base}/style.css?v=test`);
+      check(
+        staticCss.status === 200 && (staticCss.headers.get("content-type") || "").includes("text/css"),
+        "Feuille publique /style.css toujours servie sans session"
+      );
+    } finally {
+      await stopServer(server17);
+    }
+  }
+
   console.log("8. Vérification finale des journaux et du stockage local");
   const allLogs = [...mongooseLogs(mock.logs), ...serverLogs].join("\n");
   check(!allLogs.includes(ADMIN_PASS) && !allLogs.includes(BOB_PASS), "Aucun mot de passe en clair dans les journaux");
