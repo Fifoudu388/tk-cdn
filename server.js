@@ -215,7 +215,9 @@ app.disable("x-powered-by");
 
 // Fichiers publics en mémoire (version + gzip/brotli) et compression des
 // réponses dynamiques selon Accept-Encoding.
-const hlsPath = path.join(config.root, "node_modules", "hls.js", "dist", "hls.min.js");
+// Version allégée de hls.js (sans sous-titres, EME ni télémétrie) : même
+// lecture HLS/AES-128, fichier nettement plus petit à télécharger.
+const hlsPath = path.join(config.root, "node_modules", "hls.js", "dist", "hls.light.min.js");
 const assets = createAssets({ publicDir: config.publicDir, hlsPath });
 
 // Railway place un proxy devant l'application. Ce proxy ajoute l'IP réelle du
@@ -660,6 +662,8 @@ app.get("/", (req, res, next) => {
 
 app.use((req, res, next) => {
   if (req.method === "GET" && PUBLIC_STATIC_PATHS.has(req.path)) return next();
+  // Polices auto-hébergées : publiques (landing, connexion, player).
+  if (req.method === "GET" && /^\/fonts\/[A-Za-z0-9._-]+\.(woff2|woff)$/.test(req.path)) return next();
   if (req.method === "GET" && req.path === "/login.html") return res.redirect(302, "/login");
   // Lien m3u8 direct : pas de cookie exigé, le jeton signé est vérifié par la route.
   if (req.method === "GET" && req.path.startsWith("/hls-direct/")) return next();
@@ -1640,6 +1644,57 @@ app.post("/api/media/:id/public-link/reset", (req, res) => {
 // La couverture n'est plus lue sur le disque local : elle est résolue à la
 // demande depuis la bibliothèque TikTok (URL CDN signée fraîche), puis servie
 // par tk-cdn. Une ancienne couverture locale est migrée une seule fois.
+// Cache mémoire des images de couverture : les octets d'une image TikTok sont
+// identiques pour un même web_uri. Les visites suivantes (autre appareil,
+// autre onglet, liste rechargée) n'attendent plus le CDN TikTok.
+const COVER_CACHE_MAX_BYTES = 32 * 1024 * 1024;
+const coverCache = new Map(); // webUri -> { bytes, type }
+const coverInflight = new Map(); // webUri -> Promise
+let coverCacheBytes = 0;
+function rememberCover(webUri, entry) {
+  const previous = coverCache.get(webUri);
+  if (previous) coverCacheBytes -= previous.bytes.length;
+  coverCache.delete(webUri);
+  coverCache.set(webUri, entry);
+  coverCacheBytes += entry.bytes.length;
+  while (coverCacheBytes > COVER_CACHE_MAX_BYTES && coverCache.size > 1) {
+    const [oldKey, oldEntry] = coverCache.entries().next().value;
+    coverCache.delete(oldKey);
+    coverCacheBytes -= oldEntry.bytes.length;
+  }
+}
+async function fetchCoverImage(webUri, { useCache = true } = {}) {
+  const cached = useCache ? coverCache.get(webUri) : null;
+  if (cached) {
+    coverCache.delete(webUri);
+    coverCache.set(webUri, cached);
+    return cached;
+  }
+  if (useCache && coverInflight.has(webUri)) return coverInflight.get(webUri);
+  const pending = (async () => {
+    const urls = await resolveImageUrls([webUri]);
+    const cdnUrl = urls.get(webUri);
+    if (!cdnUrl) throw new Error("URL TikTok absente.");
+    const upstream = await fetch(cdnUrl, { signal: AbortSignal.timeout(30_000) }).catch((err) => {
+      throw new Error(`TikTok injoignable (${err.message}).`);
+    });
+    if (!upstream.ok) {
+      throw new Error(`TikTok a répondu HTTP ${upstream.status} pour la couverture.`);
+    }
+    const bytes = Buffer.from(await upstream.arrayBuffer());
+    if (!bytes.length || bytes.length > 15 * 1024 * 1024) {
+      throw new Error("Réponse TikTok invalide pour la couverture.");
+    }
+    const entry = { bytes, type: upstream.headers.get("content-type") || "image/png" };
+    if (useCache) rememberCover(webUri, entry);
+    return entry;
+  })().finally(() => {
+    if (useCache) coverInflight.delete(webUri);
+  });
+  if (useCache) coverInflight.set(webUri, pending);
+  return pending;
+}
+
 app.get("/api/media/:id/cover", async (req, res) => {
   const access = mediaAccess(req, req.params.id);
   if (access.error) return res.status(access.error[0]).json({ error: access.error[1] });
@@ -1667,25 +1722,16 @@ app.get("/api/media/:id/cover", async (req, res) => {
     if (!cover?.webUri) {
       return res.status(404).type("text/plain").send("Couverture introuvable sur TikTok.");
     }
-    let cdnUrl;
+    let image;
     try {
-      const urls = await resolveImageUrls([cover.webUri]);
-      cdnUrl = urls.get(cover.webUri);
-      if (!cdnUrl) throw new Error("URL TikTok absente.");
+      // Cache mémoire réservé aux URLs versionnées (?v=) du Dashboard : une
+      // requête sans version (API brute, diagnostic) va toujours sur TikTok.
+      const useCache = typeof req.query.v === "string";
+      image = await fetchCoverImage(cover.webUri, { useCache });
     } catch (err) {
       throw new Error(`Couverture introuvable dans la bibliothèque TikTok (${err.message}).`);
     }
-    const upstream = await fetch(cdnUrl, { signal: AbortSignal.timeout(30_000) }).catch((err) => {
-      throw new Error(`TikTok injoignable (${err.message}).`);
-    });
-    if (!upstream.ok) {
-      throw new Error(`TikTok a répondu HTTP ${upstream.status} pour la couverture.`);
-    }
-    const bytes = Buffer.from(await upstream.arrayBuffer());
-    if (!bytes.length || bytes.length > 15 * 1024 * 1024) {
-      throw new Error("Réponse TikTok invalide pour la couverture.");
-    }
-    res.setHeader("Content-Type", upstream.headers.get("content-type") || "image/png");
+    res.setHeader("Content-Type", image.type);
     // L'URL de couverture porte ?v=<updatedAt> : tant que la version n'a pas
     // changé, le navigateur peut garder l'image sans la redemander.
     const versionParam = typeof req.query.v === "string" ? req.query.v : "";
@@ -1696,7 +1742,7 @@ app.get("/api/media/:id/cover", async (req, res) => {
         ? "private, max-age=604800, immutable"
         : "private, max-age=30"
     );
-    res.send(bytes);
+    res.send(image.bytes);
   } catch (err) {
     console.warn(`[media cover ${id}]`, err.message);
     res.setHeader("Cache-Control", "no-store");
@@ -3415,7 +3461,7 @@ function setPublicFolderHeaders(res) {
 
 function sendPublicFolderPageError(res, status, message) {
   setPublicFolderHeaders(res);
-  res.status(status).type("html").send(renderPublicFolderError(message));
+  res.status(status).type("html").send(assets.rewriteHtml(renderPublicFolderError(message)));
 }
 
 function sharedFolderLabel(access, folderId) {
@@ -3528,12 +3574,14 @@ app.get("/partage/:token", (req, res) => {
     const items = sharedFolderVideos(access, token);
     const sections = sharedFolderSections(access, items);
     return res.type("html").send(
-      renderPublicFolderPage({
-        folderName: access.folder.name,
-        token,
-        sections,
-        videoCount: items.length,
-      })
+      assets.rewriteHtml(
+        renderPublicFolderPage({
+          folderName: access.folder.name,
+          token,
+          sections,
+          videoCount: items.length,
+        })
+      )
     );
   } catch (err) {
     console.error("[folder share] page indisponible :", err.message);
@@ -3579,7 +3627,8 @@ app.get("/partage/:token/video/:jobId", async (req, res) => {
   }
   setPublicFolderHeaders(res);
   try {
-    const html = await fsp.readFile(playerPagePath, "utf8");
+    const html = assets.readHtml(playerPagePath);
+    if (!html) throw new Error("Page du player introuvable.");
     const playConfig = JSON.stringify({
       job: item.id,
       token: play.token,
@@ -3615,22 +3664,10 @@ app.get("/api/public/folder/:token/cover/:jobId", async (req, res) => {
     return res.status(404).type("text/plain").send("Aucune couverture enregistrée pour cette vidéo.");
   }
   try {
-    const urls = await resolveImageUrls([cover.webUri]);
-    const cdnUrl = urls.get(cover.webUri);
-    if (!cdnUrl) throw new Error("URL TikTok absente.");
-    const upstream = await fetch(cdnUrl, { signal: AbortSignal.timeout(30_000) }).catch((err) => {
-      throw new Error(`TikTok injoignable (${err.message}).`);
-    });
-    if (!upstream.ok) {
-      throw new Error(`TikTok a répondu HTTP ${upstream.status} pour la couverture.`);
-    }
-    const bytes = Buffer.from(await upstream.arrayBuffer());
-    if (!bytes.length || bytes.length > 15 * 1024 * 1024) {
-      throw new Error("Réponse TikTok invalide pour la couverture.");
-    }
-    res.setHeader("Content-Type", upstream.headers.get("content-type") || "image/png");
+    const image = await fetchCoverImage(cover.webUri);
+    res.setHeader("Content-Type", image.type);
     res.setHeader("Cache-Control", "no-store, max-age=0");
-    return res.send(bytes);
+    return res.send(image.bytes);
   } catch (err) {
     console.warn("[folder share cover]", err.message);
     return res.status(502).type("text/plain").send("Couverture indisponible.");

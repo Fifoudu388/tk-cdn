@@ -2,6 +2,15 @@
 
 ## Non publié — 22 décembre 2026
 
+### Rapidité d'affichage : polices locales, player allégé et couvertures en cache
+
+- **Polices auto-hébergées** (`public/fonts/`, `public/style.css`, `public/home.html`, `public/index.html`, `public/login.html`, `public/player.html`, `lib/public-folder.js`, `lib/assets.js`, `server.js`) : Inter et Sora (sous-ensemble latin, polices variables, `font-display: swap`) sont servies par tk-cdn, avec `preload` dans le HTML. Plus aucune requête vers Google Fonts : la feuille de style distante bloquait l'affichage de toutes les pages (landing, connexion, Dashboard, player, partage de dossier). Les fichiers de police sont publics, servis en `font/woff2` avec un cache de 30 jours. Le cache-busting de `style.css` reste automatique.
+- **Player plus léger et plus tôt prêt** (`server.js`, `public/player.html`, `public/js/player.js`) : hls.js passe de la version complète (625 Ko, 168 Ko brotli) à la version allégée `hls.light.min.js` (389 Ko, 109 Ko brotli, -35 %) qui garde la lecture HLS et AES-128. Les scripts sont `defer` et `hls.min.js` est préchargé. Le service worker et le contrôle de la playlist partent en parallèle au lieu de s'enchaîner (un aller-retour réseau en moins avant le démarrage de hls.js). Les pages de lecture d'un dossier partagé utilisent maintenant la même page versionnée que le player public.
+- **Couvertures en cache mémoire** (`server.js`) : les octets d'une couverture TikTok sont gardés en mémoire (cache LRU plafonné à 32 Mo, requêtes simultanées regroupées) pour les routes `/api/media/:id/cover` et `/api/public/folder/:token/cover/:jobId`. La première requête paie le CDN TikTok, les suivantes (autre onglet, autre appareil, liste rechargée) n'attendent plus TikTok. Les en-têtes de cache navigateur ne changent pas.
+- **Pages partagées versionnées** (`server.js`, `lib/public-folder.js`) : `/partage/:token` et les pages d'erreur référencent `style.css?v=<empreinte>` (cache d'un an immutable) au lieu de la feuille non versionnée.
+- **Mesures locales** (serveur local, 30 contenus, mock TikTok) : voir le détail dans la réponse ; `hls.min.js` 168,5 Ko → 109,3 Ko brotli ; plus aucun appel tiers sur la landing et le login ; player avec une vraie vidéo AES-128 : image prête en ~1,9 s dans le navigateur cloud (proxy de prévisualisation inclus).
+- **Tests ajoutés** (`7q`, `7t` dans `tests/full/test-full.mjs`) : polices publiques `font/woff2` avec cache long, landing sans Google Fonts, player avec polices locales, `preload` et scripts différés, hls.js allégé servi, cache mémoire des couvertures et pages partagées versionnées.
+
 ### Page d'accueil publique (landing) aux couleurs de Visionary
 
 - **Landing publique sur `/`** (`public/home.html`, `server.js`) : un visiteur sans session reçoit une vraie page d'accueil publique (fond sombre, très grosse typo blanche Sora, accent violet `#8b7cff`, tokens et polices de Visionary). Une session ouverte sur `/` reçoit toujours le Dashboard `index.html`, sans changement. Les autres pages privées sans session redirigent toujours vers `/login`, et les API, `/hls` et `/key` restent refusés (401).

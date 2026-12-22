@@ -5318,6 +5318,33 @@ try {
         hlsIdentity.status === 200 && hlsBr.headers["content-encoding"] === "br" && hlsBr.body.length < hlsIdentity.body.length / 2,
         "hls.js : compressé en brotli"
       );
+      const hlsLightFile = fs.readFileSync(path.join(ROOT, "node_modules", "hls.js", "dist", "hls.light.min.js"));
+      check(
+        hlsIdentity.body.length === hlsLightFile.length && hlsIdentity.body.length < 500000,
+        "Player : version allégée de hls.js servie (moins de 500 Ko avant compression)"
+      );
+      const fontInter = await rawHttp("/fonts/inter-latin.woff2", { "Accept-Encoding": "identity" });
+      const fontSora = await rawHttp("/fonts/sora-latin.woff2", { "Accept-Encoding": "identity" });
+      check(
+        fontInter.status === 200 &&
+          fontSora.status === 200 &&
+          /font\/woff2/.test(String(fontInter.headers["content-type"] || "")) &&
+          /max-age=2592000/.test(String(fontInter.headers["cache-control"] || "")) &&
+          fontInter.body.length > 1000 &&
+          fontSora.body.length > 1000,
+        "Polices auto-hébergées : servies sans session, font/woff2 et cache long"
+      );
+      const playerHtmlRes = await rawHttp("/player.html", { "Accept-Encoding": "identity" });
+      const playerHtmlText = playerHtmlRes.body.toString("utf8");
+      check(
+        playerHtmlRes.status === 200 &&
+          /rel="preload"[^>]+hls\.min\.js/.test(playerHtmlText) &&
+          /<script defer src="\/vendor\/hls\.min\.js\?v=[a-z0-9]+"/.test(playerHtmlText) &&
+          /<script defer src="\/js\/player\.js\?v=[a-z0-9]+"/.test(playerHtmlText) &&
+          /\/fonts\/sora-latin\.woff2/.test(playerHtmlText) &&
+          !playerHtmlText.includes("fonts.googleapis"),
+        "Player : polices locales, hls.js préchargé et scripts différés, aucun appel à Google Fonts"
+      );
       const loginIdentity = await rawHttp("/login", { "Accept-Encoding": "identity" });
       const loginBr = await rawHttp("/login", { "Accept-Encoding": "br" });
       check(
@@ -5428,6 +5455,14 @@ try {
           /createAssets/.test(assetsLib) &&
           /BROTLI_PARAM_QUALITY/.test(assetsLib),
         "Serveur : compression, assets en mémoire et cache TikTok partagé câblés"
+      );
+      check(
+        /hls\.light\.min\.js/.test(serverSrc) &&
+          /fetchCoverImage/.test(serverSrc) &&
+          /COVER_CACHE_MAX_BYTES/.test(serverSrc) &&
+          /assets\.rewriteHtml\(/.test(serverSrc) &&
+          /\.woff2/.test(assetsLib),
+        "Serveur : hls.js allégé, cache mémoire des couvertures, polices et pages partagées versionnées"
       );
     } finally {
       await stopServer(server13);
@@ -6030,6 +6065,12 @@ try {
       check(
         !/<script[^>]+src=/.test(landingHtml) && !/<img\b/.test(landingHtml) && !/<link[^>]+stylesheet[^>]+href="\/(?!\/)/.test(landingHtml),
         "Landing publique : autonome (style et script intégrés, aucune image, aucun fichier local)"
+      );
+      check(
+        landingHtml.includes("/fonts/inter-latin.woff2") &&
+          landingHtml.includes("/fonts/sora-latin.woff2") &&
+          !landingHtml.includes("fonts.googleapis"),
+        "Landing publique : polices auto-hébergées, aucun appel à Google Fonts"
       );
       const landingHead = await fetch(`${server17.base}/`, {
         method: "HEAD",

@@ -74,15 +74,34 @@ async function main() {
       }
     }
   }
-  try {
-    // Le service worker décode les PNG TikTok en segments .ts, pour le player
-    // privé comme pour le player public (les segments ne passent pas par tk-cdn).
-    await ensureServiceWorker();
-  } catch (err) {
+  const basePath = isPublic
+    ? `/api/public/player/${encodeURIComponent(job)}`
+    : `/hls/${encodeURIComponent(job)}`;
+  const query = isPublic ? `?t=${encodeURIComponent(publicPlay.token)}` : "";
+  const manifestUrl = `${basePath}/master.m3u8${query}`;
+
+  // Le service worker (décodage des PNG TikTok en segments .ts) et le contrôle
+  // de la playlist sont indépendants : les deux partent en même temps pour
+  // économiser un aller-retour réseau avant le démarrage de hls.js.
+  const swReady = ensureServiceWorker().then(
+    () => null,
+    (err) => err
+  );
+  const manifestCheck = fetch(manifestUrl, { cache: "no-store" }).then(
+    async (response) => {
+      if (response.ok) return { ok: true };
+      const text = await response.text().catch(() => "");
+      return { ok: false, status: response.status, text };
+    },
+    () => ({ ok: false, network: true })
+  );
+
+  const swError = await swReady;
+  if (swError) {
     return fail(
       isPublic
         ? "Ce navigateur ne peut pas lire les segments directement depuis le CDN TikTok : service worker indisponible."
-        : err.message
+        : swError.message
     );
   }
 
@@ -90,54 +109,47 @@ async function main() {
     return fail("hls.js n'est pas disponible ou n'est pas supporté par ce navigateur.");
   }
 
-  const basePath = isPublic
-    ? `/api/public/player/${encodeURIComponent(job)}`
-    : `/hls/${encodeURIComponent(job)}`;
-  const query = isPublic ? `?t=${encodeURIComponent(publicPlay.token)}` : "";
-  const manifestUrl = `${basePath}/master.m3u8${query}`;
-
   // Vérifie la playlist avant hls.js pour afficher une erreur claire (lien
   // public invalide, contenu en corbeille/supprimé, session expirée).
-  try {
-    const response = await fetch(manifestUrl, { cache: "no-store" });
-    if (!response.ok) {
-      const text = await response.text().catch(() => "");
-      if (response.status === 401) {
-        return fail(
-          isPublic
-            ? "Jeton de lecture manquant : recharge la page du player."
-            : "Connexion requise, ou lien public incomplet (jeton de partage manquant). Retourne à l'accueil pour te connecter."
-        );
-      }
-      if (response.status === 403) {
-        return fail(
-          text && text.length < 400
-            ? text
-            : "Jeton de lecture refusé (autre appareil, autre connexion ou jeton invalide). Recharge le player."
-        );
-      }
-      if (response.status === 410) {
-        return fail(
-          text && text.length < 400
-            ? text
-            : "Jeton de lecture expiré (4 heures). Recharge le player pour en obtenir un nouveau."
-        );
-      }
-      if (response.status === 404) {
-        return fail(
-          isPublic
-            ? "Vidéo introuvable ou retirée (supprimée ou dans la corbeille)."
-            : "Vidéo introuvable : ce contenu a peut-être été supprimé."
-        );
-      }
+  const check = await manifestCheck;
+  if (check.network) {
+    return fail("Serveur injoignable. Vérifie la connexion puis recharge la page.");
+  }
+  if (!check.ok) {
+    const text = check.text;
+    if (check.status === 401) {
+      return fail(
+        isPublic
+          ? "Jeton de lecture manquant : recharge la page du player."
+          : "Connexion requise, ou lien public incomplet (jeton de partage manquant). Retourne à l'accueil pour te connecter."
+      );
+    }
+    if (check.status === 403) {
       return fail(
         text && text.length < 400
           ? text
-          : `Impossible de charger la vidéo (HTTP ${response.status}).`
+          : "Jeton de lecture refusé (autre appareil, autre connexion ou jeton invalide). Recharge le player."
       );
     }
-  } catch {
-    return fail("Serveur injoignable. Vérifie la connexion puis recharge la page.");
+    if (check.status === 410) {
+      return fail(
+        text && text.length < 400
+          ? text
+          : "Jeton de lecture expiré (4 heures). Recharge le player pour en obtenir un nouveau."
+      );
+    }
+    if (check.status === 404) {
+      return fail(
+        isPublic
+          ? "Vidéo introuvable ou retirée (supprimée ou dans la corbeille)."
+          : "Vidéo introuvable : ce contenu a peut-être été supprimé."
+      );
+    }
+    return fail(
+      text && text.length < 400
+        ? text
+        : `Impossible de charger la vidéo (HTTP ${check.status}).`
+    );
   }
 
   const hls = new Hls();
