@@ -16,6 +16,16 @@
       <div class="overlay-inner">
         <span class="spinner" aria-hidden="true"></span>
         <p id="overlayText">Préparation du lecteur…</p>
+        <div id="waitDetails" class="wait-details" hidden>
+          <p id="waitStage" class="wait-stage"></p>
+          <div id="waitProgress" class="wait-progress" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-label="Avancement du traitement">
+            <span id="waitProgressFill" class="wait-progress-fill"></span>
+          </div>
+          <div class="wait-meta">
+            <strong id="waitPercent">0 %</strong>
+            <span id="waitEta">Temps estimé : en cours d'estimation</span>
+          </div>
+        </div>
       </div>
     </div>
     <a href="/" class="back-link">

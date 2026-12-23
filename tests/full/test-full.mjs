@@ -17,6 +17,7 @@ import { WORKER_PACKAGE_FILES, computeInstalledWorkerVersion } from "../../lib/w
 import { verifyWorkerPackage } from "../../lib/worker-update.js";
 import { MAX_UPLOAD_BYTES } from "../../lib/pipeline.js";
 import { computeProgress } from "../../lib/jobs.js";
+import { buildPublicStatus, PUBLIC_ERROR_MESSAGE } from "../../lib/public-status.js";
 import {
   MAX_REMOTE_BYTES,
   REMOTE_IDLE_TIMEOUT_MS,
@@ -901,6 +902,75 @@ try {
   eq((await anon.request("GET", "/sw.js")).status, 200, "Service worker accessible sans session");
   eq((await anon.request("GET", "/js/png-payload.js")).status, 200, "Décodeur PNG accessible sans session");
 
+  console.log("2a-bis. Page et API de statut publiques");
+  const statusPageAnon = await anon.request("GET", "/status.html");
+  check(
+    statusPageAnon.status === 200 &&
+      String(statusPageAnon.data).includes("Traitement de votre média en cours, merci de patienter") &&
+      String(statusPageAnon.data).includes("/api/public/status/") &&
+      String(statusPageAnon.data).includes("statusProgressFill") &&
+      String(statusPageAnon.data).includes("statusEta") &&
+      !String(statusPageAnon.data).includes("tokenA"),
+    "Page publique /status.html accessible sans session, sans donnée sensible"
+  );
+  const statusPageNoIndex = await anon.request("GET", "/status.html");
+  check(
+    String(statusPageNoIndex.headers.get("cache-control") || "").includes("no-store") ||
+      String(statusPageNoIndex.data).includes('name="robots" content="noindex, nofollow"'),
+    "Page de statut publique non indexable"
+  );
+  eq(
+    (await anon.request("GET", `/api/public/status/${idA}`)).status,
+    401,
+    "Statut public sans jeton refusé (401)"
+  );
+  eq(
+    (await anon.request("GET", `/api/public/status/${idA}?t=${encodeURIComponent("mauvais-jeton-public-1234567890")}`)).status,
+    403,
+    "Statut public avec mauvais jeton refusé (403)"
+  );
+  eq(
+    (await anon.request("GET", `/api/public/status/${idA}?t=${encodeURIComponent(tokenB)}`)).status,
+    403,
+    "Statut public avec le jeton d'un autre média refusé (403)"
+  );
+  const statusA = await anon.request(
+    "GET",
+    `/api/public/status/${idA}?t=${encodeURIComponent(tokenA)}`
+  );
+  const statusKeysA = Object.keys(statusA.data || {});
+  check(
+    statusA.status === 200 &&
+      statusA.data?.ok === true &&
+      statusA.data?.status === "ready" &&
+      statusA.data?.stage === "done" &&
+      statusA.data?.stageLabel === "Prêt" &&
+      statusA.data?.percent === 100 &&
+      statusA.data?.etaSeconds === 0 &&
+      statusA.data?.ready === true &&
+      statusA.data?.message === null &&
+      statusKeysA.length === 8 &&
+      statusKeysA.every((key) =>
+        ["ok", "status", "stage", "stageLabel", "percent", "etaSeconds", "ready", "message"].includes(key)
+      ),
+    "API /api/public/status : média prêt, pourcentage 100 %, temps 0, champs publics uniquement"
+  );
+  const statusAJson = JSON.stringify(statusA.data || {});
+  check(
+    !statusAJson.includes(idA) &&
+      !statusAJson.includes(tokenA) &&
+      !statusAJson.includes("Film principal") &&
+      !statusAJson.includes(DIR1) &&
+      !statusAJson.includes("source") &&
+      String(statusA.headers.get("cache-control") || "").includes("no-store"),
+    "API de statut publique : aucune URL source, aucun jeton, aucun chemin, aucun titre ni identifiant interne, sans cache"
+  );
+  eq(
+    (await anon.request("GET", `/api/status?t=${encodeURIComponent(tokenA)}`)).status,
+    401,
+    "Le statut privé /api/status reste refusé sans session (401)"
+  );
+
   const publicPlaylistA = await anon.request(
     "GET",
     `/api/public/player/${idA}/master.m3u8?t=${encodeURIComponent(playA1.token)}`
@@ -996,6 +1066,23 @@ try {
         .map((value) => value.trim())
         .includes("origin"),
     "CORS : page du player autorisée pour Visionary (origine exacte, Vary: Origin)"
+  );
+  const corsStatusPage = await anon.request("GET", "/status.html", withOrigin(VISIONARY_ORIGIN));
+  check(
+    corsStatusPage.status === 200 &&
+      corsStatusPage.headers.get("access-control-allow-origin") === VISIONARY_ORIGIN,
+    "CORS : page de statut publique autorisée pour Visionary"
+  );
+  const corsStatusApi = await anon.request(
+    "GET",
+    `/api/public/status/${idA}?t=${encodeURIComponent(tokenA)}`,
+    withOrigin(VISIONARY_ORIGIN)
+  );
+  check(
+    corsStatusApi.status === 200 &&
+      corsStatusApi.headers.get("access-control-allow-origin") === VISIONARY_ORIGIN &&
+      corsStatusApi.data?.status === "ready",
+    "CORS : API de statut publique autorisée pour Visionary"
   );
   const corsPlaylist = await anon.request("GET", playlistUrlA, withOrigin(VISIONARY_ORIGIN));
   check(
@@ -4841,6 +4928,143 @@ try {
       "Progression du lien : jamais de vitesse ni de temps restant négatifs (date future ou octets négatifs)"
     );
   }
+  // Statut public assaini : états, étapes, pourcentage et temps estimé.
+  {
+    const now = Date.now();
+    const converting = buildPublicStatus(
+      {
+        id: "00000000-0000-4000-8000-000000000001",
+        status: "converting",
+        stage: "converting",
+        createdAt: now - 5000,
+        convertStartedAt: now - 4000,
+        duration: 100,
+        convertDuration: 100,
+        convertOutTime: 50,
+        convertSpeed: 2,
+        name: "secret-source-name.mp4",
+        sourceRemote: { url: "https://secret.example/video.mp4?token=xyz" },
+        owner: "admin",
+      },
+      now
+    );
+    const queued = buildPublicStatus(
+      { id: "00000000-0000-4000-8000-000000000002", status: "queued", stage: "queued", createdAt: now },
+      now
+    );
+    const ready = buildPublicStatus(
+      {
+        id: "00000000-0000-4000-8000-000000000003",
+        status: "done",
+        stage: "done",
+        segments: [{ segment: "seg_00001.ts" }],
+        createdAt: now - 10000,
+        finishedAt: now,
+      },
+      now
+    );
+    const failed = buildPublicStatus(
+      {
+        id: "00000000-0000-4000-8000-000000000004",
+        status: "error",
+        stage: "error",
+        createdAt: now - 3000,
+        error: "Échec https://secret.example/video.mp4?token=xyz chemin /data/outputs/x/secret",
+      },
+      now
+    );
+    const streaming = buildPublicStatus(
+      {
+        id: "00000000-0000-4000-8000-000000000005",
+        status: "converting",
+        stage: "converting",
+        createdAt: now - 2000,
+        downloadStartedAt: now - 1000,
+        downloadReceived: 50,
+        downloadTotal: 100,
+        duration: 100,
+        convertDuration: 100,
+        convertOutTime: 0,
+        name: "source.mp4",
+      },
+      now
+    );
+    const relayUpload = buildPublicStatus(
+      {
+        id: "00000000-0000-4000-8000-000000000006",
+        status: "queued",
+        stage: "queued",
+        sourceMode: "relay",
+        uploadComplete: false,
+        size: 1000,
+        relayReceived: 500,
+        createdAt: now - 1000,
+      },
+      now
+    );
+    const allowedKeys = ["ok", "status", "stage", "stageLabel", "percent", "etaSeconds", "ready", "message"];
+    check(
+      converting.status === "processing" &&
+        converting.stage === "converting" &&
+        converting.stageLabel === "Conversion de la vidéo" &&
+        converting.percent === 30 &&
+        converting.etaSeconds === 25 &&
+        converting.ready === false &&
+        converting.message === null,
+      "Statut public : conversion en cours, étape lisible, pourcentage et temps restant estimé"
+    );
+    check(
+      queued.status === "queued" &&
+        queued.stage === "queued" &&
+        queued.stageLabel === "En file d'attente" &&
+        queued.percent === 0 &&
+        queued.etaSeconds === null &&
+        queued.ready === false,
+      "Statut public : média en file d'attente (pas encore commencé)"
+    );
+    check(
+      ready.status === "ready" &&
+        ready.stage === "done" &&
+        ready.percent === 100 &&
+        ready.etaSeconds === 0 &&
+        ready.ready === true &&
+        ready.message === null,
+      "Statut public : média prêt (100 %, temps restant 0)"
+    );
+    check(
+      failed.status === "error" &&
+        failed.stage === "error" &&
+        failed.stageLabel === "Échec" &&
+        failed.message === PUBLIC_ERROR_MESSAGE &&
+        failed.ready === false &&
+        !JSON.stringify(failed).includes("secret") &&
+        !JSON.stringify(failed).includes("token"),
+      "Statut public : échec avec message clair générique, sans URL source, chemin ni détail interne"
+    );
+    check(
+      streaming.stage === "converting" &&
+        streaming.percent === 10 &&
+        streaming.etaSeconds === 1,
+      "Statut public : conversion en flux, temps restant repris du téléchargement de la source"
+    );
+    check(
+      relayUpload.status === "processing" &&
+        relayUpload.stage === "uploading_source" &&
+        relayUpload.stageLabel === "Envoi de la vidéo" &&
+        relayUpload.percent === 5 &&
+        relayUpload.etaSeconds === 1,
+      "Statut public : envoi relayé en cours, étape « Envoi de la vidéo » et progression"
+    );
+    check(
+      [converting, queued, ready, failed, streaming, relayUpload].every((entry) => {
+        const keys = Object.keys(entry);
+        return keys.length === allowedKeys.length && keys.every((key) => allowedKeys.includes(key));
+      }) &&
+        !JSON.stringify([converting, streaming]).includes("secret") &&
+        !JSON.stringify([converting, streaming]).includes("source.mp4"),
+      "Statut public : uniquement les champs publics (jamais nom de fichier, URL source, jeton ou erreur brute)"
+    );
+  }
   // Sécurité SSRF : les adresses locales et internes sont refusées par défaut.
   {
     let privateMessage = "";
@@ -5043,6 +5267,7 @@ try {
   // téléchargé sur le disque du serveur : l'URL part dans le job et le worker
   // télécharge directement depuis l'origine.
   const admin5n = makeClient(server5.base);
+  const anon5 = makeClient(server5.base);
   eq(
     (await admin5n.login(ADMIN_USER, ADMIN_PASS)).status,
     200,
@@ -5101,6 +5326,44 @@ try {
       hugeJob.size === 2 * 1024 * 1024 * 1024 &&
       hugeJob.stage !== "downloading",
     "Lien distribué : job en attente d'un worker avec la taille annoncée, sans étape de téléchargement serveur"
+  );
+  const hugeLink = remoteRes.data?.publicPlayerUrl || "";
+  const hugeToken = new URL(hugeLink || "http://x/", "http://x").searchParams.get("t") || "";
+  check(
+    hugeLink.startsWith(`/player.html?job=${hugeId}&t=`) &&
+      /^[A-Za-z0-9_-]{24,64}$/.test(hugeToken) &&
+      remoteRes.data?.publicStatusUrl === `/status.html?job=${hugeId}&t=${hugeToken}` &&
+      hugeJob.publicPlayerUrl === hugeLink &&
+      hugeJob.publicStatusUrl === remoteRes.data?.publicStatusUrl,
+    "Lien public du player et lien de suivi disponibles dès la création du job (avant tout traitement)"
+  );
+  const hugeWaitVisit = await openPublicPlayer(anon5, hugeId, hugeToken);
+  check(
+    hugeWaitVisit.res.status === 200 &&
+      hugeWaitVisit.html.includes("/js/player.js") &&
+      hugeWaitVisit.html.includes("waitPercent") &&
+      hugeWaitVisit.html.includes("waitEta") &&
+      hugeWaitVisit.html.includes("waitProgressFill") &&
+      hugeWaitVisit.play?.job === hugeId &&
+      hugeWaitVisit.play?.state === "queued" &&
+      !hugeWaitVisit.play?.token &&
+      hugeWaitVisit.play?.statusPath === `/api/public/status/${hugeId}`,
+    "Player sur un média en file : page d'attente propre, sans jeton de lecture, avec pourcentage et temps estimé"
+  );
+  const hugeStatus = await anon5.request(
+    "GET",
+    `/api/public/status/${hugeId}?t=${encodeURIComponent(hugeToken)}`
+  );
+  check(
+    hugeStatus.status === 200 &&
+      hugeStatus.data?.status === "queued" &&
+      hugeStatus.data?.stage === "queued" &&
+      hugeStatus.data?.stageLabel === "En file d'attente" &&
+      hugeStatus.data?.percent === 0 &&
+      hugeStatus.data?.etaSeconds === null &&
+      hugeStatus.data?.ready === false &&
+      hugeStatus.data?.message === null,
+    "Statut public d'un job en file : état « queued », étape lisible, 0 % et temps en attente d'estimation"
   );
   const hugeDisk = JSON.parse(fs.readFileSync(path.join(DIR5, "outputs", hugeId, "job.json"), "utf8"));
   check(
@@ -5231,7 +5494,21 @@ try {
     remoteRes.status === 202 && remoteRes.data?.jobId === streamId,
     "Lien lent : accepté en 202 pour un démarrage en flux"
   );
+  const streamLink = remoteRes.data?.publicPlayerUrl || "";
+  const streamToken = new URL(streamLink || "http://x/", "http://x").searchParams.get("t") || "";
+  const streamWaitVisit = await openPublicPlayer(anon5, streamId, streamToken);
+  check(
+    streamWaitVisit.res.status === 200 &&
+      streamWaitVisit.html.includes("/js/player.js") &&
+      streamWaitVisit.html.includes("waitDetails") &&
+      streamWaitVisit.play?.job === streamId &&
+      ["queued", "processing"].includes(streamWaitVisit.play?.state) &&
+      !streamWaitVisit.play?.token &&
+      typeof streamWaitVisit.play?.statusPath === "string",
+    "Lien player disponible dès la création d'un lien en traitement : écran d'attente au lieu d'une erreur"
+  );
   let sawStreamingMidDownload = null;
+  let sawPublicStreamStatus = null;
   await waitFor(
     async () => {
       const jobRes = await admin5n.request("GET", `/api/jobs/${streamId}`);
@@ -5244,17 +5521,33 @@ try {
         Number(data.downloadTotal) === remoteVideoBytes.length &&
         remoteStats.slowStreamCompleted === 0
       ) {
-        sawStreamingMidDownload = {
-          received: data.downloadReceived,
-          total: data.downloadTotal,
-          percent: data.downloadPercent,
-        };
-        return true;
+        const pub = await anon5.request(
+          "GET",
+          `/api/public/status/${streamId}?t=${encodeURIComponent(streamToken)}`
+        );
+        if (
+          pub.status === 200 &&
+          pub.data?.status === "processing" &&
+          pub.data?.stage === "converting" &&
+          Number.isFinite(pub.data?.percent) &&
+          pub.data.percent >= 10 &&
+          pub.data.percent < 100 &&
+          Number.isFinite(pub.data?.etaSeconds) &&
+          pub.data.etaSeconds >= 0
+        ) {
+          sawPublicStreamStatus = pub.data;
+          sawStreamingMidDownload = {
+            received: data.downloadReceived,
+            total: data.downloadTotal,
+            percent: data.downloadPercent,
+          };
+          return true;
+        }
       }
       return false;
     },
     10000,
-    "progression du téléchargement pendant la conversion en flux"
+    "progression et temps estimé du statut public pendant la conversion en flux"
   ).catch(() => null);
   const streamJob = await waitJob(admin5n, streamId, 60000);
   const workerLinkLogs = worker5.logs.join("");
@@ -5272,6 +5565,52 @@ try {
   check(
     !fs.existsSync(path.join(DIR5, "outputs", streamId, "source")),
     "Lien en flux : aucune source stockée sur le disque du serveur"
+  );
+  check(
+    sawPublicStreamStatus !== null &&
+      sawPublicStreamStatus.stageLabel === "Conversion de la vidéo" &&
+      sawPublicStreamStatus.ready === false &&
+      sawPublicStreamStatus.message === null,
+    "Statut public pendant le traitement : étape de conversion, pourcentage et temps restant estimé"
+  );
+  const streamReadyVisit = await openPublicPlayer(anon5, streamId, streamToken);
+  check(
+    streamReadyVisit.res.status === 200 &&
+      streamReadyVisit.play?.job === streamId &&
+      streamReadyVisit.play?.state === "ready" &&
+      /^[A-Za-z0-9_-]{24,64}$/.test(streamReadyVisit.play?.token || "") &&
+      streamReadyVisit.html.includes("/js/player.js"),
+    "Le même lien player, stable, passe automatiquement de l'attente au lecteur prêt avec un jeton éphémère"
+  );
+  const streamReadyStatus = await anon5.request(
+    "GET",
+    `/api/public/status/${streamId}?t=${encodeURIComponent(streamToken)}`
+  );
+  check(
+    streamReadyStatus.status === 200 &&
+      streamReadyStatus.data?.status === "ready" &&
+      streamReadyStatus.data?.stage === "done" &&
+      streamReadyStatus.data?.stageLabel === "Prêt" &&
+      streamReadyStatus.data?.percent === 100 &&
+      streamReadyStatus.data?.etaSeconds === 0 &&
+      streamReadyStatus.data?.ready === true,
+    "Statut public après traitement : état prêt (100 %, temps 0)"
+  );
+  const streamStatusJson = JSON.stringify(streamReadyStatus.data || {});
+  check(
+    !streamStatusJson.includes(streamId) &&
+      !streamStatusJson.includes(streamToken) &&
+      !streamStatusJson.includes(remoteBase) &&
+      !streamStatusJson.includes("slow-stream") &&
+      !/sourceRemote|workerName|downloadReceived|segments|path/i.test(streamStatusJson),
+    "Statut public d'un média prêt : aucune URL source, aucun jeton, aucun nom de fichier ni champ interne"
+  );
+  const streamMedia = await admin5n.request("GET", "/api/media?light=1");
+  const streamMediaItem = (streamMedia.data?.items || []).find((item) => item.id === streamId);
+  check(
+    streamMediaItem?.publicPlayerUrl === streamLink &&
+      streamMediaItem?.publicStatusUrl === `/status.html?job=${streamId}&t=${streamToken}`,
+    "Même lien public stable dans la fiche média après la fin du traitement"
   );
 
   // 2c) Repli MP4 avec index moov à la fin, sans Range : téléchargement complet
@@ -5464,6 +5803,15 @@ try {
     slowUploadResult.status === 202 && slowUploadResult.data?.jobId === slowUpload.id,
     "Envoi local lent relayé : accepté en 202 après la fin de l'envoi"
   );
+  check(
+    String(slowUploadResult.data?.publicPlayerUrl || "").startsWith(
+      `/player.html?job=${slowUpload.id}&t=`
+    ) &&
+      String(slowUploadResult.data?.publicStatusUrl || "").startsWith(
+        `/status.html?job=${slowUpload.id}&t=`
+      ),
+    "Envoi local relayé : le lien public du player et le lien de suivi sont renvoyés dès la réponse d'envoi"
+  );
   const relayJob = await waitJob(admin5n, slowUpload.id, 60000);
   check(
     relayJob.status === "done" &&
@@ -5496,6 +5844,171 @@ try {
       !fs.existsSync(path.join(DIR5, "outputs", truncId, "source")),
     "Lien tronqué en distribué : échec clair côté worker (taille vérifiée), aucune source sur le serveur"
   );
+  const truncLink = remoteRes.data?.publicPlayerUrl || "";
+  const truncToken = new URL(truncLink || "http://x/", "http://x").searchParams.get("t") || "";
+  const truncStatus = await anon5.request(
+    "GET",
+    `/api/public/status/${truncId}?t=${encodeURIComponent(truncToken)}`
+  );
+  check(
+    truncStatus.status === 200 &&
+      truncStatus.data?.status === "error" &&
+      truncStatus.data?.stage === "error" &&
+      truncStatus.data?.stageLabel === "Échec" &&
+      truncStatus.data?.ready === false &&
+      truncStatus.data?.message === PUBLIC_ERROR_MESSAGE &&
+      !/http|worker|source|chemin|tiktok/i.test(truncStatus.data?.message || ""),
+    "Statut public en échec : message clair et générique, sans détail interne du serveur ni URL source"
+  );
+  const truncWaitVisit = await openPublicPlayer(anon5, truncId, truncToken);
+  check(
+    truncWaitVisit.res.status === 200 &&
+      truncWaitVisit.play?.job === truncId &&
+      truncWaitVisit.play?.state === "error" &&
+      truncWaitVisit.play?.errorMessage === PUBLIC_ERROR_MESSAGE &&
+      !truncWaitVisit.play?.token,
+    "Player public en échec : écran d'erreur clair dans le player, sans jeton de lecture"
+  );
+
+  // Player public en attente : mise à jour depuis le statut public puis
+  // bascule automatique vers le lecteur dès que le média est prêt.
+  {
+    const playerRun = spawnSync(
+      process.execPath,
+      [
+        "--input-type=module",
+        "-e",
+        `
+import fs from "node:fs";
+import vm from "node:vm";
+const code = fs.readFileSync(process.env.PLAYER_JS, "utf8");
+const makeEl = () => ({
+  hidden: false,
+  textContent: "",
+  value: "",
+  href: "",
+  style: {},
+  attrs: {},
+  classList: {
+    _s: new Set(),
+    add(c) { this._s.add(c); },
+    remove(c) { this._s.delete(c); },
+    toggle(c, on) {
+      if (on === undefined) { this._s.has(c) ? this._s.delete(c) : this._s.add(c); }
+      else if (on) this._s.add(c);
+      else this._s.delete(c);
+    },
+    contains(c) { return this._s.has(c); },
+  },
+  setAttribute(k, v) { this.attrs[k] = String(v); },
+});
+const els = {
+  video: makeEl(), overlay: makeEl(), overlayText: makeEl(),
+  waitDetails: Object.assign(makeEl(), { hidden: true }),
+  waitStage: makeEl(), waitProgress: makeEl(), waitProgressFill: makeEl(),
+  waitPercent: makeEl(), waitEta: makeEl(),
+};
+els.overlayText.textContent = "Préparation du lecteur…";
+const body = makeEl();
+let reloaded = 0;
+let calls = 0;
+let mid = null;
+const fetchMock = async (url) => {
+  calls += 1;
+  if (calls === 1) {
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({ ok: true, status: "processing", stage: "converting", stageLabel: "Conversion de la vidéo", percent: 42, etaSeconds: 65, ready: false, message: null }),
+    };
+  }
+  mid = {
+    overlayText: els.overlayText.textContent,
+    stage: els.waitStage.textContent,
+    percent: els.waitPercent.textContent,
+    eta: els.waitEta.textContent,
+    width: els.waitProgressFill.style.width,
+    detailsHidden: els.waitDetails.hidden,
+    waitingClass: body.classList.contains("is-waiting"),
+    url,
+  };
+  return {
+    ok: true,
+    status: 200,
+    json: async () => ({ ok: true, status: "ready", stage: "done", stageLabel: "Prêt", percent: 100, etaSeconds: 0, ready: true, message: null }),
+  };
+};
+const sandbox = {
+  console,
+  URLSearchParams,
+  fetch: fetchMock,
+  setTimeout: (fn) => setTimeout(fn, 5),
+  clearTimeout,
+  document: {
+    hidden: false,
+    body,
+    getElementById: (id) => els[id] || null,
+    querySelector: () => null,
+    addEventListener() {},
+    removeEventListener() {},
+  },
+  navigator: {},
+  window: {
+    location: {
+      search: "?job=11111111-1111-4111-8111-111111111111&t=jetonstable12345678901234567890",
+      reload() { reloaded += 1; },
+    },
+    TK_PUBLIC_PLAY: {
+      job: "11111111-1111-4111-8111-111111111111",
+      state: "processing",
+      statusPath: "/api/public/status/11111111-1111-4111-8111-111111111111",
+    },
+  },
+};
+sandbox.globalThis = sandbox;
+vm.runInNewContext(code, sandbox);
+await new Promise((resolve) => setTimeout(resolve, 250));
+console.log(JSON.stringify({
+  mid,
+  reloaded,
+  calls,
+  finalPercent: els.waitPercent.textContent,
+  finalOverlay: els.overlayText.textContent,
+  detailsHidden: els.waitDetails.hidden,
+}));
+`,
+      ],
+      {
+        cwd: ROOT,
+        env: { ...process.env, PLAYER_JS: path.join(ROOT, "public", "js", "player.js") },
+        encoding: "utf8",
+      }
+    );
+    let out = null;
+    try {
+      out = JSON.parse((playerRun.stdout || "").trim().split("\n").pop());
+    } catch {
+      out = null;
+    }
+    if (!out) console.log("  player-run sortie :", playerRun.stdout, playerRun.stderr);
+    check(
+      out?.mid?.overlayText === "Traitement de votre média en cours, merci de patienter" &&
+        out?.mid?.stage === "Conversion de la vidéo" &&
+        out?.mid?.percent === "42 %" &&
+        out?.mid?.eta === "Temps estimé restant : ~1 min 05 s" &&
+        out?.mid?.width === "42%" &&
+        out?.mid?.detailsHidden === false &&
+        out?.mid?.waitingClass === true &&
+        out?.mid?.url === "/api/public/status/11111111-1111-4111-8111-111111111111?t=jetonstable12345678901234567890",
+      "Player public en attente : texte, étape, pourcentage, temps estimé et barre mis à jour depuis le statut public"
+    );
+    check(
+      out?.reloaded === 1 &&
+        out?.finalOverlay === "Vidéo prête, ouverture du lecteur…" &&
+        out?.finalPercent === "100 %",
+      "Player public en attente : bascule automatique vers le lecteur (rechargement) dès que le média est prêt"
+    );
+  }
 
   // 4) Lien qui bloque après quelques octets : abandon côté worker selon le
   // délai sans données, job en erreur, connexion refermée.
@@ -6367,7 +6880,8 @@ try {
       );
       const playerUi = fs.readFileSync(path.join(ROOT, "public", "js", "player.js"), "utf8");
       check(
-        /URL_SCAN_CONCURRENCY = 6/.test(tiktokLib) &&
+        /Traitement de votre média en cours, merci de patienter/.test(playerUi) &&
+          /URL_SCAN_CONCURRENCY = 6/.test(tiktokLib) &&
           /url-cache\.json/.test(tiktokLib) &&
           /prefetchImageUrls/.test(tiktokLib) &&
           /resolveImageUrlsBounded/.test(tiktokLib) &&
@@ -6383,6 +6897,26 @@ try {
           /MANIFEST_RETRY_DELAYS_MS/.test(playerUi) &&
           /\[502, 503, 504\]\.includes\(response\.status\)/.test(playerUi),
         "Player public : cache d'URLs rempli par la bibliothèque et conservé sur disque, scan TikTok partagé en vagues, préchauffage à l'ouverture du player et manifeste borné à 6 s avec 503 réessayé"
+      );
+      const publicStatusHtml = fs.readFileSync(path.join(ROOT, "public", "status.html"), "utf8");
+      const dashboardAppUi = fs.readFileSync(path.join(ROOT, "public", "js", "app.js"), "utf8");
+      const dashboardIndexUi = fs.readFileSync(path.join(ROOT, "public", "index.html"), "utf8");
+      const mediaDetailUi = fs.readFileSync(path.join(ROOT, "public", "js", "media.js"), "utf8");
+      check(
+        /Traitement de votre média en cours, merci de patienter/.test(playerUi) &&
+          /statusPath/.test(playerUi) &&
+          /WAIT_POLL_MS = 1500/.test(playerUi) &&
+          /window\.location\.reload\(\)/.test(playerUi) &&
+          /Traitement de votre média en cours, merci de patienter/.test(publicStatusHtml) &&
+          /\/api\/public\/status\//.test(publicStatusHtml) &&
+          /ACTIVE_POLL_MS = 1500/.test(publicStatusHtml) &&
+          /document\.hidden/.test(publicStatusHtml) &&
+          /showPublicLink\(payload\)/.test(dashboardAppUi) &&
+          /showPublicLink\(job\)/.test(dashboardAppUi) &&
+          /publicLinkBox/.test(dashboardIndexUi) &&
+          /publicStatusUrl/.test(dashboardAppUi) &&
+          /item\.publicPlayerUrl/.test(mediaDetailUi),
+        "Lien public immédiat dans Convertir/Médias, player en attente (sondage léger, bascule auto) et page /status.html autonome"
       );
 
       // ---------- Dashboard : rafraîchissement manuel avec liste identique ----------

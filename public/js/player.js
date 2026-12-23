@@ -1,6 +1,16 @@
 const video = document.getElementById("video");
 const overlay = document.getElementById("overlay");
 const overlayText = document.getElementById("overlayText");
+const waitDetails = document.getElementById("waitDetails");
+const waitStage = document.getElementById("waitStage");
+const waitProgress = document.getElementById("waitProgress");
+const waitProgressFill = document.getElementById("waitProgressFill");
+const waitPercent = document.getElementById("waitPercent");
+const waitEta = document.getElementById("waitEta");
+
+const WAIT_TITLE = "Traitement de votre média en cours, merci de patienter";
+const WAIT_POLL_MS = 1500;
+const WAIT_QUEUED_POLL_MS = 3000;
 
 function showOverlay(message, isError = false) {
   overlayText.textContent = message;
@@ -14,7 +24,131 @@ function hideOverlay() {
 
 function fail(message) {
   console.error(message);
+  if (waitDetails) waitDetails.hidden = true;
+  document.body?.classList?.remove?.("is-waiting");
   showOverlay(message, true);
+}
+
+function formatEta(seconds) {
+  if (!Number.isFinite(seconds) || seconds < 0) return null;
+  if (seconds < 60) return `${Math.round(seconds)} s`;
+  const total = Math.round(seconds);
+  const m = Math.floor(total / 60);
+  const s = total % 60;
+  if (m < 60) return `${m} min ${String(s).padStart(2, "0")} s`;
+  const h = Math.floor(m / 60);
+  return `${h} h ${String(m % 60).padStart(2, "0")} min`;
+}
+
+function statusUrlFor(statusPath) {
+  const token = new URLSearchParams(window.location.search).get("t") || "";
+  return `${statusPath}?t=${encodeURIComponent(token)}`;
+}
+
+function updateWaitView(data) {
+  const percent = Number.isFinite(Number(data?.percent))
+    ? Math.max(0, Math.min(100, Math.round(Number(data.percent))))
+    : 0;
+  if (waitDetails) waitDetails.hidden = false;
+  if (waitStage) waitStage.textContent = data?.stageLabel || "Préparation";
+  if (waitProgressFill) waitProgressFill.style.width = `${percent}%`;
+  if (waitProgress) waitProgress.setAttribute("aria-valuenow", String(percent));
+  if (waitPercent) waitPercent.textContent = `${percent} %`;
+  if (waitEta) {
+    const eta = formatEta(Number(data?.etaSeconds));
+    waitEta.textContent =
+      data?.status === "ready"
+        ? "Terminé"
+        : eta
+          ? `Temps estimé restant : ~${eta}`
+          : "Temps estimé : en cours d'estimation";
+  }
+}
+
+// Affiche l'écran d'attente du player public et interroge l'API de statut
+// publique à cadence légère. Dès que le média est prêt, la page est rechargée
+// pour recevoir son jeton de lecture éphémère et basculer sur le lecteur.
+async function watchProcessing(publicPlay) {
+  document.body?.classList?.add?.("is-waiting");
+  if (video) video.hidden = true;
+  overlay.hidden = false;
+  overlay.classList.remove("is-error");
+  overlayText.textContent = WAIT_TITLE;
+
+  const queued = publicPlay.state === "queued";
+  updateWaitView({
+    status: queued ? "queued" : "processing",
+    stageLabel: queued ? "En file d'attente" : "Préparation",
+    percent: 0,
+    etaSeconds: null,
+  });
+
+  const statusUrl = statusUrlFor(publicPlay.statusPath);
+  let stopped = false;
+  let failures = 0;
+  let timer = null;
+
+  const schedule = (ms) => {
+    if (stopped) return;
+    timer = setTimeout(async () => {
+      if (document.hidden) {
+        schedule(Math.max(ms, 1000));
+        return;
+      }
+      await poll();
+    }, ms);
+  };
+
+  const poll = async () => {
+    if (stopped) return;
+    let response;
+    try {
+      response = await fetch(statusUrl, { cache: "no-store" });
+    } catch {
+      failures += 1;
+      if (waitStage) waitStage.textContent = "Connexion instable, nouvelle tentative…";
+      schedule(Math.min(10000, WAIT_POLL_MS * (failures + 1)));
+      return;
+    }
+    if ([401, 403, 404, 410].includes(response.status)) {
+      stopped = true;
+      const payload = await response.json().catch(() => null);
+      fail(payload?.error || "Lien de suivi invalide ou expiré.");
+      return;
+    }
+    if (!response.ok) {
+      failures += 1;
+      schedule(Math.min(10000, WAIT_POLL_MS * (failures + 1)));
+      return;
+    }
+    let data;
+    try {
+      data = await response.json();
+    } catch {
+      failures += 1;
+      schedule(WAIT_POLL_MS * 2);
+      return;
+    }
+    failures = 0;
+    if (data?.status === "ready") {
+      stopped = true;
+      updateWaitView({ ...data, status: "ready", percent: 100, stageLabel: "Prêt" });
+      overlayText.textContent = "Vidéo prête, ouverture du lecteur…";
+      setTimeout(() => {
+        window.location.reload();
+      }, 350);
+      return;
+    }
+    if (data?.status === "error") {
+      stopped = true;
+      fail(data.message || "Le traitement de ce média a échoué.");
+      return;
+    }
+    updateWaitView(data);
+    schedule(data?.status === "queued" ? WAIT_QUEUED_POLL_MS : WAIT_POLL_MS);
+  };
+
+  await poll();
 }
 
 async function ensureServiceWorker() {
@@ -39,16 +173,30 @@ async function ensureServiceWorker() {
 
 async function main() {
   const params = new URLSearchParams(window.location.search);
-  // Mode public : le serveur injecte un jeton de lecture éphémère lié à l'IP
-  // du visiteur à chaque ouverture de la page (le jeton stable du lien de
-  // partage n'est jamais utilisé pour lire la playlist). La playlist et la
-  // clé passent par tk-cdn ; les segments sont lus directement sur le CDN
-  // TikTok et décodés par le service worker.
+  // Mode public : le serveur injecte soit un jeton de lecture éphémère lié à
+  // l'IP du visiteur (média prêt), soit l'état d'attente (média en cours de
+  // traitement). Le jeton stable du lien de partage n'est jamais utilisé pour
+  // lire la playlist ; il sert uniquement à consulter le statut public.
   const publicPlay =
     window.TK_PUBLIC_PLAY && typeof window.TK_PUBLIC_PLAY === "object"
       ? window.TK_PUBLIC_PLAY
       : null;
-  const isPublic = Boolean(publicPlay?.job && publicPlay?.token);
+  const isPublic = Boolean(publicPlay?.job);
+  if (isPublic && publicPlay.state === "error") {
+    document.body?.classList?.add?.("is-waiting");
+    if (video) video.hidden = true;
+    if (waitDetails) waitDetails.hidden = true;
+    return showOverlay(
+      typeof publicPlay.errorMessage === "string" && publicPlay.errorMessage
+        ? publicPlay.errorMessage
+        : "Le traitement de ce média a échoué.",
+      true
+    );
+  }
+  if (isPublic && (publicPlay.state === "processing" || publicPlay.state === "queued")) {
+    return watchProcessing(publicPlay);
+  }
+  const hasPlayToken = Boolean(publicPlay?.token);
   const job = isPublic ? String(publicPlay.job) : params.get("job");
   if (!job) return fail("Identifiant de vidéo manquant.");
 
@@ -73,6 +221,9 @@ async function main() {
         backLink.hidden = true;
       }
     }
+  }
+  if (isPublic && !hasPlayToken) {
+    return fail("Jeton de lecture manquant : recharge la page du player.");
   }
   const basePath = isPublic
     ? `/api/public/player/${encodeURIComponent(job)}`

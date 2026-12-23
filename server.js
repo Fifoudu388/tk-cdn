@@ -65,6 +65,7 @@ import {
   findMediaEntryById,
   findPublicFolderAccess,
   findPublicMediaAccess,
+  getItemPublicToken,
   getMediaState,
   importMediaStore,
   mediaStoreSummary,
@@ -93,6 +94,7 @@ import {
 } from "./lib/media.js";
 import { rewritePlaylist, validateWorkerPlaylist } from "./lib/playlist.js";
 import { renderPublicFolderError, renderPublicFolderPage } from "./lib/public-folder.js";
+import { buildPublicStatus, PUBLIC_ERROR_MESSAGE } from "./lib/public-status.js";
 import {
   formatRemoteBytes,
   formatRemoteDuration,
@@ -632,6 +634,7 @@ const PUBLIC_STATIC_PATHS = new Set([
   "/sw.js",
   "/js/png-payload.js",
   "/player.html",
+  "/status.html",
   "/js/player.js",
   "/vendor/hls.min.js",
 ]);
@@ -647,6 +650,7 @@ const PUBLIC_STATIC_PATHS = new Set([
 // contrôle de session : il ne demande jamais d'authentification.
 const CORS_PUBLIC_PLAYER_PATHS = new Set([
   "/player.html",
+  "/status.html",
   "/style.css",
   "/sw.js",
   "/js/player.js",
@@ -662,7 +666,9 @@ const CORS_EXPOSED_HEADERS =
 
 function isPublicPlayerCorsPath(pathname) {
   return (
-    CORS_PUBLIC_PLAYER_PATHS.has(pathname) || pathname.startsWith("/api/public/player/")
+    CORS_PUBLIC_PLAYER_PATHS.has(pathname) ||
+    pathname.startsWith("/api/public/player/") ||
+    pathname.startsWith("/api/public/status/")
   );
 }
 
@@ -706,6 +712,7 @@ app.use((req, res, next) => {
   if (req.method === "GET" && req.path.startsWith("/hls-direct/")) return next();
   // Lecteur public et dossier partagé : chaque route vérifie son jeton.
   if (req.method === "GET" && req.path.startsWith("/api/public/player/")) return next();
+  if (req.method === "GET" && req.path.startsWith("/api/public/status/")) return next();
   if (req.method === "GET" && req.path.startsWith("/api/public/folder/")) return next();
   if (req.method === "GET" && req.path.startsWith("/partage/")) return next();
   const user = getSessionUser(req);
@@ -751,7 +758,37 @@ function sendPublicTextError(res, status, message) {
   res.type("text/plain").send(message);
 }
 
-// Vérifie le lien de partage stable d'un média et que la vidéo est prête.
+// URL publiques stables d'un média (lecteur avec attente + page de suivi).
+// Le jeton est créé dès la création du job ; à défaut (ancien job), il est
+// créé ici à la demande. Aucune de ces URL n'expose le reste du site.
+function publicUrlsForJob(job) {
+  if (!job?.id || !UUID_RE.test(String(job.id))) {
+    return { publicPlayerUrl: null, publicStatusUrl: null };
+  }
+  const id = String(job.id).toLowerCase();
+  let token = getItemPublicToken(id);
+  if (!token) {
+    const owner = job.owner || config.admin?.user || null;
+    if (owner) {
+      try {
+        token = ensureItemPublicToken(owner, id);
+      } catch (err) {
+        console.warn(`[job ${id}] jeton public :`, err.message);
+      }
+    }
+  }
+  if (!token) return { publicPlayerUrl: null, publicStatusUrl: null };
+  const suffix = `job=${encodeURIComponent(id)}&t=${encodeURIComponent(token)}`;
+  return {
+    publicPlayerUrl: `/player.html?${suffix}`,
+    publicStatusUrl: `/status.html?${suffix}`,
+  };
+}
+
+// Vérifie le lien de partage stable d'un média. La vidéo peut être en cours de
+// traitement : le player affiche alors l'attente et bascule tout seul quand
+// elle est prête. Seuls un média absent, en corbeille ou un jeton invalide
+// sont refusés.
 function resolveShareLink(rawJobId, rawToken) {
   const jobId = String(rawJobId || "").toLowerCase();
   const token = typeof rawToken === "string" ? rawToken : "";
@@ -772,9 +809,6 @@ function resolveShareLink(rawJobId, rawToken) {
   if (!job || !ownsJob(job, { username: access.username })) {
     return { status: 404, message: "Vidéo introuvable ou retirée." };
   }
-  if (job.status !== "done" || !Array.isArray(job.segments) || job.segments.length === 0) {
-    return { status: 404, message: "Cette vidéo n'est pas prête à être lue." };
-  }
   return { status: 200, job, jobId, username: access.username };
 }
 
@@ -790,6 +824,36 @@ app.get("/player.html", async (req, res) => {
   if (tokenParam) {
     const link = resolveShareLink(jobParam, tokenParam);
     if (link.status !== 200) return sendPublicPageError(res, link.status, link.message);
+    const readyJob =
+      link.job.status === "done" &&
+      Array.isArray(link.job.segments) &&
+      link.job.segments.length > 0;
+    if (!readyJob) {
+      const failed = ["error", "recovered", "done"].includes(link.job.status);
+      const state = failed
+        ? "error"
+        : link.job.status === "queued"
+          ? "queued"
+          : "processing";
+      const waitConfig = JSON.stringify({
+        job: link.jobId,
+        state,
+        statusPath: `/api/public/status/${encodeURIComponent(link.jobId)}`,
+        ...(failed ? { errorMessage: PUBLIC_ERROR_MESSAGE } : {}),
+      }).replace(/</g, "\\u003c");
+      try {
+        const html = assets.readHtml(playerPagePath);
+        if (!html) throw new Error("Page du player introuvable.");
+        const injected = html.replace(
+          "<!--TK_PLAY_CONFIG-->",
+          `<script>window.TK_PUBLIC_PLAY = ${waitConfig};</script>`
+        );
+        return res.type("html").send(injected);
+      } catch {
+        console.error("[public player] page indisponible");
+        return sendPublicPageError(res, 500, "Impossible d'afficher le lecteur pour le moment.");
+      }
+    }
     const ip = clientIpFromRequest(req);
     const play = createPublicPlayToken(link.jobId, link.username, ip);
     if (!play) {
@@ -803,6 +867,7 @@ app.get("/player.html", async (req, res) => {
       if (!html) throw new Error("Page du player introuvable.");
       const playConfig = JSON.stringify({
         job: link.jobId,
+        state: "ready",
         token: play.token,
         expiresAt: play.expiresAt,
         ttlSeconds: config.publicPlayTtlSeconds,
@@ -825,6 +890,43 @@ app.get("/player.html", async (req, res) => {
     );
   }
   if (!assets.sendEntry(req, res, playerPagePath)) return res.status(404).end();
+});
+
+// Statut public assaini d'un média : utile au player en attente et à la page
+// /status.html, intégrable dans Visionary. Authentification par le même jeton
+// de partage stable que le lien du player ; aucune donnée interne.
+function sendPublicJsonError(res, status, message) {
+  res.status(status);
+  res.setHeader("Cache-Control", "no-store, max-age=0");
+  res.setHeader("Pragma", "no-cache");
+  res.setHeader("X-Robots-Tag", "noindex, nofollow");
+  res.json({ ok: false, error: message });
+}
+
+app.get("/api/public/status/:jobId", (req, res) => {
+  res.setHeader("Cache-Control", "no-store, max-age=0");
+  res.setHeader("Pragma", "no-cache");
+  res.setHeader("X-Robots-Tag", "noindex, nofollow");
+  const jobId = String(req.params.jobId || "").toLowerCase();
+  const token = typeof req.query.t === "string" ? req.query.t : "";
+  if (!UUID_RE.test(jobId)) {
+    return sendPublicJsonError(res, 404, "Média introuvable ou retiré.");
+  }
+  if (!token) {
+    return sendPublicJsonError(res, 401, "Jeton de partage manquant.");
+  }
+  const access = findPublicMediaAccess(jobId, token);
+  if (access.status === "trashed") {
+    return sendPublicJsonError(res, 404, "Ce média n'est plus disponible (corbeille).");
+  }
+  if (access.status !== "ok") {
+    return sendPublicJsonError(res, 403, "Lien public invalide ou média retiré.");
+  }
+  const job = getJob(jobId);
+  if (!job || !ownsJob(job, { username: access.username })) {
+    return sendPublicJsonError(res, 404, "Vidéo introuvable ou retirée.");
+  }
+  res.json(buildPublicStatus(job));
 });
 
 // Fichiers statiques servis depuis la mémoire (gzip/brotli, ETag, cache long
@@ -1471,10 +1573,11 @@ async function collectContents(user, { includeSegments = true } = {}) {
     const content = contentFromJob(job, libraryByJob, { includeSegments });
     // Bouton « Copier le lien m3u8 » : admin uniquement, jamais envoyé aux users.
     if (isAdmin && content.archivable) content.m3u8Direct = true;
-    if (content.origin === "local" && content.status === "done" && content.playerUrl) {
+    if (content.origin === "local") {
       try {
         const token = ensureItemPublicToken(user.username, content.id);
         content.publicPlayerUrl = `/player.html?job=${encodeURIComponent(content.id)}&t=${encodeURIComponent(token)}`;
+        content.publicStatusUrl = `/status.html?job=${encodeURIComponent(content.id)}&t=${encodeURIComponent(token)}`;
       } catch (err) {
         console.warn(`[media ${content.id}] jeton public :`, err.message);
       }
@@ -1879,6 +1982,7 @@ app.post("/api/media/:id/public-link/reset", (req, res) => {
       ok: true,
       id,
       publicPlayerUrl: `/player.html?job=${encodeURIComponent(id)}&t=${encodeURIComponent(token)}`,
+      publicStatusUrl: `/status.html?job=${encodeURIComponent(id)}&t=${encodeURIComponent(token)}`,
       ttlSeconds: config.publicPlayTtlSeconds,
     });
   } catch (err) {
@@ -3050,7 +3154,8 @@ app.post("/upload", requireTiktok, upload.single("video"), async (req, res) => {
   if (!req.file?.jobId) {
     return res.status(400).json({ error: "Aucune vidéo reçue (champ « video »)." });
   }
-  res.status(202).json({ jobId: req.file.jobId });
+  const job = getJob(req.file.jobId);
+  res.status(202).json({ jobId: req.file.jobId, ...publicUrlsForJob(job) });
 });
 
 // Ajout d'un média par lien : le serveur télécharge le lien (avec Referer et
@@ -3112,7 +3217,7 @@ app.post(
         console.log(
           `[job ${job.id}] lien mis en file pour un worker : ${sourceLog} (${probe.kind === "hls" ? "playlist HLS, taille inconnue" : probe.size ? formatRemoteBytes(probe.size) : "taille inconnue"}) — aucun téléchargement sur le serveur`
         );
-        res.status(202).json({ jobId: job.id });
+        res.status(202).json({ jobId: job.id, ...publicUrlsForJob(job) });
       } catch (err) {
         const status = Number.isFinite(err?.statusCode)
           ? err.statusCode
@@ -3184,7 +3289,7 @@ app.post(
           );
         }
       );
-      res.status(202).json({ jobId: job.id });
+      res.status(202).json({ jobId: job.id, ...publicUrlsForJob(job) });
     } catch (err) {
       try {
         remote.stream.destroy();
@@ -3210,7 +3315,7 @@ app.get("/api/jobs/:id", (req, res) => {
     return res.status(404).json({ error: "Traitement introuvable." });
   }
   res.setHeader("Cache-Control", "no-store");
-  res.json(publicJob(job));
+  res.json({ ...publicJob(job), ...publicUrlsForJob(job) });
 });
 
 // ---------- Status : suivi en direct de toutes les conversions ----------

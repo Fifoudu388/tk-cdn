@@ -10,6 +10,11 @@ const errorBox = document.getElementById("errorBox");
 const resultCard = document.getElementById("resultCard");
 const playerLink = document.getElementById("playerLink");
 const playerFrame = document.getElementById("playerFrame");
+const publicLinkBox = document.getElementById("publicLinkBox");
+const publicLinkInput = document.getElementById("publicLinkInput");
+const copyPublicLinkBtn = document.getElementById("copyPublicLink");
+const openPublicLink = document.getElementById("openPublicLink");
+const statusPublicLink = document.getElementById("statusPublicLink");
 
 const videoInput = document.getElementById("videoInput");
 const mediaUrlInput = document.getElementById("mediaUrlInput");
@@ -303,6 +308,53 @@ function resetSteps() {
   }
 }
 
+function absoluteUrl(url) {
+  try {
+    return new URL(url, window.location.origin).href;
+  } catch {
+    return url;
+  }
+}
+
+// Affiche le lien public stable dès que le job existe (avant la fin du
+// traitement) : il peut être collé tout de suite dans Visionary.
+function showPublicLink(job) {
+  if (!publicLinkBox || !job?.publicPlayerUrl) return;
+  const playerUrl = absoluteUrl(job.publicPlayerUrl);
+  publicLinkInput.value = playerUrl;
+  if (openPublicLink) openPublicLink.href = playerUrl;
+  if (statusPublicLink) {
+    statusPublicLink.href = job.publicStatusUrl
+      ? absoluteUrl(job.publicStatusUrl)
+      : playerUrl.replace(/\/player\.html\?/, "/status.html?");
+  }
+  publicLinkBox.hidden = false;
+}
+
+function hidePublicLink() {
+  if (!publicLinkBox) return;
+  publicLinkBox.hidden = true;
+  if (publicLinkInput) publicLinkInput.value = "";
+}
+
+async function copyPublicLink() {
+  const value = publicLinkInput?.value || "";
+  if (!value) return;
+  try {
+    await navigator.clipboard.writeText(value);
+    if (copyPublicLinkBtn) copyPublicLinkBtn.textContent = "Copié";
+  } catch {
+    publicLinkInput.select?.();
+    document.execCommand?.("copy");
+    if (copyPublicLinkBtn) copyPublicLinkBtn.textContent = "Copié";
+  }
+  setTimeout(() => {
+    if (copyPublicLinkBtn) copyPublicLinkBtn.textContent = "Copier";
+  }, 1600);
+}
+
+copyPublicLinkBtn?.addEventListener("click", copyPublicLink);
+
 async function uploadRemoteMedia({ url, referer, origin, seg, jobId }) {
   const res = await fetch("/upload-url", {
     method: "POST",
@@ -389,6 +441,7 @@ form.addEventListener("submit", async (event) => {
 
   errorBox.hidden = true;
   resultCard.hidden = true;
+  hidePublicLink();
   progressCard.hidden = false;
   resetSteps();
   progressDetail.textContent = remoteUrl ? "Téléchargement du lien…" : "Envoi de la vidéo…";
@@ -434,6 +487,7 @@ form.addEventListener("submit", async (event) => {
     clearUpload(jobId);
     if (token !== trackToken) return;
 
+    showPublicLink(payload);
     window.TkStatus?.refresh?.();
     submitBtn.disabled = false;
     rememberActiveJob(payload.jobId || jobId);
@@ -601,6 +655,7 @@ async function followJob(jobId, token) {
       throw new Error(job?.error || `Erreur serveur (HTTP ${response.status}).`);
     }
     if (token !== trackToken) return;
+    showPublicLink(job);
 
     if (job.status === "error") {
       forgetActiveJob();
@@ -636,6 +691,7 @@ async function resumeActiveJob() {
     errorBox.hidden = true;
     progressCard.hidden = false;
     resetSteps();
+    showPublicLink(job);
     renderJob(job);
 
     if (job.status === "error") {

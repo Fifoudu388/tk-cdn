@@ -67,9 +67,14 @@ Ce guide décrit exactement comment ajouter, configurer, sécuriser et dépanner
 | Exécuter FFmpeg et chiffrer en AES-128 | Seulement pour le worker local intégré ou le mode direct | Oui |
 | Envoyer les PNG et les segments sur TikTok | Seulement en mode direct ou worker local | Oui |
 | Recevoir la progression et la playlist | Oui, avec validation stricte | Envoie |
-| Marquer le contenu prêt, créer le lien public | Oui | Non |
+| Afficher le player en attente et la page de suivi publique | Oui : `/player.html` et `/status.html` interrogent `/api/public/status/<id>` | Non |
+| Créer le lien public stable dès la création du job (média en attente ou prêt) | Oui (le jeton est créé côté Dashboard) | Non (le worker ne reçoit jamais le jeton public) |
 | Envoyer l'archive sur Dropbox | Oui, toujours | Non |
 | Supprimer les fichiers temporaires du job | Oui après réussite | Oui à la fin du job |
+
+### Lien public et suivi pendant le traitement
+
+Le lien public stable d'un média (`/player.html?job=<id>&t=<jeton>`) et le lien de suivi (`/status.html?job=<id>&t=<jeton>`) sont créés par le Dashboard dès la création du job, puis renvoyés par `POST /upload`, `POST /upload-url` et `GET /api/jobs/:id`. Ils fonctionnent aussi quand le job est en file ou en cours sur un worker : le player affiche l'attente (étape, pourcentage, temps estimé) en interrogeant `GET /api/public/status/<id>?t=<jeton>` toutes les 1,5 s, puis bascule sur le lecteur dès que le média est prêt. La page `/status.html` offre le même suivi sans compte. Le worker n'a rien à faire pour cela et ne reçoit jamais le jeton public ; aucune mise à jour du paquet worker n'est nécessaire pour cette fonctionnalité.
 
 ### Ce que le worker reçoit du Dashboard
 

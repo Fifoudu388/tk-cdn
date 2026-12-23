@@ -1,0 +1,210 @@
+<!doctype html>
+<html lang="fr">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="robots" content="noindex, nofollow" />
+    <title>Suivi du média — TK-CDN</title>
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect width='24' height='24' rx='6' fill='%238b7cff'/%3E%3Cpath d='M9 6.5v11l8.5-5.5z' fill='white'/%3E%3C/svg%3E" />
+    <link rel="preload" href="/fonts/inter-latin.woff2" as="font" type="font/woff2" crossorigin />
+    <link rel="preload" href="/fonts/sora-latin.woff2" as="font" type="font/woff2" crossorigin />
+    <link rel="stylesheet" href="/style.css" />
+  </head>
+  <body class="share-page public-status-page">
+    <div class="share-backdrop" aria-hidden="true"></div>
+    <header class="share-top">
+      <div class="share-brand">
+        <span class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="currentColor"><path d="M8 5.2v13.6a.6.6 0 0 0 .92.5l10.6-6.8a.6.6 0 0 0 0-1L8.92 4.7A.6.6 0 0 0 8 5.2Z" /></svg>
+        </span>
+        <span class="brand-name">tk<span>-cdn</span></span>
+      </div>
+      <span class="share-private-pill">Suivi sans compte</span>
+    </header>
+    <main class="share-shell">
+      <section class="share-hero">
+        <p class="eyebrow">Suivi du média</p>
+        <h1 id="statusTitle">Chargement du suivi…</h1>
+        <p class="share-lead" id="statusLead">Vérification de l'avancement du traitement.</p>
+      </section>
+
+      <section id="statusCard" class="public-status-card" aria-live="polite">
+        <div class="public-status-head">
+          <span id="statusStage" class="public-status-stage">Préparation</span>
+          <strong id="statusPercent" class="public-status-percent">0 %</strong>
+        </div>
+        <div id="statusProgress" class="public-status-progress" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-label="Avancement du traitement">
+          <span id="statusProgressFill" class="public-status-progress-fill"></span>
+        </div>
+        <p id="statusEta" class="public-status-eta">Temps estimé : en cours d'estimation</p>
+        <p id="statusMessage" class="public-status-message" hidden></p>
+        <div id="statusActions" class="public-status-actions" hidden>
+          <a id="statusPlayerLink" class="btn primary" href="#">Ouvrir le lecteur</a>
+        </div>
+      </section>
+
+      <footer class="share-foot">
+        <p>Le suivi se met à jour automatiquement pendant le traitement. Aucune donnée personnelle ni information interne du serveur n'est affichée sur cette page.</p>
+      </footer>
+    </main>
+
+    <script>
+      (() => {
+        const $ = (id) => document.getElementById(id);
+        const titleEl = $("statusTitle");
+        const leadEl = $("statusLead");
+        const stageEl = $("statusStage");
+        const percentEl = $("statusPercent");
+        const progressEl = $("statusProgress");
+        const fillEl = $("statusProgressFill");
+        const etaEl = $("statusEta");
+        const messageEl = $("statusMessage");
+        const actionsEl = $("statusActions");
+        const playerLinkEl = $("statusPlayerLink");
+
+        const PROCESSING_TITLE = "Traitement de votre média en cours, merci de patienter";
+        const ACTIVE_POLL_MS = 1500;
+        const QUEUED_POLL_MS = 3000;
+
+        const params = new URLSearchParams(window.location.search);
+        const job = params.get("job") || "";
+        const token = params.get("t") || "";
+
+        let stopped = false;
+        let failures = 0;
+        let timer = null;
+
+        function formatEta(seconds) {
+          if (!Number.isFinite(seconds) || seconds < 0) return null;
+          if (seconds < 60) return `${Math.round(seconds)} s`;
+          const total = Math.round(seconds);
+          const m = Math.floor(total / 60);
+          const s = total % 60;
+          if (m < 60) return `${m} min ${String(s).padStart(2, "0")} s`;
+          const h = Math.floor(m / 60);
+          return `${h} h ${String(m % 60).padStart(2, "0")} min`;
+        }
+
+        function setProgress(percent) {
+          const value = Number.isFinite(percent) ? Math.max(0, Math.min(100, Math.round(percent))) : 0;
+          fillEl.style.width = `${value}%`;
+          progressEl.setAttribute("aria-valuenow", String(value));
+          percentEl.textContent = `${value} %`;
+        }
+
+        function showTerminalError(message) {
+          stopped = true;
+          titleEl.textContent = "Suivi indisponible";
+          leadEl.textContent = "Ce lien de suivi ne permet pas de consulter ce média.";
+          stageEl.textContent = "Lien invalide";
+          setProgress(0);
+          etaEl.hidden = true;
+          messageEl.textContent = message || "Lien de suivi invalide ou expiré.";
+          messageEl.hidden = false;
+          actionsEl.hidden = true;
+        }
+
+        function render(data) {
+          const status = data && typeof data === "object" ? data.status : "";
+          if (status === "ready") {
+            stopped = true;
+            document.body.classList.add("is-ready");
+            titleEl.textContent = "Votre média est prêt";
+            leadEl.textContent = "Le traitement est terminé : le lecteur est disponible.";
+            stageEl.textContent = data.stageLabel || "Prêt";
+            setProgress(100);
+            etaEl.textContent = "Traitement terminé";
+            messageEl.hidden = true;
+            actionsEl.hidden = false;
+            playerLinkEl.href = `/player.html?job=${encodeURIComponent(job)}&t=${encodeURIComponent(token)}`;
+            return;
+          }
+          if (status === "error") {
+            stopped = true;
+            document.body.classList.add("is-error");
+            titleEl.textContent = "Le traitement a échoué";
+            leadEl.textContent = "Le média n'a pas pu être préparé.";
+            stageEl.textContent = data.stageLabel || "Échec";
+            setProgress(data.percent);
+            etaEl.hidden = true;
+            messageEl.textContent =
+              data.message || "Le traitement de ce média a échoué. Contacte la personne qui t'a partagé ce lien pour renvoyer la vidéo.";
+            messageEl.hidden = false;
+            actionsEl.hidden = true;
+            return;
+          }
+          titleEl.textContent = PROCESSING_TITLE;
+          leadEl.textContent =
+            status === "queued"
+              ? "Votre média est en file d'attente. Cette page se met à jour automatiquement."
+              : "Votre média est en cours de préparation. Cette page se met à jour automatiquement.";
+          stageEl.textContent = data.stageLabel || "Préparation";
+          setProgress(data.percent);
+          etaEl.hidden = false;
+          const eta = formatEta(Number(data.etaSeconds));
+          etaEl.textContent = eta
+            ? `Temps estimé restant : ~${eta}`
+            : "Temps estimé : en cours d'estimation";
+          messageEl.hidden = true;
+          actionsEl.hidden = true;
+        }
+
+        function schedule(ms) {
+          if (stopped) return;
+          timer = setTimeout(async () => {
+            if (document.hidden) {
+              schedule(Math.max(ms, 1000));
+              return;
+            }
+            await poll();
+          }, ms);
+        }
+
+        async function poll() {
+          if (stopped) return;
+          let response;
+          try {
+            response = await fetch(
+              `/api/public/status/${encodeURIComponent(job)}?t=${encodeURIComponent(token)}`,
+              { cache: "no-store" }
+            );
+          } catch {
+            failures += 1;
+            leadEl.textContent = "Connexion instable, nouvelle tentative automatique…";
+            schedule(Math.min(10000, ACTIVE_POLL_MS * (failures + 1)));
+            return;
+          }
+          if ([401, 403, 404, 410].includes(response.status)) {
+            const payload = await response.json().catch(() => null);
+            showTerminalError(payload && payload.error);
+            return;
+          }
+          if (!response.ok) {
+            failures += 1;
+            schedule(Math.min(10000, ACTIVE_POLL_MS * (failures + 1)));
+            return;
+          }
+          let data;
+          try {
+            data = await response.json();
+          } catch {
+            failures += 1;
+            schedule(ACTIVE_POLL_MS * 2);
+            return;
+          }
+          failures = 0;
+          render(data);
+          if (!stopped) {
+            schedule(data.status === "queued" ? QUEUED_POLL_MS : ACTIVE_POLL_MS);
+          }
+        }
+
+        if (!job || !token) {
+          showTerminalError("Lien de suivi incomplet : ouvre le lien fourni avec le média.");
+          return;
+        }
+        poll();
+      })();
+    </script>
+  </body>
+</html>

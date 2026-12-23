@@ -234,6 +234,16 @@
             <p id="progressDetail" class="muted">Envoi de la vidéo…</p>
             <a class="status-link" href="#status">Voir toutes les conversions dans Status</a>
           </div>
+          <div id="publicLinkBox" class="media-public-link public-link-box" hidden>
+            <label for="publicLinkInput">Lien public du lecteur (disponible tout de suite, à coller dans Visionary)</label>
+            <div class="media-public-link-row">
+              <input id="publicLinkInput" type="text" readonly aria-label="Lien public du lecteur" />
+              <button type="button" id="copyPublicLink" class="btn ghost btn-sm"><span>Copier</span></button>
+              <a id="openPublicLink" class="btn ghost btn-sm" href="#" target="_blank" rel="noopener"><span>Ouvrir</span></a>
+              <a id="statusPublicLink" class="btn ghost btn-sm" href="#" target="_blank" rel="noopener"><span>Suivi</span></a>
+            </div>
+            <p class="muted">Pendant le traitement, le lecteur affiche l'avancement et bascule tout seul sur la vidéo dès qu'elle est prête.</p>
+          </div>
           <p id="errorBox" class="callout error" hidden></p>
         </section>
 

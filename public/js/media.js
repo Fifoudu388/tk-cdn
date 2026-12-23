@@ -960,7 +960,7 @@
           </div>
         </div>
         ${
-          playable && item.publicPlayerUrl
+          item.origin === "local" && item.publicPlayerUrl && !item.trashedAt
             ? `<div class="media-public-link">
                  <label for="mediaPublicLinkInput">Lien public (lecture sans compte)</label>
                  <div class="media-public-link-row">
@@ -1633,6 +1633,8 @@
         icon: ICON.play,
         onClick: () => playItem(item),
       });
+    }
+    if (item.publicPlayerUrl) {
       entries.push({
         label: "Copier le lien public",
         icon: ICON.link,
