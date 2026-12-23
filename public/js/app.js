@@ -492,7 +492,7 @@ function renderJob(job) {
   if (stage === "downloading") {
     const received = Number(job.downloadReceived) || 0;
     const total = Number(job.downloadTotal || job.size) || 0;
-    const parts = ["Téléchargement du lien"];
+    const parts = [job.workerName ? "Téléchargement de la source" : "Téléchargement du lien"];
     parts.push(percent != null ? `${percent} %` : "calcul…");
     parts.push(
       total > 0
@@ -522,6 +522,16 @@ function renderJob(job) {
     parts.push(percent != null ? `${percent} %` : "calcul…");
     if (Number.isFinite(job.speed) && job.speed > 0) {
       parts.push(`vitesse ${job.speed.toFixed(1).replace(".", ",")}×`);
+    }
+    if (job.downloadReceived != null) {
+      const received = Number(job.downloadReceived) || 0;
+      const sourceTotal = Number(job.downloadTotal) || 0;
+      if (sourceTotal > 0 ? received < sourceTotal : received > 0) {
+        const pct = sourceTotal > 0 ? ` (${Math.min(100, Math.floor((received / sourceTotal) * 100))} %)` : "";
+        parts.push(
+          `source ${formatFileSize(received)}${sourceTotal > 0 ? ` / ${formatFileSize(sourceTotal)}` : ""}${pct}`
+        );
+      }
     }
     const total = job.segmentsTotal || job.segmentsEstimated;
     if (total) parts.push(`segments ${job.segmentsGenerated ?? 0}/${total}`);

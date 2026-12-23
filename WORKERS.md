@@ -203,6 +203,7 @@ Puis redéploie/redémarre le Dashboard pour que les variables soient prises en 
 | `WORKER_CONCURRENCY` | Nombre de jobs simultanés demandés | `1` | Non | Borné entre 1 et 8, puis plafonné par la capacité du worker enregistré (jeton dédié) |
 | `WORKER_POLL_MS` | Intervalle entre deux demandes de job (`claim`) | `60000` ms (une fois par minute) | Non | Borné entre 100 et 300000 ms |
 | `WORKER_HEARTBEAT_MS` | Intervalle entre deux heartbeats | `60000` ms | Non | Borné entre 200 et 300000 ms. Si non défini, le serveur impose `min(60000, max(200, bail/3))` (60 s avec le bail par défaut de 180 s) |
+| `WORKER_RANGE_CONNECTIONS` | Connexions parallèles par requêtes `Range` pour un lien qui accepte `Accept-Ranges: bytes` | `4` | Non | Borné entre 1 et 8. En dessous de 32 Ko, une seule connexion est utilisée. Sans `Accept-Ranges` ou si `Range` est ignoré (HTTP 200), repli automatique sur une seule connexion |
 | `DATA_DIR` | Dossier de travail du worker | `os.tmpdir()/tkcdn-worker` en local ; `/data` dans l'image Docker | Non | Exemple local : `D:\tkcdn-worker` ou `/var/tmp/tkcdn-worker` ; doit avoir de la place pour source + segments |
 | `FFMPEG_PATH` | Chemin du binaire FFmpeg | Vide → `ffmpeg-static` | Non | Dans l'image Docker : `/usr/bin/ffmpeg` (déjà défini) |
 | `TIKTOK_ORG_ID` | Identifiant TikTok propre au worker | Vide → reçu du serveur | Non | S'il est défini avec `TIKTOK_COOKIE`, il est prioritaire sur celui du serveur |
@@ -707,19 +708,23 @@ Fichiers associés :
 
 ### Sur le worker
 
-Le worker télécharge la source complète dans son propre dossier de travail :
+Par défaut, le worker **ne stocke pas la source complète** : il alimente FFmpeg en flux (`pipe:0`) pendant le téléchargement, pour un lien comme pour un envoi relayé. Un fichier `source` n'apparaît dans son dossier de travail que pour le **repli MP4 dont l'index (`moov`) est à la fin**, ou pour un format non lisible en pipe : dans ce cas seulement, le fichier est téléchargé en entier sur le worker (jamais sur Wispbyte), vérifié, puis converti.
 
 ```text
 <DATA_DIR worker>/outputs/<id>/
-  source        (vidéo originale téléchargée, max 8 Go)
+  source        (seulement en repli MP4 moov à la fin ou format non lisible en flux ; max 8 Go)
+  source.part.* (temporaire pendant un téléchargement par plages parallèles, supprimé après lecture)
   enc.key       (clé AES du job, écrite depuis keyHex)
   enc.keyinfo   (référence de clé pour FFmpeg)
   seg_*.ts      (un ou deux segments en cours : le pipeline met FFmpeg en pause quand 2 segments attendent)
   master.m3u8   (playlist produite par FFmpeg)
 ```
 
-- **Avant de télécharger** : le serveur envoie la taille connue de la source (fichier, lien avec `Content-Length` ou taille envoyée par le navigateur) ; le worker vérifie l'espace libre pour l'espace de travail (≈ 128 Mo) puis pour la source + l'espace de travail (`checkSpoolDiskSpace(taille)`). Pour un lien, le worker télécharge directement l'URL d'origine (`sourceRemote`) et refait le contrôle avec l'en-tête `Content-Length` de la réponse avant d'écrire la source.
-- **Après le téléchargement** : il contrôle la taille réelle du fichier téléchargé (plafond 8 Go) puis l'espace de travail restant. L'espace libre mesuré tient déjà compte de la source qui occupe le disque.
+- **Avant de télécharger** : le serveur envoie la taille connue de la source (fichier, lien avec `Content-Length` ou taille envoyée par le navigateur) ; le worker vérifie l'espace libre pour l'espace de travail (≈ 128 Mo). L'espace nécessaire à la source complète n'est contrôlé (`checkSpoolDiskSpace(taille)`) que pour le repli MP4 ou le téléchargement par plages qui écrit des parties sur le worker. En flux direct, la source n'occupe pas le disque du worker.
+- **Démarrage précoce de FFmpeg** : le worker lit les premiers octets pour reconnaître un MP4 (`ftyp`/`moov`/`mdat`). Si `moov` est avant `mdat` (Fast Start) ou pour un autre format lisible en pipe, FFmpeg démarre tout de suite sur `pipe:0` ; les octets déjà lus sont renvoyés en tête au flux. Si `mdat` précède `moov`, le worker télécharge le fichier complet puis lance FFmpeg sur ce fichier.
+- **Plages parallèles** : pour un lien de fichier avec `Accept-Ranges: bytes` et une taille connue (≥ 32 Ko) et `WORKER_RANGE_CONNECTIONS > 1`, le worker ouvre 4 requêtes `Range` par défaut (2 à 8). En flux, la plage 0 est lue directement par FFmpeg pendant que les plages suivantes s'écrivent dans `source.part.*` puis sont relues dans l'ordre et supprimées ; en repli MP4, toutes les plages remplissent `source` en parallèle. Chaque plage vérifie `Content-Range`, la longueur et la taille finale. Si une plage échoue, si `Accept-Ranges` manque ou si le serveur répond HTTP 200 en ignorant `Range`, le worker revient à une seule connexion.
+- **Après le téléchargement** (repli ou fin de flux) : il contrôle la taille réelle reçue (plafond 8 Go, égalité exacte avec la taille annoncée) puis l'espace de travail restant. Un flux tronqué ou coupé échoue avec un message clair, même si FFmpeg a déjà commencé.
+- **Progression** : pendant le flux ou le repli, le worker envoie `downloadReceived` et `downloadTotal` au serveur. Status et Convertir affichent les octets reçus, le pourcentage si la taille est connue et la vitesse (`Source téléchargée`). Pendant un envoi local relayé, la vitesse du relais dépend du débit montant du navigateur et de la bande passante du Dashboard ; le serveur utilise un tampon réseau de 512 Ko et ne stocke jamais la source.
 - **Pendant FFmpeg** : il vérifie régulièrement que l'espace libre couvre `2 segments (au moins 32 Mo chacun, ou la taille réelle observée) + réserve de 32 Mo`, sans compter une deuxième fois la source déjà présente. En pratique, prévois au minimum **taille de la source + 150 Mo**, et davantage si les segments sont volumineux. En cas de manque de place, FFmpeg est arrêté proprement avec un message disque.
 - **Limites** : vidéo source plafonnée à **8 Go** ; téléchargement limité à **60 minutes** par tentative.
 - **Nettoyage** : le dossier du job est supprimé après réussite, après échec signalé, ou après perte du bail. Il est aussi nettoyé au début du job suivant. Après un crash brutal répété, des dossiers `outputs/<uuid>` peuvent rester dans le `DATA_DIR` du worker : tu peux les supprimer à la main quand aucun job de ce worker ne tourne.

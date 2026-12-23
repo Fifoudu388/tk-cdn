@@ -214,7 +214,7 @@
         ];
       }
       if (item.stage === "converting" || item.stage === "queued") {
-        return [
+        const metrics = [
           ["Vitesse", formatSpeed(item.speed)],
           [
             "Segments générés",
@@ -223,6 +223,18 @@
           ["Écoulé", formatDuration(item.elapsedSeconds) || "—"],
           ["Restant", formatEta(item.etaSeconds)],
         ];
+        if (item.downloadReceived != null) {
+          const received = Number(item.downloadReceived) || 0;
+          const sourceTotal = Number(item.downloadTotal) || 0;
+          if (sourceTotal > 0 ? received < sourceTotal : received > 0) {
+            const pct = sourceTotal > 0 ? ` · ${Math.min(100, Math.floor((received / sourceTotal) * 100))} %` : "";
+            metrics.unshift([
+              "Source téléchargée",
+              `${formatSize(received)}${sourceTotal > 0 ? ` / ${formatSize(sourceTotal)}` : ""}${pct}`,
+            ]);
+          }
+        }
+        return metrics;
       }
       if (item.stage === "uploading" || item.stage === "retrying") {
         const total = item.segmentsTotal || 0;

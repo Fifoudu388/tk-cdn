@@ -405,6 +405,51 @@ function startUploadRequest(client, base, samplePath, name, seg = 2, id = crypto
   return { id, promise };
 }
 
+// Envoi lent depuis le navigateur (corps multipart envoyé par morceaux) pour
+// vérifier que le worker démarre FFmpeg avant la fin de l'envoi.
+function startSlowUploadRequest(client, base, samplePath, name, seg = 2, options = {}) {
+  const id = crypto.randomUUID();
+  const fileBytes = fs.readFileSync(samplePath);
+  const boundary = `----tkcdn${crypto.randomBytes(8).toString("hex")}`;
+  const head = Buffer.from(
+    `--${boundary}\r\nContent-Disposition: form-data; name="video"; filename="${name}"\r\nContent-Type: video/mp4\r\n\r\n`
+  );
+  const tail = Buffer.from(`\r\n--${boundary}--\r\n`);
+  const total = head.length + fileBytes.length + tail.length;
+  const chunks = Math.max(2, options.chunks || 14);
+  const delayMs = options.delayMs ?? 120;
+  const chunkSize = Math.max(1, Math.ceil(fileBytes.length / chunks));
+  const progress = { sentFileBytes: 0, finishedBody: false };
+  const body = new ReadableStream({
+    async start(controller) {
+      controller.enqueue(new Uint8Array(head));
+      let offset = 0;
+      while (offset < fileBytes.length) {
+        const end = Math.min(fileBytes.length, offset + chunkSize);
+        controller.enqueue(new Uint8Array(fileBytes.subarray(offset, end)));
+        offset = end;
+        progress.sentFileBytes = offset;
+        await sleep(delayMs);
+      }
+      controller.enqueue(new Uint8Array(tail));
+      progress.finishedBody = true;
+      controller.close();
+    },
+  });
+  const promise = fetch(`${base}/upload?id=${encodeURIComponent(id)}&seg=${seg}`, {
+    method: "POST",
+    headers: {
+      ...(client.cookie ? { cookie: client.cookie } : {}),
+      "content-type": `multipart/form-data; boundary=${boundary}`,
+      "content-length": String(total),
+      "x-upload-size": String(fileBytes.length),
+    },
+    body,
+    duplex: "half",
+  }).then(async (res) => ({ status: res.status, data: await res.json().catch(() => ({})) }));
+  return { id, promise, progress, fileBytes };
+}
+
 async function waitRelayQueued(client, id) {
   return waitFor(
     async () => {
@@ -4065,10 +4110,81 @@ try {
     "Playlist HLS de test générée par FFmpeg"
   );
   const remoteVideoBytes = fs.readFileSync(samplePath);
+  const remoteMoovEndPath = path.join(FULL_DIR, "sample-moov-end.mp4");
+  const remoteMoovEndFf = spawnSync(
+    FFMPEG,
+    ["-y", "-v", "error", "-i", samplePath, "-c", "copy", remoteMoovEndPath],
+    { encoding: "utf8" }
+  );
+  const remoteMoovEndBytes = fs.readFileSync(remoteMoovEndPath);
+  check(
+    remoteMoovEndFf.status === 0 &&
+      remoteMoovEndBytes.length > 1000 &&
+      remoteMoovEndBytes.indexOf("mdat") < remoteMoovEndBytes.indexOf("moov"),
+    "Vidéo MP4 de test avec index moov à la fin générée"
+  );
   const remoteRequiredReferer = "https://source.example/watch";
   const remoteRequiredOrigin = "https://source.example";
   const remoteServerClosed = new Map();
-  const remoteStats = { hugeClosed: 0 };
+  const remoteStats = {
+    hugeClosed: 0,
+    slowStreamCompleted: 0,
+    slowStreamRangeRequests: 0,
+    moovEndCompleted: 0,
+    moovEndRangeRequests: 0,
+    rangesFastActive: 0,
+    rangesFastMaxActive: 0,
+    rangesFastRangeRequests: 0,
+    rangesFastCompleted: 0,
+    rangesMoovActive: 0,
+    rangesMoovMaxActive: 0,
+    rangesMoovRangeRequests: 0,
+    rangesMoovCompleted: 0,
+    badRangeRangeRequests: 0,
+  };
+  const streamSlowBody = (
+    req,
+    res,
+    body,
+    { chunks = 12, delayMs = 120, status = 200, headers = {}, onComplete = null } = {}
+  ) => {
+    res.writeHead(status, {
+      "Content-Type": "video/mp4",
+      "Content-Length": body.length,
+      ...headers,
+    });
+    const chunkSize = Math.max(1, Math.ceil(body.length / chunks));
+    let index = 0;
+    let closed = false;
+    const timers = [];
+    const sendNext = () => {
+      if (closed) return;
+      const start = index * chunkSize;
+      if (start >= body.length) {
+        onComplete?.();
+        res.end();
+        return;
+      }
+      res.write(body.subarray(start, Math.min(body.length, start + chunkSize)));
+      index += 1;
+      timers.push(setTimeout(sendNext, delayMs));
+    };
+    res.on("close", () => {
+      closed = true;
+      for (const timer of timers) clearTimeout(timer);
+    });
+    sendNext();
+  };
+  const parseByteRange = (header, total) => {
+    const match = /^bytes=(\d+)-(\d+)$/.exec(String(header || "").trim());
+    if (!match) return null;
+    const start = Number(match[1]);
+    const end = Math.min(total - 1, Number(match[2]));
+    if (!Number.isInteger(start) || !Number.isInteger(end) || start < 0 || end < start || start >= total) {
+      return null;
+    }
+    return { start, end };
+  };
   remoteSourceServer = http.createServer((req, res) => {
     const remoteUrl = new URL(req.url, `http://127.0.0.1:${REMOTE_PORT}`);
     const remotePath = remoteUrl.pathname;
@@ -4085,6 +4201,122 @@ try {
         "Content-Type": "video/mp4",
         "Content-Length": remoteVideoBytes.length,
         "Content-Disposition": 'attachment; filename="source-video.mp4"',
+      });
+      return res.end(remoteVideoBytes);
+    }
+    if (remotePath === "/slow-stream.mp4") {
+      if (!remoteHeadersOk) return sendRemoteText(403, "forbidden");
+      if (req.headers.range) remoteStats.slowStreamRangeRequests += 1;
+      streamSlowBody(req, res, remoteVideoBytes, {
+        chunks: 16,
+        delayMs: 120,
+        onComplete: () => {
+          remoteStats.slowStreamCompleted += 1;
+        },
+      });
+      return;
+    }
+    if (remotePath === "/moov-end-slow.mp4") {
+      if (!remoteHeadersOk) return sendRemoteText(403, "forbidden");
+      if (req.headers.range) remoteStats.moovEndRangeRequests += 1;
+      streamSlowBody(req, res, remoteMoovEndBytes, {
+        chunks: 10,
+        delayMs: 150,
+        headers: { "Content-Disposition": 'attachment; filename="moov-end.mp4"' },
+        onComplete: () => {
+          remoteStats.moovEndCompleted += 1;
+        },
+      });
+      return;
+    }
+    if (remotePath === "/ranges-fast.mp4") {
+      if (!remoteHeadersOk) return sendRemoteText(403, "forbidden");
+      const range = parseByteRange(req.headers.range, remoteVideoBytes.length);
+      if (range) {
+        remoteStats.rangesFastRangeRequests += 1;
+        remoteStats.rangesFastActive += 1;
+        remoteStats.rangesFastMaxActive = Math.max(
+          remoteStats.rangesFastMaxActive,
+          remoteStats.rangesFastActive
+        );
+        res.on("close", () => {
+          remoteStats.rangesFastActive -= 1;
+        });
+        const slice = remoteVideoBytes.subarray(range.start, range.end + 1);
+        streamSlowBody(req, res, slice, {
+          chunks: 10,
+          delayMs: 150,
+          status: 206,
+          headers: {
+            "Accept-Ranges": "bytes",
+            "Content-Range": `bytes ${range.start}-${range.end}/${remoteVideoBytes.length}`,
+          },
+          onComplete: () => {
+            remoteStats.rangesFastCompleted += 1;
+          },
+        });
+        return;
+      }
+      res.writeHead(200, {
+        "Content-Type": "video/mp4",
+        "Content-Length": remoteVideoBytes.length,
+        "Accept-Ranges": "bytes",
+        "Content-Disposition": 'attachment; filename="ranges-fast.mp4"',
+      });
+      return res.end(remoteVideoBytes);
+    }
+    if (remotePath === "/ranges-moov-end.mp4") {
+      if (!remoteHeadersOk) return sendRemoteText(403, "forbidden");
+      const range = parseByteRange(req.headers.range, remoteMoovEndBytes.length);
+      if (range) {
+        remoteStats.rangesMoovRangeRequests += 1;
+        remoteStats.rangesMoovActive += 1;
+        remoteStats.rangesMoovMaxActive = Math.max(
+          remoteStats.rangesMoovMaxActive,
+          remoteStats.rangesMoovActive
+        );
+        res.on("close", () => {
+          remoteStats.rangesMoovActive -= 1;
+        });
+        const slice = remoteMoovEndBytes.subarray(range.start, range.end + 1);
+        streamSlowBody(req, res, slice, {
+          chunks: 8,
+          delayMs: 120,
+          status: 206,
+          headers: {
+            "Accept-Ranges": "bytes",
+            "Content-Range": `bytes ${range.start}-${range.end}/${remoteMoovEndBytes.length}`,
+          },
+          onComplete: () => {
+            remoteStats.rangesMoovCompleted += 1;
+          },
+        });
+        return;
+      }
+      res.writeHead(200, {
+        "Content-Type": "video/mp4",
+        "Content-Length": remoteMoovEndBytes.length,
+        "Accept-Ranges": "bytes",
+        "Content-Disposition": 'attachment; filename="ranges-moov-end.mp4"',
+      });
+      return res.end(remoteMoovEndBytes);
+    }
+    if (remotePath === "/ranges-ignored.mp4") {
+      if (!remoteHeadersOk) return sendRemoteText(403, "forbidden");
+      if (req.headers.range) {
+        remoteStats.badRangeRangeRequests += 1;
+        res.writeHead(200, {
+          "Content-Type": "video/mp4",
+          "Content-Length": remoteVideoBytes.length,
+          "Accept-Ranges": "bytes",
+        });
+        return res.end(remoteVideoBytes);
+      }
+      res.writeHead(200, {
+        "Content-Type": "video/mp4",
+        "Content-Length": remoteVideoBytes.length,
+        "Accept-Ranges": "bytes",
+        "Content-Disposition": 'attachment; filename="ranges-ignored.mp4"',
       });
       return res.end(remoteVideoBytes);
     }
@@ -4935,6 +5167,7 @@ try {
     WORKER_CONCURRENCY: "1",
     WORKER_POLL_MS: "150",
     WORKER_HEARTBEAT_MS: "400",
+    WORKER_RANGE_CONNECTIONS: "4",
     REMOTE_ALLOW_PRIVATE_HOSTS: "1",
     REMOTE_IDLE_TIMEOUT_MS: "1500",
   });
@@ -4980,6 +5213,264 @@ try {
   check(
     !fs.existsSync(path.join(DIR5_WORKER, "outputs", remoteDoneId)),
     "Worker : dossier de travail nettoyé après le lien"
+  );
+
+  // 2b) Démarrage de FFmpeg avant la fin du téléchargement (lien séquentiel).
+  console.log("7n-1. Worker : FFmpeg démarre pendant le téléchargement d'un lien");
+  const streamId = crypto.randomUUID();
+  remoteRes = await admin5n.request("POST", "/upload-url", {
+    json: {
+      id: streamId,
+      seg: 2,
+      url: `${remoteBase}/slow-stream.mp4`,
+      referer: remoteRequiredReferer,
+      origin: remoteRequiredOrigin,
+    },
+  });
+  check(
+    remoteRes.status === 202 && remoteRes.data?.jobId === streamId,
+    "Lien lent : accepté en 202 pour un démarrage en flux"
+  );
+  let sawStreamingMidDownload = null;
+  await waitFor(
+    async () => {
+      const jobRes = await admin5n.request("GET", `/api/jobs/${streamId}`);
+      const data = jobRes.data;
+      if (
+        data &&
+        data.stage === "converting" &&
+        Number(data.downloadReceived) > 0 &&
+        Number(data.downloadReceived) < remoteVideoBytes.length &&
+        Number(data.downloadTotal) === remoteVideoBytes.length &&
+        remoteStats.slowStreamCompleted === 0
+      ) {
+        sawStreamingMidDownload = {
+          received: data.downloadReceived,
+          total: data.downloadTotal,
+          percent: data.downloadPercent,
+        };
+        return true;
+      }
+      return false;
+    },
+    10000,
+    "progression du téléchargement pendant la conversion en flux"
+  ).catch(() => null);
+  const streamJob = await waitJob(admin5n, streamId, 60000);
+  const workerLinkLogs = worker5.logs.join("");
+  check(
+    sawStreamingMidDownload !== null &&
+      streamJob.status === "done" &&
+      streamJob.segmentsTotal >= 1 &&
+      remoteStats.slowStreamRangeRequests === 0,
+    "Lien en flux : FFmpeg démarre avant la fin du téléchargement, octets et pourcentage suivis dans le job, conversion terminée"
+  );
+  check(
+    /conversion en flux/.test(workerLinkLogs) && /-i pipe:0/.test(workerLinkLogs),
+    "Worker : FFmpeg reçoit la source sur pipe:0 sans attendre la fin du téléchargement"
+  );
+  check(
+    !fs.existsSync(path.join(DIR5, "outputs", streamId, "source")),
+    "Lien en flux : aucune source stockée sur le disque du serveur"
+  );
+
+  // 2c) Repli MP4 avec index moov à la fin, sans Range : téléchargement complet
+  // sur le worker, progression « Téléchargement » visible, puis conversion.
+  console.log("7n-2. Worker : repli MP4 avec index moov à la fin");
+  const moovId = crypto.randomUUID();
+  remoteRes = await admin5n.request("POST", "/upload-url", {
+    json: {
+      id: moovId,
+      seg: 2,
+      url: `${remoteBase}/moov-end-slow.mp4`,
+      referer: remoteRequiredReferer,
+      origin: remoteRequiredOrigin,
+    },
+  });
+  check(
+    remoteRes.status === 202 && remoteRes.data?.jobId === moovId,
+    "MP4 à index final : accepté en 202"
+  );
+  let sawMoovDownloadProgress = null;
+  await waitFor(
+    async () => {
+      const jobRes = await admin5n.request("GET", `/api/jobs/${moovId}`);
+      const data = jobRes.data;
+      if (
+        data &&
+        data.stage === "downloading" &&
+        Number(data.downloadReceived) > 0 &&
+        Number(data.downloadReceived) < remoteMoovEndBytes.length &&
+        Number(data.downloadTotal) === remoteMoovEndBytes.length &&
+        Number.isFinite(data.downloadPercent) &&
+        data.downloadPercent < 100
+      ) {
+        sawMoovDownloadProgress = data.downloadPercent;
+        return true;
+      }
+      return false;
+    },
+    10000,
+    "progression du téléchargement complet du MP4 à index final"
+  ).catch(() => null);
+  const moovJob = await waitJob(admin5n, moovId, 60000);
+  check(
+    moovJob.status === "done" &&
+      moovJob.segmentsTotal >= 1 &&
+      remoteStats.moovEndRangeRequests === 0 &&
+      sawMoovDownloadProgress !== null,
+    "MP4 moov en fin de fichier : téléchargé en entier (une connexion si Range absent), progression suivie, puis converti"
+  );
+  check(
+    /après téléchargement complet \(MP4 avec index à la fin\)/.test(worker5.logs.join("")),
+    "Worker : repli MP4 à index final traité proprement après téléchargement complet"
+  );
+
+  // 2d) Téléchargement par plages parallèles (Accept-Ranges + HTTP 206) :
+  // 4 connexions, FFmpeg lit la plage 0 pendant que les autres arrivent.
+  console.log("7n-3. Worker : téléchargement par plages parallèles et replis");
+  const rangesFastId = crypto.randomUUID();
+  remoteRes = await admin5n.request("POST", "/upload-url", {
+    json: {
+      id: rangesFastId,
+      seg: 2,
+      url: `${remoteBase}/ranges-fast.mp4`,
+      referer: remoteRequiredReferer,
+      origin: remoteRequiredOrigin,
+    },
+  });
+  check(
+    remoteRes.status === 202 && remoteRes.data?.jobId === rangesFastId,
+    "Lien compatible Range : accepté en 202"
+  );
+  let sawRangesFastMidDownload = null;
+  await waitFor(
+    async () => {
+      const jobRes = await admin5n.request("GET", `/api/jobs/${rangesFastId}`);
+      const data = jobRes.data;
+      if (
+        data &&
+        data.stage === "converting" &&
+        Number(data.downloadReceived) > 0 &&
+        Number(data.downloadReceived) < remoteVideoBytes.length &&
+        remoteStats.rangesFastRangeRequests >= 4 &&
+        remoteStats.rangesFastMaxActive >= 2 &&
+        remoteStats.rangesFastCompleted < 4
+      ) {
+        sawRangesFastMidDownload = {
+          received: data.downloadReceived,
+          ranges: remoteStats.rangesFastRangeRequests,
+          maxActive: remoteStats.rangesFastMaxActive,
+        };
+        return true;
+      }
+      return false;
+    },
+    10000,
+    "plages parallèles pendant la conversion en flux"
+  ).catch(() => null);
+  const rangesFastJob = await waitJob(admin5n, rangesFastId, 60000);
+  check(
+    rangesFastJob.status === "done" &&
+      rangesFastJob.segmentsTotal >= 1 &&
+      remoteStats.rangesFastRangeRequests >= 4 &&
+      remoteStats.rangesFastMaxActive >= 2,
+    "Lien avec Accept-Ranges : téléchargé par plages parallèles (4 requêtes Range simultanées), conversion terminée"
+  );
+  check(
+    sawRangesFastMidDownload !== null,
+    "Plages parallèles : FFmpeg démarre sur la plage 0 avant la fin des autres plages"
+  );
+
+  const rangesMoovId = crypto.randomUUID();
+  remoteRes = await admin5n.request("POST", "/upload-url", {
+    json: {
+      id: rangesMoovId,
+      seg: 2,
+      url: `${remoteBase}/ranges-moov-end.mp4`,
+      referer: remoteRequiredReferer,
+      origin: remoteRequiredOrigin,
+    },
+  });
+  check(
+    remoteRes.status === 202 && remoteRes.data?.jobId === rangesMoovId,
+    "MP4 à index final compatible Range : accepté en 202"
+  );
+  const rangesMoovJob = await waitJob(admin5n, rangesMoovId, 60000);
+  check(
+    rangesMoovJob.status === "done" &&
+      rangesMoovJob.segmentsTotal >= 1 &&
+      remoteStats.rangesMoovRangeRequests >= 4 &&
+      remoteStats.rangesMoovMaxActive >= 2,
+    "Repli MP4 à index final : téléchargement complet par plages parallèles, taille vérifiée, conversion terminée"
+  );
+
+  const rangesIgnoredId = crypto.randomUUID();
+  remoteRes = await admin5n.request("POST", "/upload-url", {
+    json: {
+      id: rangesIgnoredId,
+      seg: 2,
+      url: `${remoteBase}/ranges-ignored.mp4`,
+      referer: remoteRequiredReferer,
+      origin: remoteRequiredOrigin,
+    },
+  });
+  check(
+    remoteRes.status === 202 && remoteRes.data?.jobId === rangesIgnoredId,
+    "Lien annonçant Range sans le respecter : accepté en 202"
+  );
+  const rangesIgnoredJob = await waitJob(admin5n, rangesIgnoredId, 60000);
+  check(
+    rangesIgnoredJob.status === "done" &&
+      rangesIgnoredJob.segmentsTotal >= 1 &&
+      remoteStats.badRangeRangeRequests >= 1 &&
+      /repli sur une connexion/.test(worker5.logs.join("")),
+    "Range annoncé mais ignoré (HTTP 200) : repli propre sur une seule connexion, conversion terminée"
+  );
+
+  // 2e) Envoi local relayé : FFmpeg démarre pendant que le navigateur envoie
+  // encore la vidéo, sans stockage de la source sur Wispbyte.
+  console.log("7n-4. Worker : FFmpeg démarre pendant un envoi local relayé");
+  const slowUpload = startSlowUploadRequest(admin5n, server5.base, samplePath, "Relais lent.mp4", 2, {
+    chunks: 14,
+    delayMs: 120,
+  });
+  let sawRelayMidUpload = null;
+  await waitFor(
+    async () => {
+      const jobRes = await admin5n.request("GET", `/api/jobs/${slowUpload.id}`);
+      const data = jobRes.data;
+      if (
+        data &&
+        data.stage === "converting" &&
+        Number(data.downloadReceived) > 0 &&
+        Number(data.downloadReceived) < slowUpload.fileBytes.length &&
+        slowUpload.progress.finishedBody === false
+      ) {
+        sawRelayMidUpload = {
+          received: data.downloadReceived,
+          total: data.downloadTotal,
+          sent: slowUpload.progress.sentFileBytes,
+        };
+        return true;
+      }
+      return false;
+    },
+    10000,
+    "conversion en flux pendant un envoi local relayé"
+  ).catch(() => null);
+  const slowUploadResult = await slowUpload.promise;
+  check(
+    slowUploadResult.status === 202 && slowUploadResult.data?.jobId === slowUpload.id,
+    "Envoi local lent relayé : accepté en 202 après la fin de l'envoi"
+  );
+  const relayJob = await waitJob(admin5n, slowUpload.id, 60000);
+  check(
+    relayJob.status === "done" &&
+      relayJob.segmentsTotal >= 1 &&
+      sawRelayMidUpload !== null &&
+      !fs.existsSync(path.join(DIR5, "outputs", slowUpload.id, "source")),
+    "Envoi local relayé : FFmpeg démarre avant la fin de l'envoi, aucune source stockée sur le serveur"
   );
 
   // 3) Lien tronqué : la vérification Content-Length se fait côté worker, le

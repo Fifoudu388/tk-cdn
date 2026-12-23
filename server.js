@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
+import http from "node:http";
 import fsp from "node:fs/promises";
 import path from "node:path";
 import express from "express";
@@ -4045,7 +4046,11 @@ await startWorkerManager({ runLocalJob: runQueuedLocalJob }).catch((err) => {
   console.warn("Gestionnaire de workers indisponible :", err.message);
 });
 
-const httpServer = app.listen(config.port, config.host, () => {
+// Tampon réseau plus grand (512 Ko au lieu de 16 Ko) : un envoi relayé vers un
+// worker distant n'attend plus une vidange du socket à chaque petit bloc, ce
+// qui limitait le débit sur une connexion à latence élevée.
+const httpServer = http.createServer({ highWaterMark: 512 * 1024 }, app);
+httpServer.listen(config.port, config.host, () => {
   console.log(`Serveur démarré sur http://${config.host}:${config.port} (données : ${config.dataDir})`);
   console.log(
     config.corsOrigins.length > 0
