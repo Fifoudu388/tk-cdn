@@ -8690,6 +8690,270 @@ console.log(JSON.stringify({
     }
   }
 
+  console.log("7u. File d'envoi multi-fichiers : plusieurs vidéos sans attendre, position et pages publiques");
+  {
+    const DIR18 = path.join(FULL_DIR, "run18");
+    const DIR18_WORKER = path.join(FULL_DIR, "worker18-data");
+    fs.rmSync(DIR18, { recursive: true, force: true });
+    fs.rmSync(DIR18_WORKER, { recursive: true, force: true });
+    fs.mkdirSync(DIR18_WORKER, { recursive: true });
+    const server18 = await startServer(DIR18, 3328, {
+      WORKER_LOCAL: "0",
+      WORKER_DISTRIBUTED: "on",
+      WORKER_LEASE_SECONDS: "20",
+    });
+    let worker18 = null;
+    try {
+      const admin18 = makeClient(server18.base);
+      const anon18 = makeClient(server18.base);
+      eq((await admin18.login(ADMIN_USER, ADMIN_PASS)).status, 200, "Connexion admin sur le serveur 18 (file d'envoi)");
+
+      const w18Res = await admin18.request("POST", "/api/workers", { json: { name: "Worker file", concurrency: 1 } });
+      const token18 = w18Res.data?.token || "";
+      const workerId18 = w18Res.data?.worker?.id || "";
+      check(w18Res.status === 201 && Boolean(token18), "Worker créé pour la file d'envoi");
+      worker18 = await startWorkerProcess(DIR18_WORKER, {
+        WORKER_SERVER_URL: server18.base,
+        WORKER_TOKEN: token18,
+        WORKER_NAME: "Worker file",
+        WORKER_CONCURRENCY: "1",
+        WORKER_POLL_MS: "150",
+        WORKER_HEARTBEAT_MS: "400",
+      });
+      await waitFor(
+        async () => {
+          const view = (await admin18.request("GET", "/api/workers")).data?.workers?.find((w) => w.id === workerId18);
+          return view?.online;
+        },
+        10_000,
+        "connexion du worker de la file"
+      );
+
+      eq(
+        (await anon18.request("POST", "/api/upload-queue", { json: { files: [{ name: "a.mp4", size: 1000 }] } })).status,
+        401,
+        "File d'envoi sans session refusée (401)"
+      );
+      eq(
+        (await admin18.request("POST", "/api/upload-queue", { json: { files: [] } })).status,
+        400,
+        "File d'envoi vide refusée (400)"
+      );
+      eq(
+        (await admin18.request("POST", "/api/upload-queue", { json: { files: [{ name: "", size: 1000 }] } })).status,
+        400,
+        "Fichier sans nom refusé (400)"
+      );
+      eq(
+        (await admin18.request("POST", "/api/upload-queue", { json: { files: [{ name: "trop.mp4", size: 9 * 1024 * 1024 * 1024 }] } })).status,
+        400,
+        "Fichier de plus de 8 Go refusé dans la file (400)"
+      );
+
+      const queueRes = await admin18.request("POST", "/api/upload-queue", {
+        json: {
+          seg: 2,
+          files: [
+            { name: "Film 1.mp4", size: 1200 },
+            { name: "Film 2.mp4", size: 2400 },
+            { name: "Film 3.mp4", size: 3600 },
+          ],
+        },
+      });
+      const queued18 = queueRes.data?.jobs || [];
+      const [q1, q2, q3] = queued18;
+      check(
+        queueRes.status === 202 &&
+          queued18.length === 3 &&
+          queued18.every((j) => UUID_RE_TEST(j.jobId) && j.name && j.publicPlayerUrl && j.publicStatusUrl),
+        "Trois vidéos enregistrées en file avec leur lien public, sans attendre l'envoi"
+      );
+      check(
+        queued18.map((j) => j.name).join("|") === "Film 1.mp4|Film 2.mp4|Film 3.mp4" &&
+          queued18.every((j) => !fs.existsSync(path.join(DIR18, "outputs", j.jobId, "source"))) &&
+          queued18.every((j) => fs.existsSync(path.join(DIR18, "outputs", j.jobId, "job.json"))),
+        "File d'envoi : ordre conservé, aucun fichier vidéo source écrit sur le serveur"
+      );
+      const jobQ2 = await admin18.request("GET", `/api/jobs/${q2.jobId}`);
+      check(
+        jobQ2.status === 200 &&
+          jobQ2.data?.status === "queued" &&
+          jobQ2.data?.stage === "queued" &&
+          jobQ2.data?.stageLabel === "En attente d'envoi" &&
+          /Dashboard|file/i.test(jobQ2.data?.stageHint || "") &&
+          jobQ2.data?.queuePosition === 2 &&
+          jobQ2.data?.queueTotal === 3 &&
+          jobQ2.data?.active === true,
+        "Job en attente d'envoi : statut clair et position n° 2 sur 3 dans /api/jobs"
+      );
+      const status18 = await admin18.request("GET", "/api/status");
+      const statusQ1 = status18.data?.jobs?.find((j) => j.id === q1.jobId);
+      const statusQ3 = status18.data?.jobs?.find((j) => j.id === q3.jobId);
+      check(
+        statusQ1?.queuePosition === 1 &&
+          statusQ3?.queuePosition === 3 &&
+          statusQ3?.queueTotal === 3 &&
+          statusQ1?.stageLabel === "En attente d'envoi" &&
+          status18.data?.activeCount >= 3,
+        "Onglet Status : les trois vidéos en attente sont actives avec leur position dans la file"
+      );
+      const contents18 = await admin18.request("GET", "/api/contents");
+      const contentQ2 = contents18.data?.contents?.find((c) => c.id === q2.jobId);
+      const contentQ3 = contents18.data?.contents?.find((c) => c.id === q3.jobId);
+      check(
+        contentQ2?.stage === "queued" &&
+          contentQ2?.queuePosition === 2 &&
+          contentQ2?.queueTotal === 3 &&
+          contentQ3?.queuePosition === 3 &&
+          contentQ2?.status === "processing" &&
+          !contentQ2?.error,
+        "Onglet Contenus : vidéos en attente visibles avec leur position dans la file"
+      );
+
+      const tokenQ3 = new URL(q3.publicStatusUrl, server18.base).searchParams.get("t") || "";
+      const pubQ3 = await anon18.request("GET", `/api/public/status/${q3.jobId}?t=${encodeURIComponent(tokenQ3)}`);
+      check(
+        pubQ3.status === 200 &&
+          pubQ3.data?.status === "queued" &&
+          pubQ3.data?.stage === "queued" &&
+          pubQ3.data?.stageLabel === "En file d'attente" &&
+          pubQ3.data?.ready === false,
+        "Suivi public d'une vidéo en attente : statut « En file d'attente », pas d'erreur"
+      );
+      const openQ3 = await openPublicPlayer(anon18, q3.jobId, tokenQ3);
+      check(
+        openQ3.res.status === 200 && openQ3.play?.state === "queued",
+        "Lecteur public d'une vidéo en attente : écran d'attente « En file d'attente » puis bascule automatique"
+      );
+      const statusPage18 = await anon18.request("GET", "/status.html");
+      check(
+        String(statusPage18.data).includes("En file d'attente") &&
+          String(statusPage18.data).includes("Votre média est en file d'attente"),
+        "Page publique /status.html : libellé « En file d'attente » présent"
+      );
+
+      const beat18 = await admin18.request("POST", "/api/upload-queue/heartbeat", {
+        json: { ids: [q1.jobId, q2.jobId, q3.jobId] },
+      });
+      check(beat18.status === 200 && beat18.data?.touched === 3, "Heartbeat de la file : les 3 jobs en attente restent vivants");
+      const beatAnon = await anon18.request("POST", "/api/upload-queue/heartbeat", {
+        json: { ids: [q1.jobId] },
+      });
+      eq(beatAnon.status, 401, "Heartbeat de la file sans session refusé (401)");
+
+      const claimPending = await fetch(`${server18.base}/api/workers/claim`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token18}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ name: "Worker file", concurrency: 1 }),
+      });
+      const claimPendingData = await claimPending.json().catch(() => null);
+      check(
+        claimPending.status === 200 && claimPendingData?.job === null,
+        "Un job en attente d'envoi n'est jamais réclamé par un worker avant l'arrivée de la vidéo"
+      );
+
+      const cancelQ2 = await admin18.request("POST", `/api/upload-queue/${q2.jobId}/cancel`, {
+        json: { error: "Envoi de la vidéo impossible : test réseau." },
+      });
+      const jobQ2After = await admin18.request("GET", `/api/jobs/${q2.jobId}`);
+      check(
+        cancelQ2.status === 200 &&
+          jobQ2After.data?.status === "error" &&
+          /test réseau/.test(jobQ2After.data?.error || ""),
+        "Fichier de la file annulé : échec visible avec la raison"
+      );
+      const statusAfterCancel = await admin18.request("GET", "/api/status");
+      const sQ3 = statusAfterCancel.data?.jobs?.find((j) => j.id === q3.jobId);
+      check(
+        sQ3?.queuePosition === 2 && sQ3?.queueTotal === 2,
+        "Après annulation, la position des vidéos restantes est recalculée (n° 2 sur 2)"
+      );
+
+      const uploadForm18 = new FormData();
+      uploadForm18.append("seg", "2");
+      uploadForm18.append("video", new Blob([fs.readFileSync(samplePath)], { type: "video/mp4" }), "Film 1.mp4");
+      const upload18 = await fetch(`${server18.base}/upload?id=${encodeURIComponent(q1.jobId)}&seg=2`, {
+        method: "POST",
+        headers: {
+          cookie: admin18.cookie,
+          "x-upload-size": String(fs.statSync(samplePath).size),
+        },
+        body: uploadForm18,
+      });
+      const upload18Data = await upload18.json().catch(() => null);
+      check(
+        upload18.status === 202 && upload18Data?.jobId === q1.jobId,
+        "L'envoi reprend le job en attente avec le même identifiant et le même lien public"
+      );
+      const jobQ1Done = await waitJob(admin18, q1.jobId, 30_000);
+      check(
+        jobQ1Done.status === "done" && jobQ1Done.segmentsTotal >= 1,
+        "La vidéo de la file est convertie par le worker sans stockage source sur le serveur"
+      );
+      check(
+        !fs.existsSync(path.join(DIR18, "outputs", q1.jobId, "source")),
+        "Après conversion depuis la file : toujours aucun fichier source sur le disque du serveur"
+      );
+      const statusFinal = await admin18.request("GET", "/api/status");
+      const q3Final = statusFinal.data?.jobs?.find((j) => j.id === q3.jobId);
+      check(
+        q3Final?.status === "queued" &&
+          q3Final?.queuePosition === 1 &&
+          q3Final?.queueTotal === 1 &&
+          q3Final?.stageLabel === "En attente d'envoi",
+        "Après la première vidéo, la suivante passe n° 1 sur 1 et reste prête à partir"
+      );
+      const q3Disk = JSON.parse(fs.readFileSync(path.join(DIR18, "outputs", q3.jobId, "job.json"), "utf8"));
+      check(
+        q3Disk.sourceMode === "pending-upload" &&
+          q3Disk.sourceReady === false &&
+          !fs.existsSync(path.join(DIR18, "outputs", q3.jobId, "source")),
+        "Job suivant : petit suivi en attente, aucune source ni gros fichier stocké"
+      );
+
+      const appQueueJs = fs.readFileSync(path.join(ROOT, "public", "js", "app.js"), "utf8");
+      const indexQueueHtml = fs.readFileSync(path.join(ROOT, "public", "index.html"), "utf8");
+      const queueCss = fs.readFileSync(path.join(ROOT, "public", "style.css"), "utf8");
+      const statusQueueJs = fs.readFileSync(path.join(ROOT, "public", "js", "status.js"), "utf8");
+      const contentsQueueJs = fs.readFileSync(path.join(ROOT, "public", "js", "contents.js"), "utf8");
+      check(
+        /id="videoInput"[^>]*multiple/.test(indexQueueHtml) &&
+          /id="queueBox"/.test(indexQueueHtml) &&
+          /id="queueList"/.test(indexQueueHtml) &&
+          /plusieurs vidéos possibles/.test(indexQueueHtml) &&
+          /espace l'une après l'autre|l'une après l'autre automatiquement/i.test(indexQueueHtml),
+        "Interface Convertir : sélection multiple et panneau de file d'envoi présents"
+      );
+      check(
+        /async function startFileQueue/.test(appQueueJs) &&
+          /\/api\/upload-queue/.test(appQueueJs) &&
+          /\/api\/upload-queue\/heartbeat/.test(appQueueJs) &&
+          /for \(let index = 0; index < uploadQueueItems\.length; index\+\+\)/.test(appQueueJs) &&
+          /await uploadVideo\(item\.file, seg, item\.jobId/.test(appQueueJs) &&
+          /\/cancel/.test(appQueueJs) &&
+          /position n° \$\{pos\}/.test(appQueueJs),
+        "Interface : envoi automatique l'un après l'autre, heartbeat, annulation si échec et position affichée"
+      );
+      check(
+        /item\.queuePosition/.test(statusQueueJs) &&
+          /Position dans la file/.test(statusQueueJs) &&
+          /item\.queuePosition/.test(contentsQueueJs) &&
+          /Vidéo en attente d'envoi dans la file/.test(contentsQueueJs),
+        "Interface Status et Contenus : position dans la file affichée sur les cartes"
+      );
+      check(
+        /\.upload-queue\s*\{/.test(queueCss) &&
+          /\.upload-queue-list\s*\{[^}]*max-height/.test(queueCss) &&
+          /\.queue-name\s*\{[^}]*text-overflow:\s*ellipsis/.test(queueCss) &&
+          /\.upload-queue\s*\{[^}]*padding:\s*0\.75rem/.test(queueCss),
+        "File d'envoi : liste bornée en hauteur, noms longs tronqués, mise en page compacte sur mobile"
+      );
+    } finally {
+      await stopProcess(worker18?.child);
+      await stopServer(server18);
+    }
+  }
+
   console.log("8. Vérification finale des journaux et du stockage local");
   const allLogs = [...mongooseLogs(mock.logs), ...serverLogs].join("\n");
   check(!allLogs.includes(ADMIN_PASS) && !allLogs.includes(BOB_PASS), "Aucun mot de passe en clair dans les journaux");

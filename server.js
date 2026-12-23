@@ -47,6 +47,7 @@ import {
   migrateLegacyJobOwners,
   segmentNameForJob,
   publicJob,
+  queuePositions,
   removeJob,
   saveJob,
   updateJob,
@@ -113,6 +114,7 @@ import {
 } from "./lib/remote-media.js";
 import {
   enqueueJobFromStream,
+  enqueuePendingUploads,
   enqueueRemoteJob,
   finalizeWorkerJob,
   resumeJob,
@@ -1438,7 +1440,7 @@ function assessJobResume(job, libraryImages = []) {
   return { resumable: false, issue, state };
 }
 
-function contentFromJob(job, libraryByJob = new Map(), { includeSegments = true } = {}) {
+function contentFromJob(job, libraryByJob = new Map(), { includeSegments = true, queueInfo = null } = {}) {
   const segments = Array.isArray(job.segments) ? job.segments : [];
   const libraryImages = libraryByJob.get(job.id) || [];
   const resume = assessJobResume(job, libraryImages);
@@ -1532,6 +1534,9 @@ function contentFromJob(job, libraryByJob = new Map(), { includeSegments = true 
     segDuration: job.segDuration || null,
     status:
       job.status === "done" ? "done" : job.status === "error" ? "error" : "processing",
+    stage: job.status === "queued" ? "queued" : job.stage || job.status,
+    queuePosition: queueInfo?.position || null,
+    queueTotal: queueInfo?.total || null,
     error: contentError,
     segmentsTotal: job.segmentsTotal || countSegments() || null,
     segmentsUploaded: job.segmentsUploaded ?? countSegments(),
@@ -1655,8 +1660,12 @@ async function collectContents(user, { includeSegments = true } = {}) {
   }
 
   const isAdmin = isAdminUser(user);
+  const queue = queuePositions(allLocalJobs);
   const contents = localJobs.map((job) => {
-    const content = contentFromJob(job, libraryByJob, { includeSegments });
+    const content = contentFromJob(job, libraryByJob, {
+      includeSegments,
+      queueInfo: queue.get(job.id) || null,
+    });
     // Bouton « Copier le lien m3u8 » : admin uniquement, jamais envoyé aux users.
     if (isAdmin && content.archivable) content.m3u8Direct = true;
     if (content.origin === "local") {
@@ -3269,6 +3278,120 @@ app.delete("/api/contents/:id", requireTiktok, async (req, res) => {
   }
 });
 
+// File d'envoi multi-fichiers du Dashboard : enregistre de petits jobs en
+// attente (nom, taille, lien public, place dans la file) sans stocker aucune
+// vidéo sur le serveur. Le navigateur envoie ensuite chaque fichier l'un après
+// l'autre en flux ; le worker le traite sans que le disque de Wispbyte grossisse.
+app.post(
+  "/api/upload-queue",
+  requireTiktok,
+  express.json({ limit: "64kb" }),
+  async (req, res) => {
+    const rawFiles = Array.isArray(req.body?.files) ? req.body.files : [];
+    if (rawFiles.length === 0 || rawFiles.length > 50) {
+      return res.status(400).json({ error: "Sélectionne entre 1 et 50 vidéos à mettre en file." });
+    }
+    if (isDistributedMode() && !canAcceptDistributedUpload()) {
+      return res.status(503).json({
+        error:
+          "Aucun worker n'est joignable pour recevoir les vidéos. Vérifie qu'un worker est en ligne (ou active le worker local), puis réessaie.",
+      });
+    }
+    const files = [];
+    for (const raw of rawFiles) {
+      const name =
+        typeof raw?.name === "string" && raw.name.trim()
+          ? path.basename(raw.name.trim()).slice(0, 200)
+          : "";
+      const size = Number(raw?.size);
+      if (!name) {
+        return res.status(400).json({ error: "Nom de fichier manquant dans la file." });
+      }
+      if (!Number.isFinite(size) || size <= 0 || size > 8 * 1024 * 1024 * 1024) {
+        return res.status(400).json({ error: `Taille invalide pour « ${name} » (8 Go maximum).` });
+      }
+      files.push({ name, size: Math.round(size) });
+    }
+    const requested = Math.round(Number(req.body?.seg) || 6);
+    const seg = Math.max(2, Math.min(10, requested));
+    try {
+      const jobs = await enqueuePendingUploads(files, seg, {
+        owner: req.user?.username || null,
+      });
+      res.status(202).json({
+        ok: true,
+        jobs: jobs.map((job) => ({
+          jobId: job.id,
+          name: job.name,
+          size: job.size,
+          ...publicUrlsForJob(job),
+        })),
+      });
+    } catch (err) {
+      const status = Number.isFinite(err?.statusCode)
+        ? err.statusCode
+        : err?.code === "ENOSPC"
+          ? 507
+          : 500;
+      console.warn(`[file] mise en attente impossible : ${err?.userMessage || err?.message || "erreur inconnue"}`);
+      res
+        .status(status)
+        .json({ error: err?.userMessage || err?.message || "Mise en file impossible." });
+    }
+  }
+);
+
+// Le navigateur signale que la file est toujours ouverte (onglet actif) :
+// un job en attente sans heartbeat depuis 5 minutes est déclaré abandonné.
+app.post(
+  "/api/upload-queue/heartbeat",
+  express.json({ limit: "16kb" }),
+  (req, res) => {
+    const ids = Array.isArray(req.body?.ids) ? req.body.ids.slice(0, 100) : [];
+    const now = Date.now();
+    let touched = 0;
+    for (const rawId of ids) {
+      if (typeof rawId !== "string" || !UUID_RE.test(rawId)) continue;
+      const job = getJob(rawId);
+      if (!job || !ownsJob(job, req.user)) continue;
+      if (job.sourceMode !== "pending-upload" || job.status !== "queued") continue;
+      updateJob(job.id, { pendingUploadSeen: now });
+      touched++;
+    }
+    res.json({ ok: true, touched });
+  }
+);
+
+// Annule un fichier de la file qui n'a pas pu être envoyé : il reste visible
+// dans Contenus avec la raison, au lieu de bloquer la place suivante.
+app.post(
+  "/api/upload-queue/:id/cancel",
+  express.json({ limit: "16kb" }),
+  async (req, res) => {
+    const id = String(req.params.id || "").toLowerCase();
+    if (!UUID_RE.test(id)) return res.status(400).json({ error: "Identifiant invalide." });
+    const job = getJob(id);
+    if (!job || !ownsJob(job, req.user)) {
+      return res.status(404).json({ error: "Traitement introuvable." });
+    }
+    if (job.sourceMode === "pending-upload" && job.status === "queued") {
+      const reason =
+        typeof req.body?.error === "string" && req.body.error.trim()
+          ? req.body.error.trim().slice(0, 300)
+          : "Vidéo retirée de la file avant son envoi.";
+      updateJob(id, {
+        status: "error",
+        stage: "error",
+        error: reason,
+        finishedAt: Date.now(),
+        pendingUploadSeen: null,
+      });
+      await saveJob(getJob(id) || job).catch(() => {});
+    }
+    res.json({ ok: true });
+  }
+);
+
 app.post("/upload", requireTiktok, upload.single("video"), async (req, res) => {
   if (!req.file?.jobId) {
     return res.status(400).json({ error: "Aucune vidéo reçue (champ « video »)." });
@@ -3433,8 +3556,13 @@ app.get("/api/jobs/:id", (req, res) => {
   if (!job || !ownsJob(job, req.user)) {
     return res.status(404).json({ error: "Traitement introuvable." });
   }
+  const queue = queuePositions(listJobs()).get(job.id);
   res.setHeader("Cache-Control", "no-store");
-  res.json({ ...publicJob(job), ...publicUrlsForJob(job) });
+  res.json({
+    ...publicJob(job),
+    ...(queue ? { queuePosition: queue.position, queueTotal: queue.total } : {}),
+    ...publicUrlsForJob(job),
+  });
 });
 
 // ---------- Status : suivi en direct de toutes les conversions ----------
@@ -3453,7 +3581,12 @@ app.get("/api/status", async (req, res) => {
     const allLocalJobs = listJobs();
     const localIds = new Set(allLocalJobs.map((job) => job.id));
     const localJobs = allLocalJobs.filter((job) => ownsJob(job, req.user));
-    const jobs = localJobs.map((job) => publicJob(job, now));
+    const queue = queuePositions(allLocalJobs);
+    const jobs = localJobs.map((job) => {
+      const base = publicJob(job, now);
+      const place = queue.get(job.id);
+      return place ? { ...base, queuePosition: place.position, queueTotal: place.total } : base;
+    });
 
     const archivesByJob = new Map();
     if (isAdminUser(req.user) && snapshot) {

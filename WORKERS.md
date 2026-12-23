@@ -76,6 +76,10 @@ Ce guide décrit exactement comment ajouter, configurer, sécuriser et dépanner
 
 Le lien public stable d'un média (`/player.html?job=<id>&t=<jeton>`) et le lien de suivi (`/status.html?job=<id>&t=<jeton>`) sont créés par le Dashboard dès la création du job, puis renvoyés par `POST /upload`, `POST /upload-url` et `GET /api/jobs/:id`. Ils fonctionnent aussi quand le job est en file ou en cours sur un worker : le player affiche l'attente (étape, pourcentage, temps estimé) en interrogeant `GET /api/public/status/<id>?t=<jeton>` toutes les 1,5 s, puis bascule sur le lecteur dès que le média est prêt. La page `/status.html` sans paramètre liste tous les médias (état, étape, pourcentage, temps estimé, liens player et suivi) via `GET /api/public/status`, sans session ; `/status.html?job=<id>&t=<jeton>` garde le suivi d'un seul média. Le worker n'a rien à faire pour cela et ne reçoit jamais le jeton public ; aucune mise à jour du paquet worker n'est nécessaire pour cette fonctionnalité.
 
+### File d'envoi multi-fichiers du Dashboard
+
+Le Dashboard permet de sélectionner plusieurs vidéos dans **Convertir** et de les envoyer l'une après l'autre automatiquement. Chaque fichier est d'abord un job en attente (`sourceMode: "pending-upload"`, `sourceReady: false`) qui n'occupe qu'un petit `job.json`, `enc.key` et le jeton public : aucune vidéo n'est stockée sur Wispbyte (1 Go de disque). Le navigateur envoie ensuite chaque fichier en flux relayé au worker, comme un envoi normal ; `POST /upload?id=<jobId>` reprend le même job et le même lien public. Un job en attente d'envoi n'est jamais réclamé par un worker tant que la vidéo n'est pas arrivée. Sa position (`queuePosition`, `queueTotal`) est visible dans Status et Contenus ; le worker n'a rien à changer et aucune mise à jour du paquet worker n'est nécessaire. Il faut garder l'onglet du Dashboard ouvert pendant l'envoi ; sans heartbeat pendant 5 minutes, le serveur passe le job en attente en échec pour libérer la file.
+
 ### Ce que le worker reçoit du Dashboard
 
 Quand un worker réclame un job (`POST /api/workers/claim`), le serveur lui transmet, sur la connexion HTTPS authentifiée par le jeton :

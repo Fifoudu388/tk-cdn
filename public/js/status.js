@@ -183,6 +183,9 @@
     if (item.origin === "library") return '<span class="status-tag warn">Archive TikTok</span>';
     if (item.status === "done") return '<span class="status-tag ok">Terminé</span>';
     if (item.status === "error") return '<span class="status-tag err">Échec</span>';
+    if (item.status === "queued" || item.stage === "queued") {
+      return '<span class="status-tag live">En attente</span>';
+    }
     return '<span class="status-tag live">En cours</span>';
   }
 
@@ -200,6 +203,17 @@
     }
 
     if (item.active) {
+      if (item.stage === "queued") {
+        const place = item.queuePosition
+          ? `n° ${item.queuePosition}${item.queueTotal ? ` sur ${item.queueTotal}` : ""}`
+          : "—";
+        return [
+          ["Position dans la file", place],
+          ["Segments", segTotal ? `${segDone ?? 0} / ${segTotal}` : "—"],
+          ["Écoulé", formatDuration(item.elapsedSeconds) || "—"],
+          ["Restant", "—"],
+        ];
+      }
       if (item.stage === "downloading") {
         const total = Number(item.downloadTotal || item.size) || 0;
         const received = Number(item.downloadReceived) || 0;
@@ -286,6 +300,11 @@
     if (item.workerName) {
       metaParts.push(`<span>Worker : ${escapeHtml(item.workerName)}</span>`);
     }
+    if (item.queuePosition) {
+      metaParts.push(
+        `<span>File : n° ${escapeHtml(String(item.queuePosition))}${item.queueTotal ? ` / ${escapeHtml(String(item.queueTotal))}` : ""}</span>`
+      );
+    }
     if (item.duration) metaParts.push(`<span>${escapeHtml(formatDuration(item.duration))}</span>`);
     if (item.size && !item.localUpload) metaParts.push(`<span>${escapeHtml(formatSize(item.size))}</span>`);
 
@@ -341,6 +360,8 @@
       item.segmentsUploaded,
       item.segmentsGenerated,
       item.segmentsTotal,
+      item.queuePosition || null,
+      item.queueTotal || null,
       item.segmentsEstimated,
       item.etaSeconds,
       item.elapsedSeconds,

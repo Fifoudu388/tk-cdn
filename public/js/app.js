@@ -24,6 +24,10 @@ const segInput = document.getElementById("segInput");
 const dropzone = document.getElementById("dropzone");
 const dropTitle = document.getElementById("dropTitle");
 const dropHint = document.getElementById("dropHint");
+const queueBox = document.getElementById("queueBox");
+const queueList = document.getElementById("queueList");
+const queueTitle = document.getElementById("queueTitle");
+const queueSummary = document.getElementById("queueSummary");
 
 const tabs = [...document.querySelectorAll(".tab")];
 const panels = {
@@ -89,6 +93,10 @@ const UPLOAD_KEY_PREFIX = "tkcdn:upload:";
 let configured = true;
 let trackedJobId = null;
 let trackToken = 0;
+let uploadQueueItems = [];
+let queueRunning = false;
+let queueHeartbeat = null;
+let queueToken = 0;
 
 // ---------- Onglets ----------
 
@@ -215,20 +223,41 @@ function remoteDisplayName(value) {
 
 mediaUrlInput?.addEventListener("input", () => showUploadError(""));
 
+function resetDropzoneVisual() {
+  dropzone.classList.remove("has-file");
+  dropTitle.textContent = "Dépose ta vidéo ici";
+  dropHint.textContent =
+    "ou clique pour parcourir · plusieurs vidéos possibles · MP4, MOV, WebM · jusqu'à 8 Go";
+}
+
 function updateFileInfo() {
-  const file = videoInput.files?.[0];
+  if (queueRunning) return;
+  const files = [...(videoInput.files || [])];
   showUploadError("");
-  if (!file) {
-    dropzone.classList.remove("has-file");
-    dropTitle.textContent = "Dépose ta vidéo ici";
-    dropHint.textContent = "ou clique pour parcourir · MP4, MOV, WebM · jusqu'à 8 Go";
+  if (!files.length) {
+    resetDropzoneVisual();
+    renderQueuePreview([]);
     return;
   }
   dropzone.classList.add("has-file");
-  dropTitle.textContent = file.name;
-  dropHint.textContent = `${formatFileSize(file.size)} · clique pour changer de vidéo`;
-  const problem = fileProblem(file);
-  if (problem) showUploadError(problem);
+  let firstProblem = null;
+  for (const file of files) {
+    const problem = fileProblem(file);
+    if (problem) {
+      firstProblem = `${file.name || "Fichier"} : ${problem}`;
+      break;
+    }
+  }
+  if (files.length === 1) {
+    dropTitle.textContent = files[0].name;
+    dropHint.textContent = `${formatFileSize(files[0].size)} · clique pour changer de vidéo`;
+  } else {
+    const total = files.reduce((sum, file) => sum + (file.size || 0), 0);
+    dropTitle.textContent = `${files.length} vidéos sélectionnées`;
+    dropHint.textContent = `${formatFileSize(total)} au total · clique pour changer la sélection`;
+  }
+  if (firstProblem) showUploadError(firstProblem);
+  renderQueuePreview(files);
 }
 
 videoInput.addEventListener("change", updateFileInfo);
@@ -424,9 +453,291 @@ function uploadVideo(file, seg, jobId, onProgress) {
   });
 }
 
+function escapeQueueHtml(value) {
+  return String(value ?? "").replace(/[&<>"']/g, (c) => ({
+    "&": "&amp;",
+    "<": "&lt;",
+    ">": "&gt;",
+    '"': "&quot;",
+    "'": "&#39;",
+  })[c]);
+}
+
+function stopQueueHeartbeat() {
+  if (queueHeartbeat) {
+    clearInterval(queueHeartbeat);
+    queueHeartbeat = null;
+  }
+}
+
+function startQueueHeartbeat(token) {
+  stopQueueHeartbeat();
+  const beat = () => {
+    if (token !== queueToken || !queueRunning) return;
+    const ids = uploadQueueItems
+      .filter((item) => item.state === "waiting" && item.jobId)
+      .map((item) => item.jobId);
+    if (!ids.length) return;
+    fetch("/api/upload-queue/heartbeat", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ids }),
+      keepalive: true,
+    }).catch(() => {});
+  };
+  beat();
+  queueHeartbeat = setInterval(beat, 20_000);
+}
+
+function renderQueue() {
+  if (!queueBox || !queueList || !queueTitle || !queueSummary) return;
+  if (uploadQueueItems.length === 0) {
+    queueBox.hidden = true;
+    queueList.innerHTML = "";
+    return;
+  }
+  queueBox.hidden = false;
+  const activeIndex = uploadQueueItems.findIndex((item) => item.state === "uploading");
+  const waiting = uploadQueueItems.filter(
+    (item) => item.state === "waiting" || item.state === "ready"
+  ).length;
+  const done = uploadQueueItems.filter((item) => item.state === "done").length;
+  const errors = uploadQueueItems.filter((item) => item.state === "error").length;
+  queueTitle.textContent =
+    queueRunning && activeIndex >= 0
+      ? `File d'envoi — vidéo ${activeIndex + 1} sur ${uploadQueueItems.length}`
+      : `File d'envoi (${uploadQueueItems.length})`;
+  const parts = [];
+  if (done > 0) parts.push(`${done} envoyée${done > 1 ? "s" : ""}`);
+  if (waiting > 0) parts.push(`${waiting} en attente`);
+  if (errors > 0) parts.push(`${errors} échec${errors > 1 ? "s" : ""}`);
+  queueSummary.textContent = parts.join(" · ");
+  queueList.innerHTML = uploadQueueItems
+    .map((item, index) => {
+      let status = "";
+      if (item.state === "ready") {
+        status = "Prêt à envoyer";
+      } else if (item.state === "waiting") {
+        const pos = item.queuePosition || index + 1;
+        status = `En attente · position n° ${pos}${
+          item.queueTotal ? ` sur ${item.queueTotal}` : ""
+        } dans la file`;
+      } else if (item.state === "uploading") {
+        const pct =
+          item.total > 0 ? Math.min(100, Math.round((item.loaded / item.total) * 100)) : 0;
+        status = `Envoi en cours${item.total > 0 ? ` · ${pct} %` : ""}`;
+      } else if (item.state === "done") {
+        const links = [];
+        if (item.publicPlayerUrl) {
+          links.push(
+            `<a href="${escapeQueueHtml(item.publicPlayerUrl)}" target="_blank" rel="noopener">Lire</a>`
+          );
+        }
+        if (item.publicStatusUrl) {
+          links.push(
+            `<a href="${escapeQueueHtml(item.publicStatusUrl)}" target="_blank" rel="noopener">Suivi</a>`
+          );
+        }
+        status = `Envoyée${links.length ? ` · ${links.join("")}` : ""}`;
+      } else if (item.state === "error") {
+        status = `Échec : ${escapeQueueHtml(item.error || "envoi impossible")}`;
+      }
+      return `<li class="upload-queue-item is-${item.state}">
+        <span class="queue-position">${index + 1}</span>
+        <div class="queue-main">
+          <span class="queue-name" title="${escapeQueueHtml(item.name)}">${escapeQueueHtml(item.name)}</span>
+          <span class="queue-status">${status}</span>
+        </div>
+      </li>`;
+    })
+    .join("");
+}
+
+function renderQueuePreview(files) {
+  if (queueRunning) return;
+  if (!Array.isArray(files) || files.length < 2) {
+    uploadQueueItems = [];
+    renderQueue();
+    return;
+  }
+  uploadQueueItems = files.map((file) => ({
+    file,
+    name: file.name,
+    size: file.size,
+    loaded: 0,
+    total: file.size,
+    state: "ready",
+    jobId: null,
+    error: null,
+    publicPlayerUrl: null,
+    publicStatusUrl: null,
+    queuePosition: null,
+    queueTotal: null,
+  }));
+  renderQueue();
+}
+
+// Envoie plusieurs vidéos l'une après l'autre : chaque fichier est d'abord
+// inscrit comme job en attente (petit job.json, aucun contenu sur le disque),
+// puis envoyé en flux au worker quand vient son tour. Si une vidéo échoue, la
+// suivante part quand même.
+async function startFileQueue(files, seg) {
+  const token = ++trackToken;
+  queueToken = token;
+  queueRunning = true;
+  trackedJobId = null;
+  submitBtn.disabled = true;
+  videoInput.disabled = true;
+  errorBox.hidden = true;
+  resultCard.hidden = true;
+  hidePublicLink();
+  progressCard.hidden = false;
+  resetSteps();
+  progressDetail.textContent = "Préparation de la file d'envoi…";
+  setProgress(0);
+  uploadQueueItems = files.map((file) => ({
+    file,
+    name: file.name,
+    size: file.size,
+    loaded: 0,
+    total: file.size,
+    state: "waiting",
+    jobId: null,
+    error: null,
+    publicPlayerUrl: null,
+    publicStatusUrl: null,
+    queuePosition: null,
+    queueTotal: null,
+  }));
+  renderQueue();
+  progressCard.scrollIntoView({ behavior: "smooth", block: "nearest" });
+
+  let registered;
+  try {
+    const response = await fetch("/api/upload-queue", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        seg,
+        files: files.map((file) => ({ name: file.name, size: file.size })),
+      }),
+    });
+    const payload = await response.json().catch(() => null);
+    if (!response.ok || !Array.isArray(payload?.jobs) || payload.jobs.length !== files.length) {
+      throw new Error(payload?.error || `Erreur HTTP ${response.status}.`);
+    }
+    registered = payload.jobs;
+  } catch (err) {
+    if (token !== queueToken) return;
+    queueRunning = false;
+    submitBtn.disabled = false;
+    videoInput.disabled = false;
+    const message = err.message || "Mise en file impossible.";
+    for (const item of uploadQueueItems) {
+      item.state = "error";
+      item.error = message;
+    }
+    renderQueue();
+    showError(message);
+    return;
+  }
+  if (token !== queueToken) return;
+
+  uploadQueueItems.forEach((item, index) => {
+    const entry = registered[index];
+    item.jobId = entry.jobId;
+    item.publicPlayerUrl = entry.publicPlayerUrl || null;
+    item.publicStatusUrl = entry.publicStatusUrl || null;
+    item.queuePosition = index + 1;
+    item.queueTotal = uploadQueueItems.length;
+  });
+  try {
+    videoInput.value = "";
+  } catch {}
+  resetDropzoneVisual();
+  renderQueue();
+  startQueueHeartbeat(token);
+
+  let lastPayload = null;
+  for (let index = 0; index < uploadQueueItems.length; index++) {
+    if (token !== queueToken) return;
+    const item = uploadQueueItems[index];
+    item.state = "uploading";
+    item.loaded = 0;
+    item.queuePosition = null;
+    progressDetail.textContent = `Envoi de « ${item.name} » (${index + 1}/${uploadQueueItems.length})…`;
+    setProgress(0);
+    renderQueue();
+    try {
+      const payload = await uploadVideo(item.file, seg, item.jobId, (loaded, total) => {
+        if (token !== queueToken) return;
+        item.loaded = loaded;
+        item.total = total || item.size;
+        const now = Date.now();
+        if (now - (item._lastPaint || 0) > 200 || loaded >= item.total) {
+          item._lastPaint = now;
+          renderQueue();
+        }
+        const ratio = item.total > 0 ? Math.min(1, loaded / item.total) : 0;
+        const overall = ((index + ratio) / uploadQueueItems.length) * 100;
+        progressDetail.textContent = `Envoi de « ${item.name} » (${index + 1}/${
+          uploadQueueItems.length
+        })… ${Math.round(ratio * 100)} %`;
+        setProgress(overall);
+      });
+      if (token !== queueToken) return;
+      item.state = "done";
+      item.jobId = payload.jobId || item.jobId;
+      if (payload.publicPlayerUrl) item.publicPlayerUrl = payload.publicPlayerUrl;
+      if (payload.publicStatusUrl) item.publicStatusUrl = payload.publicStatusUrl;
+      lastPayload = payload;
+      renderQueue();
+      window.TkStatus?.refresh?.();
+      window.TkContents?.onContentAdded?.();
+    } catch (err) {
+      if (token !== queueToken) return;
+      item.state = "error";
+      item.error = err.message || "Envoi échoué.";
+      renderQueue();
+      if (item.jobId) {
+        try {
+          await fetch(`/api/upload-queue/${encodeURIComponent(item.jobId)}/cancel`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              error: `Envoi de la vidéo impossible depuis le Dashboard : ${item.error}`,
+            }),
+          });
+        } catch {}
+      }
+      window.TkStatus?.refresh?.();
+      window.TkContents?.onContentAdded?.();
+    }
+  }
+  if (token !== queueToken) return;
+  stopQueueHeartbeat();
+  queueRunning = false;
+  submitBtn.disabled = false;
+  videoInput.disabled = false;
+  const doneCount = uploadQueueItems.filter((item) => item.state === "done").length;
+  const errorCount = uploadQueueItems.filter((item) => item.state === "error").length;
+  renderQueue();
+  setProgress(100);
+  progressDetail.textContent = errorCount
+    ? `${doneCount} vidéo${doneCount > 1 ? "s" : ""} mise${doneCount > 1 ? "s" : ""} en file, ${errorCount} échec${errorCount > 1 ? "s" : ""}. Les vidéos envoyées continuent dans Status.`
+    : `Les ${doneCount} vidéos sont envoyées. Suis leur traitement dans Status.`;
+  window.TkStatus?.refresh?.();
+  window.TkMedia?.refreshIfLoaded?.();
+  window.TkContents?.onContentAdded?.();
+  if (lastPayload) {
+    showPublicLink(lastPayload);
+    rememberActiveJob(lastPayload.jobId);
+  }
+}
+
 form.addEventListener("submit", async (event) => {
   event.preventDefault();
-  if (!configured) return;
+  if (!configured || queueRunning) return;
 
   const remoteUrl = mediaUrlInput?.value.trim() || "";
   const remoteProblem = remoteUrlProblem(remoteUrl);
@@ -434,15 +745,28 @@ form.addEventListener("submit", async (event) => {
     showUploadError(remoteProblem);
     return;
   }
-  const file = videoInput.files?.[0];
-  const problem = remoteUrl ? null : fileProblem(file);
-  if (problem) {
-    showUploadError(problem);
-    return;
+  const files = remoteUrl ? [] : [...(videoInput.files || [])];
+  if (!remoteUrl) {
+    if (!files.length) {
+      showUploadError(fileProblem(null));
+      return;
+    }
+    for (const file of files) {
+      const problem = fileProblem(file);
+      if (problem) {
+        showUploadError(`${file.name || "Fichier"} : ${problem}`);
+        return;
+      }
+    }
   }
   showUploadError("");
 
   const seg = Math.max(2, Math.min(10, Math.round(Number(segInput.value) || 6)));
+  if (!remoteUrl && files.length > 1) {
+    await startFileQueue(files, seg);
+    return;
+  }
+  const file = files[0];
   const jobId = makeJobId();
   const token = ++trackToken;
   trackedJobId = jobId;

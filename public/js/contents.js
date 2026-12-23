@@ -117,6 +117,9 @@
     if (item.status === "done") return '<span class="status-tag ok">Prête</span>';
     if (item.status === "recovered") return '<span class="status-tag warn">Archive TikTok</span>';
     if (item.status === "error") return '<span class="status-tag err">Échec</span>';
+    if (item.stage === "queued" || item.queuePosition) {
+      return '<span class="status-tag live">En attente</span>';
+    }
     return '<span class="status-tag live">En cours</span>';
   }
 
@@ -246,6 +249,14 @@
     const resumeBlockedNote = resumeBlocked
       ? `<p class="content-note content-resume-issue">Reprise impossible : ${escapeHtml(item.resumeIssue || "les données nécessaires ne sont pas disponibles.")}.</p>`
       : "";
+    const queueNote =
+      item.origin === "local" && item.status === "processing" && item.stage === "queued"
+        ? `<p class="content-note">Vidéo en attente d'envoi dans la file du Dashboard${
+            item.queuePosition
+              ? ` : position n° ${escapeHtml(String(item.queuePosition))}${item.queueTotal ? ` sur ${escapeHtml(String(item.queueTotal))}` : ""}`
+              : ""
+          }. Elle part automatiquement dès que la précédente est prise en charge.</p>`
+        : "";
 
     const dropboxNote = dropboxSent
       ? dropboxOutdated
@@ -268,6 +279,7 @@
             <h3 class="content-name" title="${escapeHtml(item.name)}">${escapeHtml(item.name)}</h3>
             <div class="content-meta">
               ${statusTag(item)}
+              ${item.queuePosition ? `<span class="status-tag live" title="Position dans la file d'envoi">File n° ${escapeHtml(String(item.queuePosition))}${item.queueTotal ? ` / ${escapeHtml(String(item.queueTotal))}` : ""}</span>` : ""}
               ${missingImage > 0 ? `<span class="status-tag warn" title="Segments sans image TikTok associée">${missingImage} sans image</span>` : ""}
               ${dropboxSent ? `<span class="status-tag ${dropboxOutdated ? "warn" : "ok"}" title="${dropboxOutdated ? "Archive Dropbox à mettre à jour" : "Archive envoyée sur Dropbox"}">Dropbox</span>` : ""}
               ${dropboxSending ? '<span class="status-tag live">Dropbox…</span>' : ""}
@@ -279,6 +291,7 @@
             </div>
           </div>
           ${recoveredNote}
+          ${queueNote}
           ${missingImageNote}
           ${item.error ? `<p class="content-error">${escapeHtml(item.error)}</p>` : ""}
           ${resumeBlockedNote}

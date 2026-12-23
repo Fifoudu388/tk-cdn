@@ -461,6 +461,122 @@ code {
   margin-top: 1.25rem;
 }
 
+/* File d'envoi multi-fichiers (Dashboard) */
+.upload-queue {
+  margin-top: 1rem;
+  padding: 0.85rem 0.95rem;
+  border-radius: 12px;
+  border: 1px solid rgba(139, 124, 255, 0.28);
+  background: rgba(139, 124, 255, 0.06);
+  min-width: 0;
+}
+
+.upload-queue-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0.25rem 0.75rem;
+  margin-bottom: 0.6rem;
+}
+
+.upload-queue-head strong {
+  font-family: var(--font-display);
+  font-size: 0.92rem;
+}
+
+.upload-queue-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+  max-height: 260px;
+  overflow-y: auto;
+}
+
+.upload-queue-item {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: center;
+  gap: 0.6rem;
+  padding: 0.5rem 0.6rem;
+  border-radius: 9px;
+  background: rgba(255, 255, 255, 0.035);
+  border: 1px solid transparent;
+  min-width: 0;
+}
+
+.upload-queue-item.is-uploading {
+  border-color: rgba(139, 124, 255, 0.35);
+  background: rgba(139, 124, 255, 0.09);
+}
+
+.upload-queue-item.is-done .queue-position {
+  background: rgba(61, 219, 180, 0.18);
+  color: var(--accent-2);
+}
+
+.upload-queue-item.is-error .queue-position {
+  background: rgba(255, 107, 129, 0.18);
+  color: #ff9aaa;
+}
+
+.queue-position {
+  width: 1.55rem;
+  height: 1.55rem;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  font-size: 0.7rem;
+  font-weight: 700;
+  background: rgba(139, 124, 255, 0.16);
+  color: var(--accent-soft);
+}
+
+.queue-main {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.08rem;
+}
+
+.queue-name {
+  font-size: 0.86rem;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.queue-status {
+  font-size: 0.75rem;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+
+.upload-queue-item.is-done .queue-status {
+  color: var(--accent-2);
+}
+
+.upload-queue-item.is-error .queue-status {
+  color: #ff9aaa;
+}
+
+.queue-status a {
+  color: var(--accent-soft);
+  margin-left: 0.45rem;
+  white-space: nowrap;
+}
+
+.upload-queue-hint {
+  margin: 0.6rem 0 0;
+  font-size: 0.76rem;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+
 .remote-upload {
   display: flex;
   flex-direction: column;
@@ -1953,6 +2069,14 @@ body.player-page::before {
 
   .dropzone {
     padding: 1.8rem 1rem;
+  }
+
+  .upload-queue {
+    padding: 0.75rem;
+  }
+
+  .upload-queue-list {
+    max-height: 220px;
   }
 
   .form-row {
