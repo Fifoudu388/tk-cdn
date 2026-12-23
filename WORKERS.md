@@ -34,7 +34,7 @@ Ce guide décrit exactement comment ajouter, configurer, sécuriser et dépanner
    │  • comptes, sessions, médias et dossiers                   │
    │  • file de jobs et baux (workers)                          │
    │  • clé AES enc.key, master.m3u8, job.json                  │
-   │  • vidéo source en attente : outputs/<id>/source           │
+   │  • aucune vidéo source stockée en mode distribué           │
    │  • sauvegarde Dropbox et restauration                      │
    └───────────────▲───────────────────────────┬────────────────┘
                    │ HTTPS                     │ HTTPS
@@ -43,7 +43,7 @@ Ce guide décrit exactement comment ajouter, configurer, sécuriser et dépanner
                    │ playlist                   │
    ┌───────────────┴───────────────────────────▼────────────────┐
    │ Worker FFmpeg  (node worker.js)                             │
-   │  • télécharge outputs/<id>/source                           │
+   │  • télécharge le lien d'origine ou un flux relayé           │
    │  • lance FFmpeg : H.264 + AAC, HLS, chiffrement AES-128     │
    │  • envoie chaque PNG sur TikTok Business                    │
    │  • supprime son dossier de travail à la fin                 │
@@ -60,10 +60,10 @@ Ce guide décrit exactement comment ajouter, configurer, sécuriser et dépanner
 | Connecter l'utilisateur, gérer les comptes | Oui | Non |
 | Gérer les médias, dossiers et partages | Oui | Non |
 | Conserver la clé AES (`enc.key`) | Oui (elle reste sur le Dashboard) | Non (il la reçoit pour le job en cours, dans son dossier temporaire) |
-| Recevoir l'upload et stocker la source en attente | Oui (`outputs/<id>/source`) | Non |
+| Recevoir l'upload en mode distribué (sans stocker la source) | Oui : relais en flux navigateur → worker, aucun fichier source complet | Non (le worker reçoit le flux) |
 | Décider du mode direct ou de la file d'attente | Oui (`WORKER_DISTRIBUTED`, `WORKER_LOCAL`) | Non |
 | Réclamer un job et poser un bail | Oui (serveur) | Demande le job |
-| Télécharger la source | Sert `/api/workers/jobs/<id>/source` | Oui |
+| Télécharger la source | Ne stocke rien : pour un lien, transmet l'URL d'origine ; pour un fichier, relaie le flux en direct | Oui : lien d'origine directement, ou flux `/api/workers/jobs/<id>/source` (relais) |
 | Exécuter FFmpeg et chiffrer en AES-128 | Seulement pour le worker local intégré ou le mode direct | Oui |
 | Envoyer les PNG et les segments sur TikTok | Seulement en mode direct ou worker local | Oui |
 | Recevoir la progression et la playlist | Oui, avec validation stricte | Envoie |
@@ -77,7 +77,9 @@ Quand un worker réclame un job (`POST /api/workers/claim`), le serveur lui tran
 
 - l'identifiant du job (`id`) et son nom ;
 - un `leaseId` unique (le bail qui réserve le job) ;
-- `sourceUrl` : `/api/workers/jobs/<id>/source` ;
+- `sourceUrl` : `/api/workers/jobs/<id>/source` (relais en flux pour un fichier envoyé ; en mode lien, le worker utilise `sourceRemote`) ;
+- `sourceRemote` (lien distribué uniquement) : `{ url, referer, origin, kind, size }`. Le worker télécharge directement cette URL d'origine avec les mêmes en-têtes Referer/Origin et vérifie la taille (`Content-Length`) ; le serveur ne relaie pas le contenu ;
+- `sourceMode` (envoi de fichier distribué) : `"relay"` (le worker récupère le flux du navigateur via `sourceUrl`) ;
 - `keyHex` : la clé AES du contenu, en hexadécimal (32 caractères) ;
 - `keyUri` : `/key/<id>?k=<jeton>` (référence de clé écrite dans la playlist) ;
 - la durée de segment (`segDuration`) et la taille connue (`size`) ;
@@ -99,9 +101,10 @@ Réponses d'authentification et de claim contiennent aussi `leaseSeconds`, `hear
 Le worker fait uniquement des requêtes **sortantes** en HTTPS vers :
 
 - l'adresse publique du Dashboard (`WORKER_SERVER_URL`) : `POST /api/workers/heartbeat`, `POST /api/workers/claim`, `GET /api/workers/jobs/:id/source`, `POST /api/workers/jobs/:id/progress`, `POST /api/workers/jobs/:id/segment`, `POST /api/workers/jobs/:id/fail`, `POST /api/workers/jobs/:id/complete`, et pour la mise à jour `GET /api/workers/package` et `GET /api/workers/package/download` ;
+- les **domaines des liens sources distants** en HTTPS/HTTP quand un job vient d'un lien : le worker télécharge directement depuis l'URL d'origine, pas via le Dashboard ;
 - les domaines TikTok Business nécessaires à l'envoi des images (`uploadPng`).
 
-Le Dashboard, lui, sert la vidéo source aux workers et doit donc être joignable publiquement en HTTPS.
+Le Dashboard doit être joignable publiquement en HTTPS pour les workers (claim, progression, relais en flux d'un fichier envoyé). Pour un lien, le worker a aussi besoin d'accéder au site d'origine.
 
 ---
 
@@ -110,7 +113,7 @@ Le Dashboard, lui, sert la vidéo source aux workers et doit donc être joignabl
 Le Dashboard choisit pour chaque **nouvel upload** entre deux chemins, avec `isDistributedMode()` dans `lib/workers.js` :
 
 - **mode direct** : `startJobFromStream` lit la vidéo en flux et lance FFmpeg directement dans le processus du serveur. La source n'est pas stockée, sauf pour un MP4 dont l'index (`moov`) est à la fin ;
-- **mode file distribuée** : `enqueueJobFromStream` écrit la vidéo source dans `outputs/<id>/source`, crée la clé AES, puis met le job en attente (`status: "queued"`). Un worker (local ou externe) le réclame ensuite. Pour un **lien**, le serveur télécharge d'abord le média (`status: "downloading"`, étape Status « Téléchargement du lien » avec octets, vitesse et temps restant) ; le job ne devient `queued` (`En attente d'un worker`) qu'une fois le fichier entièrement téléchargé. Aucun worker n'est nécessaire pour cette étape.
+- **mode file distribuée** : la vidéo source n'est **jamais stockée en entier sur le disque du serveur** (ni gardée en mémoire). Pour un **lien**, le serveur vérifie seulement l'URL (en-têtes, type, taille annoncée, playlist HLS) puis crée le job `queued` dans `outputs/<id>/job.json` avec `sourceMode: "remote"` et l'URL source ; le worker télécharge directement depuis l'origine et vérifie la taille (`Content-Length`). Pour un **fichier envoyé**, le serveur crée le job `queued` (`sourceMode: "relay"`) puis relaie le flux du navigateur au worker en parallèle (`GET /api/workers/jobs/<id>/source`) avec backpressure, sans fichier `source` sur le disque. Si aucun worker n'est joignable, l'envoi de fichier est refusé tout de suite (HTTP 503, message clair) ; si un worker est en ligne mais ne récupère pas le flux dans `UPLOAD_RELAY_WAIT_MS` (90 s par défaut), l'envoi échoue proprement avec un message clair. En mode distribué, l'étape Status est « En attente d'un worker » dès la mise en file pour un lien ; l'étape « Téléchargement du lien » avec progression ne concerne plus que le mode direct.
 
 ### Mode 1 — Serveur tout-en-un (par défaut)
 
@@ -140,7 +143,7 @@ Puis redéploie/redémarre le Dashboard pour que les variables soient prises en 
 
 - `WORKER_DISTRIBUTED=on` force la file distribuée pour tous les nouveaux uploads, même si aucun worker externe n'est connecté à cet instant.
 - `WORKER_LOCAL=0` désactive le worker local intégré : le serveur principal ne convertit plus lui-même les jobs de la file. Les jobs attendent donc un worker externe.
-- Conséquence importante : si tous les workers externes sont arrêtés, les uploads restent en file avec « En attente d'un worker ». Ils ne sont pas perdus : la source reste sur le Dashboard. Dès qu'un worker revient, il réclame les jobs en attente.
+- Conséquence importante : si tous les workers externes sont arrêtés, les **liens** restent en file avec « En attente d'un worker » (l'URL source est conservée dans le job) ; les **envois de fichier** sont refusés proprement avec un message clair (aucun worker pour recevoir le flux, aucun fichier n'est stocké sur le Dashboard). Un envoi de fichier interrompu ou livré à un worker qui échoue ne peut pas être repris : il faut renvoyer la vidéo.
 - Si tu veux que le serveur principal serve de secours en attendant, laisse `WORKER_LOCAL=1` (et par exemple `WORKER_CONCURRENCY=1`). Dans ce cas, le worker local peut prendre un job si aucun worker externe n'est disponible.
 
 > **Piège à connaître** : avec `WORKER_DISTRIBUTED=auto` et `WORKER_LOCAL=0`, le code considère aussi qu'on est en mode distribué en permanence (`if (!localEnabled) return true`). Les nouveaux uploads vont donc en file même sans worker externe. Pour ce cas, écrire explicitement `WORKER_DISTRIBUTED=on` et `WORKER_LOCAL=0` est plus clair.
@@ -589,7 +592,7 @@ Fais ces vérifications dans l'ordre, avec les résultats attendus.
 
 - Ouvre la vidéo depuis **Contenus** ou **Status** (bouton **Lire la vidéo**) : la lecture doit être normale, comme pour une conversion directe.
 - Si tu as testé le lien public ou le partage de dossier, la lecture publique fonctionne aussi : playlist et clé viennent du Dashboard, segments (PNG) directement du CDN TikTok.
-- Côté Dashboard, vérifie que `<DATA_DIR>/outputs/<id>/source` a disparu après réussite, tandis que `master.m3u8`, `enc.key` et `job.json` sont présents.
+- Côté Dashboard, vérifie que `master.m3u8`, `enc.key` et `job.json` sont présents et qu'aucun fichier `<DATA_DIR>/outputs/<id>/source` n'a été créé en mode distribué (lien : URL seule ; fichier : relais en flux).
 - Le dossier de travail du worker (`<DATA_DIR worker>/outputs/<id>`) a été supprimé.
 - Si Dropbox est configuré, l'archive `/tk-cdn/<id>.zip` est envoyée par le Dashboard, pas par le worker.
 
@@ -636,7 +639,7 @@ Si Dropbox est configuré :
 3. Le Dashboard libère le bail et remet le job en file (**En attente d'un worker**) tant que des essais restent et que la source est présente :
    - essais utilisés : `attempts` est incrémenté à chaque claim ; le job est remis en file si `attempts < WORKER_MAX_ATTEMPTS` (3 par défaut) ;
    - anciens segments TikTok du job : marqués à nettoyer, supprimés avant le prochain essai (uniquement les images préfixées par `<id>-seg_`) ;
-   - **la vidéo source reste sur le Dashboard** dans `outputs/<id>/source`, avec `enc.key` et `job.json`.
+   - **un lien distribué reste en file** avec son URL dans `job.json`, prêt pour un autre worker ; un envoi de fichier en flux, lui, n'est pas conservé et doit être renvoyé (message clair dans Status).
 4. **Reprise automatique** : dès qu'un worker est disponible (un autre worker, le même qui redémarre, ou le worker local si `WORKER_LOCAL=1`), il réclame le job automatiquement. Le worker redémarre et se reconnecte tout seul ; il n'y a rien à cliquer.
 5. **Échecs définitifs** : si `WORKER_MAX_ATTEMPTS` est atteint, ou si la vidéo source a disparu, le job passe en **Échec** (`error`) avec un message clair. Exemples de messages :
    - `Le worker « <nom> » ne répond plus (délai de 180 s dépassé). Échec après 3 essai(s) du worker.`
@@ -677,35 +680,30 @@ Le Dashboard est la source de vérité : sans lui, **plus rien ne tourne**.
 
 ### Sur le Dashboard
 
-En mode distribué, **chaque vidéo en attente occupe la taille de sa source sur le Dashboard** dans :
-
-```text
-<DATA_DIR>/outputs/<id>/source
-```
+En mode distribué, **aucune vidéo source complète n'est stockée sur le Dashboard** : ni pour un lien (seule l'URL est dans `job.json`), ni pour un fichier envoyé (relais en flux navigateur → worker). Un fichier `source` ne peut exister que pour un ancien job ou le repli MP4 du mode direct.
 
 Fichiers associés :
 
 | Fichier | Rôle | Durée de vie |
 |---|---|---|
-| `<DATA_DIR>/outputs/<id>/source` | Vidéo originale complète, téléchargée par le worker | Jusqu'à la réussite (supprimée par le nettoyage final) ; conservée en cas d'échec pour « Reprendre » |
+| `<DATA_DIR>/outputs/<id>/source` | Absent en mode distribué (sauf reliquat d'un ancien job, nettoyé au redémarrage). Repli MP4 du mode direct uniquement | Supprimé après réussite ou échec |
 | `<DATA_DIR>/outputs/<id>/enc.key` | Clé AES-128 du contenu | Reste sur le Dashboard |
 | `<DATA_DIR>/outputs/<id>/job.json` | État du job, bail, segments, progression | Reste sur le Dashboard |
 | `<DATA_DIR>/outputs/<id>/master.m3u8` | Playlist finale | Reste après réussite |
 | `<DATA_DIR>/data/workers.json` | Hashs des jetons dédiés | Persistant (droits 600), sauvegardé dans `tkcdn-state.zip` sur Dropbox |
 
-- **Contrôle avant upload** : le serveur vérifie l'espace pour la source et l'espace de travail avant d'accepter l'upload :
-  - espace de travail : 2 segments estimés à 32 Mo + marge (max(64 Mo, 20 %)), soit environ **128 Mo** ;
-  - `checkSpoolDiskSpace` : **taille de la source + environ 128 Mo**.
-  - Si la taille n'est pas connue avant l'envoi (envoi chunked, playlist HLS), l'espace est contrôlé pendant l'écriture, puis l'espace libre est vérifié à nouveau avant la conversion avec la source réellement écrite sur le disque.
-- **Pendant l'upload** : l'espace est vérifié tous les **8 Mo** écrits, puis une dernière fois à la fin. La limite d'upload est de **8 Go**.
+- **Contrôle avant upload distribué** : le serveur vérifie seulement l'espace de travail (2 segments estimés à 32 Mo + marge, soit environ **128 Mo**). La taille de la source n'est pas comptée puisqu'elle n'est jamais stockée sur le Dashboard.
+- **Pendant un transfert relayé** : l'espace libre est vérifié tous les **8 Mo** transmis au worker ; si le disque passe sous le seuil de sécurité, l'envoi est arrêté proprement (HTTP 507 / message clair) au lieu de remplir le disque. La limite d'upload reste de **8 Go**.
+- **Envoi refusé** : si aucun worker n'est joignable en mode distribué, l'envoi de fichier est refusé tout de suite (HTTP 503) avec un message clair ; aucun dossier n'est créé.
 - **Messages d'erreur disque** (HTTP 507 ou message du job) :
-  - `Espace disque insuffisant : X Mo libres, Y Mo nécessaires pour le travail en cours (segments et marge). Libère de l'espace sur le serveur puis réessaie.`
+  - `Espace disque insuffisant sur ce serveur pour préparer le traitement : X Mo libres, Y Mo nécessaires pour les fichiers de travail. Libère de l'espace puis réessaie.`
+  - `Espace disque insuffisant sur le serveur pendant l'envoi : X Mo libres, Y Mo nécessaires pour protéger le serveur. L'envoi a été arrêté. Libère de l'espace puis renvoie la vidéo.`
   - `Espace disque insuffisant pendant la conversion : X Mo libres, Y Mo nécessaires pour les segments en cours. La conversion a été arrêtée. Libère de l'espace sur le serveur puis reprends le contenu.`
   - `Espace disque insuffisant sur le serveur : la vidéo n'a pas pu être traitée. Libère de l'espace puis réessaie.`
-- **Après réussite** : `cleanupDoneFiles` supprime `source`, les segments locaux, `enc.keyinfo` et les fichiers temporaires. Ne restent que `master.m3u8`, `enc.key` et `job.json`.
-- **Après échec** : la source est conservée pour permettre **Reprendre**. Elle continue d'occuper le disque jusqu'à la reprise réussie ou la suppression du contenu.
-- **Suppression d'un contenu** : dans **Contenus**, supprimer le contenu efface son dossier `outputs/<id>` (source comprise) et ses images TikTok préfixées par `<id>-seg_`.
-- **Sur Railway** : monte obligatoirement un volume sur `/data` et garde `DATA_DIR=/data`, comme pour le Dashboard. Prévois la place pour la somme des sources en attente + la marge de 128 Mo par job. Exemple : 10 vidéos de 500 Mo en attente = environ 5 Go de sources + marge.
+- **Après réussite** : `cleanupDoneFiles` supprime un éventuel `source`, les segments locaux, `enc.keyinfo` et les fichiers temporaires. Ne restent que `master.m3u8`, `enc.key` et `job.json`.
+- **Après échec** : un lien distribué peut être repris (**Reprendre** remet le job en file avec la même URL). Un envoi de fichier en flux n'est pas conservé : il faut renvoyer la vidéo. Un ancien job avec `source` sur disque garde la source pour **Reprendre**.
+- **Suppression d'un contenu** : dans **Contenus**, supprimer le contenu efface son dossier `outputs/<id>` et ses images TikTok préfixées par `<id>-seg_`.
+- **Sur Railway** : monte un volume sur `/data` et garde `DATA_DIR=/data`, comme pour le Dashboard (état, clés, playlists). La place nécessaire sur le Dashboard ne dépend plus de la taille des vidéos envoyées.
 
 ### Sur le worker
 
@@ -720,7 +718,7 @@ Le worker télécharge la source complète dans son propre dossier de travail :
   master.m3u8   (playlist produite par FFmpeg)
 ```
 
-- **Avant de télécharger** : le serveur envoie la taille réelle du fichier source (lue sur le Dashboard) ; le worker vérifie l'espace libre pour l'espace de travail (≈ 128 Mo) puis pour la source + l'espace de travail (`checkSpoolDiskSpace(taille)`). Il refait le contrôle avec l'en-tête `Content-Length` de la réponse avant d'écrire la source.
+- **Avant de télécharger** : le serveur envoie la taille connue de la source (fichier, lien avec `Content-Length` ou taille envoyée par le navigateur) ; le worker vérifie l'espace libre pour l'espace de travail (≈ 128 Mo) puis pour la source + l'espace de travail (`checkSpoolDiskSpace(taille)`). Pour un lien, le worker télécharge directement l'URL d'origine (`sourceRemote`) et refait le contrôle avec l'en-tête `Content-Length` de la réponse avant d'écrire la source.
 - **Après le téléchargement** : il contrôle la taille réelle du fichier téléchargé (plafond 8 Go) puis l'espace de travail restant. L'espace libre mesuré tient déjà compte de la source qui occupe le disque.
 - **Pendant FFmpeg** : il vérifie régulièrement que l'espace libre couvre `2 segments (au moins 32 Mo chacun, ou la taille réelle observée) + réserve de 32 Mo`, sans compter une deuxième fois la source déjà présente. En pratique, prévois au minimum **taille de la source + 150 Mo**, et davantage si les segments sont volumineux. En cas de manque de place, FFmpeg est arrêté proprement avec un message disque.
 - **Limites** : vidéo source plafonnée à **8 Go** ; téléchargement limité à **60 minutes** par tentative.
@@ -755,7 +753,7 @@ Le worker télécharge la source complète dans son propre dossier de travail :
 | Le worker local prend les jobs alors que tu voulais seulement les workers externes | `WORKER_LOCAL=1` (défaut) et `WORKER_DISTRIBUTED=on` | Mettre `WORKER_LOCAL=0` et redéployer le Dashboard | Carte **Serveur principal** / **Ce serveur** |
 | Le job reste attribué à un worker arrêté et ne revient pas tout de suite | Le bail n'est pas encore expiré ; l'interface garde le worker en ligne jusqu'à la fenêtre de détection | Attendre `WORKER_LEASE_SECONDS` (180 s par défaut) + environ 1 s. Pour tester plus vite, baisser `WORKER_LEASE_SECONDS` sur le Dashboard (minimum 2) et redéployer. Ne pas supprimer le job pendant ce temps. | Log Dashboard après expiration : `[workers <id>] remis en file (essai 1/3) : Le worker « ... » ne répond plus (délai de 180 s dépassé).` |
 | Le job passe en **Échec** après plusieurs essais | Le worker s'arrête ou perd le bail à répétition, ou la source est introuvable | Vérifier les logs worker, le disque, la stabilité du service. Si la source existe, cliquer sur **Reprendre** dans **Contenus**. | `Échec après N essai(s) du worker.` ou `La vidéo source est introuvable sur le serveur.` |
-| **Reprendre** refuse le job | Source supprimée, ou job déjà actif, ou nettoyage TikTok impossible | Vérifier que `<DATA_DIR>/outputs/<id>/source` existe ; sinon supprimer le contenu et renvoyer la vidéo | `Impossible de reprendre : la vidéo source n'est plus disponible sur le serveur. Supprime ce contenu et renvoie la vidéo.` (409) ; `Conversion déjà en cours pour ce contenu.` (409) |
+| **Reprendre** refuse le job | Envoi en flux non conservé, source supprimée, job déjà actif, ou nettoyage TikTok impossible | Pour un lien distribué, l'URL est conservée : la reprise remet le job en file. Pour un envoi en flux, renvoyer la vidéo. Vérifier `<DATA_DIR>/outputs/<id>/job.json` (`sourceMode`) | `Impossible de reprendre : la vidéo envoyée en flux n'est pas conservée sur le serveur. Renvoie la vidéo pour recommencer.` (409) ; `Impossible de reprendre : la vidéo source n'est plus disponible sur le serveur. Supprime ce contenu et renvoie la vidéo.` (409) ; `Conversion déjà en cours pour ce contenu.` (409) |
 | Message `409` dans les logs du worker | Le bail a expiré, le job a été repris par un autre worker, ou le job a été révoqué/remis en file | Normal après une coupure ou une révocation : le worker arrête son job local. Vérifier qu'un autre worker termine le job. S'il n'y en a pas, attendre la reprise ou **Reprendre**. | `Réservation invalide : ce traitement appartient à un autre worker ou a été repris.`, `Réservation expirée.`, `Ce traitement n'est plus actif.` |
 | Le worker reçoit `403` | Mauvais type d'authentification ou route admin appelée sans session | Le worker doit utiliser uniquement `Authorization: Bearer <WORKER_TOKEN>` sur `/api/workers/...` ; ne pas utiliser une session utilisateur | `Jeton refusé par le serveur (HTTP 403).` |
 | Le worker télécharge la source mais échoue | Lien interrompu, serveur lourd, source trop grosse, délai dépassé | Vérifier la connexion worker → Dashboard, la taille de la vidéo (max 8 Go) et que le Dashboard n'est pas redémarré pendant le téléchargement (délai max 60 min par tentative) | `Téléchargement de la vidéo source impossible (HTTP ...).`, `La vidéo source dépasse la limite de 8 Go.`, `La vidéo source téléchargée est vide.`, `Vidéo source introuvable sur le serveur.` |
@@ -812,13 +810,13 @@ Coche chaque ligne avant de considérer l'installation terminée.
 - [ ] Le worker apparaît **Disponible** dans **Workers** avec **Dernier contact** récent.
 - [ ] Un upload en mode distribué affiche **En attente d'un worker** dans **Status** s'il attend un worker, puis `Worker : <nom>` et un pourcentage qui avance (un worker disponible peut prendre le job en quelques secondes).
 - [ ] La conversion se termine en **Terminé**, la carte du worker redevient **Disponible**, et la vidéo se lit normalement (player privé et, si utilisé, lien public).
-- [ ] La source disparaît de `<DATA_DIR>/outputs/<id>/source` sur le Dashboard après réussite, et le dossier du job disparaît sur le worker.
-- [ ] Un arrêt volontaire du worker en plein job : après expiration du bail (`WORKER_LEASE_SECONDS`, 180 s par défaut), le job est remis en file et terminé par un autre worker, par le worker redémarré, ou par le worker local si `WORKER_LOCAL=1`.
-- [ ] Un job qui échoue définitivement laisse la source sur le Dashboard et propose **Reprendre** dans **Contenus** ; **Reprendre** remet le job en file.
+- [ ] En mode distribué, aucun fichier `<DATA_DIR>/outputs/<id>/source` n'est créé sur le Dashboard (lien : URL seule ; fichier : relais en flux) ; le dossier du job disparaît sur le worker.
+- [ ] Un arrêt volontaire du worker en plein job : après expiration du bail (`WORKER_LEASE_SECONDS`, 180 s par défaut), un job avec source disponible (lien ou ancien fichier sur disque) est remis en file et terminé par un autre worker ; un envoi en flux interrompu échoue avec un message clair demandant de renvoyer la vidéo.
+- [ ] Un job lien en échec propose **Reprendre** dans **Contenus** (même URL remise en file). Un envoi de fichier en flux en échec demande de renvoyer la vidéo.
 - [ ] Les journaux du Dashboard et du worker ne contiennent ni `WORKER_TOKEN`, ni cookie TikTok, ni clé AES en clair.
 - [ ] Tu as testé qu'un worker révoqué reçoit `401` et s'arrête.
 - [ ] Tu sais que si le Dashboard s'arrête, plus rien ne tourne, et tu le gardes sur un compte Railway avec un crédit sûr.
-- [ ] Tu as prévu l'espace disque pour les sources en attente sur le Dashboard (et sur le worker pour la plus grosse vidéo).
+- [ ] Le disque du Dashboard n'a plus besoin de la taille des vidéos sources (seulement ~128 Mo de travail par job) ; prévois la place de la plus grosse vidéo **sur le worker**, qui télécharge la source pour FFmpeg.
 
 ---
 

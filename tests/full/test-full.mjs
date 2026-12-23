@@ -383,6 +383,47 @@ async function uploadOnly(client, base, samplePath, name, seg = 2) {
   return { id, status: res.status, data };
 }
 
+// Démarre un envoi sans attendre la réponse : le relais en mode distribué
+// attend qu'un worker vienne récupérer le flux avant de répondre.
+function startUploadRequest(client, base, samplePath, name, seg = 2, id = crypto.randomUUID()) {
+  const fileBytes = fs.readFileSync(samplePath);
+  const form = new FormData();
+  form.append("seg", String(seg));
+  form.append("video", new Blob([fileBytes], { type: "video/mp4" }), name);
+  const headers = {
+    ...(client.cookie ? { cookie: client.cookie } : {}),
+    "x-upload-size": String(fileBytes.length),
+  };
+  const promise = fetch(`${base}/upload?id=${encodeURIComponent(id)}&seg=${seg}`, {
+    method: "POST",
+    headers,
+    body: form,
+  }).then(async (res) => ({
+    status: res.status,
+    data: await res.json().catch(() => ({})),
+  }));
+  return { id, promise };
+}
+
+async function waitRelayQueued(client, id) {
+  return waitFor(
+    async () => {
+      const response = await client.request("GET", `/api/jobs/${id}`);
+      return response.status === 200 && response.data?.status === "queued" ? response.data : null;
+    },
+    10_000,
+    `job en file ${id}`
+  );
+}
+
+async function downloadRelaySource(base, token, jobId, leaseId) {
+  const response = await fetch(`${base}/api/workers/jobs/${jobId}/source`, {
+    headers: { Authorization: `Bearer ${token}`, "X-Worker-Lease": leaseId },
+  });
+  const bytes = Buffer.from(await response.arrayBuffer());
+  return { status: response.status, bytes: bytes.length };
+}
+
 function makeWorkerEnv(dir, extra = {}) {
   return {
     ...process.env,
@@ -2439,19 +2480,26 @@ try {
     "GET /api/workers expose un battement de cœur récent (lastSeen) pour l'interface"
   );
 
-  const up5a = await uploadOnly(admin5, server5.base, samplePath, "Via worker externe.mp4", 2);
-  const id5 = up5a.id;
-  check(up5a.status === 202 && up5a.data?.jobId === id5, "Upload accepté en mode file distribuée (HTTP 202)");
-  res = await admin5.request("GET", `/api/jobs/${id5}`);
+  const up5a = startUploadRequest(admin5, server5.base, samplePath, "Via worker externe.mp4", 2);
+  const id5relay = up5a.id;
+  await waitFor(
+    async () => {
+      const response = await admin5.request("GET", `/api/jobs/${id5relay}`);
+      return response.status === 200 && response.data?.status === "queued";
+    },
+    10_000,
+    "job d'envoi en flux visible en file"
+  );
+  res = await admin5.request("GET", `/api/jobs/${id5relay}`);
   check(
     res.status === 200 && res.data?.status === "queued" && res.data?.workerName === null &&
       /worker/i.test(res.data?.stageLabel || "") && res.data?.active === true,
     "Job en attente d'un worker : statut queued et message clair dans Status"
   );
   check(
-    fs.existsSync(path.join(DIR5, "outputs", id5, "source")) &&
-      fs.existsSync(path.join(DIR5, "outputs", id5, "enc.key")),
-    "Vidéo source et clé AES conservées sur le serveur en attente de worker"
+    !fs.existsSync(path.join(DIR5, "outputs", id5relay, "source")) &&
+      fs.existsSync(path.join(DIR5, "outputs", id5relay, "enc.key")),
+    "Mode distribué : aucune vidéo source écrite sur le disque du serveur, clé AES prête"
   );
   res = await admin5.request("GET", "/api/workers");
   check(res.data?.queue?.queued >= 1, "Job en attente compté dans la file de l'interface admin");
@@ -2462,10 +2510,11 @@ try {
   const claimJob = workerRes.data?.job;
   const leaseId = claimJob?.leaseId || "";
   check(
-    workerRes.status === 200 && claimJob?.id === id5 && /^[A-Za-z0-9_-]{16,}$/.test(leaseId) &&
+    workerRes.status === 200 && claimJob?.id === id5relay && /^[A-Za-z0-9_-]{16,}$/.test(leaseId) &&
       /^[0-9a-f]{32}$/i.test(claimJob?.keyHex || "") &&
-      claimJob?.keyUri?.startsWith(`/key/${id5}?k=`),
-    "Claim : job réservé avec bail, clé AES et référence de clé"
+      claimJob?.keyUri?.startsWith(`/key/${id5relay}?k=`) &&
+      claimJob?.sourceMode === "relay",
+    "Claim : job réservé avec bail, clé AES, référence de clé et relais en flux"
   );
   check(
     claimJob?.tiktok?.orgId === "org_test_integration" && claimJob?.tiktok?.cookie?.includes("test-session"),
@@ -2475,74 +2524,82 @@ try {
     body: { name: "Worker test", concurrency: 2, hasTikTok: false },
   });
   check(workerRes.status === 200 && workerRes.data?.job === null, "Un job déjà réservé n'est jamais réclamé deux fois");
-  res = await admin5.request("GET", `/api/jobs/${id5}`);
+  res = await admin5.request("GET", `/api/jobs/${id5relay}`);
   check(res.data?.status === "converting" && res.data?.workerName === "Worker test", "Job réservé attribué au worker dans Status");
   res = await admin5.request("GET", "/api/workers");
   let workerView = res.data?.workers?.find((worker) => worker.id === workerId);
   check(
     workerView?.status === "busy" && workerView?.online &&
-      workerView.activeJobs?.some((job) => job.id === id5),
+      workerView.activeJobs?.some((job) => job.id === id5relay),
     "Interface admin : worker occupé et job en cours affiché"
   );
 
-  workerRes = await workerApi(workerToken, `/api/workers/jobs/${id5}/progress`, {
+  workerRes = await workerApi(workerToken, `/api/workers/jobs/${id5relay}/progress`, {
     body: { leaseId: "faux-bail", convertOutTime: 1 },
   });
   eq(workerRes.status, 409, "Progression avec un mauvais bail refusée (409)");
-  workerRes = await workerApi(workerToken, `/api/workers/jobs/${id5}/progress`, {
+  workerRes = await workerApi(workerToken, `/api/workers/jobs/${id5relay}/progress`, {
     body: { leaseId, convertDuration: 10, convertOutTime: 4, convertSpeed: 1.2, status: "converting", stage: "converting" },
   });
   eq(workerRes.status, 200, "Progression valide du worker acceptée");
-  res = await admin5.request("GET", `/api/jobs/${id5}`);
+  res = await admin5.request("GET", `/api/jobs/${id5relay}`);
   check(
     res.data?.percent > 10 && res.data?.percent < 50 && res.data?.workerName === "Worker test",
     "Progression du worker visible en direct dans Status"
   );
-  const sourceBadRes = await fetch(`${server5.base}/api/workers/jobs/${id5}/source`, {
+  const sourceBadRes = await fetch(`${server5.base}/api/workers/jobs/${id5relay}/source`, {
     headers: { Authorization: `Bearer ${workerToken}`, "X-Worker-Lease": "faux-bail" },
   });
   eq(sourceBadRes.status, 409, "Téléchargement de la source avec un mauvais bail refusé (409)");
-  const sourceOkRes = await fetch(`${server5.base}/api/workers/jobs/${id5}/source`, {
+  const sourceOkRes = await fetch(`${server5.base}/api/workers/jobs/${id5relay}/source`, {
     headers: { Authorization: `Bearer ${workerToken}`, "X-Worker-Lease": leaseId },
   });
   const sourceBytes = Buffer.from(await sourceOkRes.arrayBuffer());
   check(
     sourceOkRes.status === 200 && sourceBytes.length === fs.statSync(samplePath).size,
-    "Worker autorisé à télécharger la vidéo source avec son bail"
+    "Worker autorisé à récupérer le flux source avec son bail"
+  );
+  check(
+    !fs.existsSync(path.join(DIR5, "outputs", id5relay, "source")),
+    "Relais en flux : aucun fichier source créé sur le disque du serveur"
+  );
+  const up5aDone = await up5a.promise;
+  check(
+    up5aDone.status === 202 && up5aDone.data?.jobId === id5relay,
+    "Envoi relay terminé en 202 une fois le flux transmis au worker"
   );
 
   await waitFor(
     async () => {
-      const response = await admin5.request("GET", `/api/jobs/${id5}`);
-      if (response.data?.status !== "queued") return false;
-      // La remise en file met à jour la mémoire puis écrit job.json : attendre
+      const response = await admin5.request("GET", `/api/jobs/${id5relay}`);
+      if (response.data?.status !== "error") return false;
+      // La mise en échec met à jour la mémoire puis écrit job.json : attendre
       // les deux pour éviter une lecture disque juste avant l'écriture.
       try {
-        const disk = JSON.parse(fs.readFileSync(path.join(DIR5, "outputs", id5, "job.json"), "utf8"));
+        const disk = JSON.parse(fs.readFileSync(path.join(DIR5, "outputs", id5relay, "job.json"), "utf8"));
         return(
-          disk.status === "queued" &&
-          disk.attempts === 1 &&
+          disk.status === "error" &&
           disk.leaseId === null &&
-          disk.workerId === null &&
-          disk.workerName === null
+          disk.workerId === null
         );
       } catch {
         return false;
       }
     },
     10_000,
-    "remise en file après expiration du bail"
+    "échec propre après expiration du bail"
   );
-  const jobDiskRetry = JSON.parse(fs.readFileSync(path.join(DIR5, "outputs", id5, "job.json"), "utf8"));
+  const jobDiskRetry = JSON.parse(fs.readFileSync(path.join(DIR5, "outputs", id5relay, "job.json"), "utf8"));
   check(
-    jobDiskRetry.status === "queued" && jobDiskRetry.attempts === 1 &&
-      jobDiskRetry.leaseId === null && jobDiskRetry.workerId === null && jobDiskRetry.workerName === null,
-    "Bail expiré : job remis en file, verrou et worker libérés (essai 1)"
+    jobDiskRetry.status === "error" &&
+      /pas conservée|renvoie-la/i.test(jobDiskRetry.error || "") &&
+      jobDiskRetry.leaseId === null && jobDiskRetry.workerId === null,
+    "Bail expiré sur un envoi en flux : job en échec clair (source non conservée), verrou et worker libérés"
   );
-  workerRes = await workerApi(workerToken, `/api/workers/jobs/${id5}/progress`, {
+  workerRes = await workerApi(workerToken, `/api/workers/jobs/${id5relay}/progress`, {
     body: { leaseId, convertOutTime: 5 },
   });
-  eq(workerRes.status, 409, "Ancien bail refusé après la remise en file (409)");
+  eq(workerRes.status, 409, "Ancien bail refusé après l'échec du job (409)");
 
   worker5 = await startWorkerProcess(DIR5_WORKER, {
     WORKER_SERVER_URL: server5.base,
@@ -2561,9 +2618,17 @@ try {
     10_000,
     "connexion du worker externe"
   );
-  let job5 = await waitJob(admin5, id5, 60_000);
+  // Le worker réel récupère la vidéo en direct pendant que le navigateur
+  // l'envoie (relais en flux) puis la convertit.
+  const up5done = await uploadMedia(admin5, server5.base, samplePath, "Via worker externe.mp4", 2);
+  const id5 = up5done.id;
+  let job5 = up5done.job;
   eq(job5.status, "done", "Conversion terminée par le worker externe");
   eq(job5.workerName, "Worker test", "Job terminé attribué au worker externe");
+  check(
+    !fs.existsSync(path.join(DIR5, "outputs", id5, "source")),
+    "Envoi relayé vers le worker réel : aucune vidéo source sur le disque du serveur"
+  );
   check(job5.segmentsTotal >= 1 && Number(job5.duration) > 0, `Segments et durée produits par le worker : ${job5.segmentsTotal}`);
   check(
     fs.existsSync(path.join(DIR5, "outputs", id5, "master.m3u8")) &&
@@ -2639,12 +2704,21 @@ try {
     "Interface admin : worker de nouveau disponible, file vide"
   );
 
-  // Échec explicite d'un worker puis reprise manuelle du job distribué.
+  // Échec explicite d'un worker pendant un envoi en flux : l'utilisateur
+  // reçoit une erreur claire et la reprise est refusée (source non conservée).
   await stopProcess(worker5.child);
   workerLogs.push(...worker5.logs);
   worker5 = null;
-  const up5b = await uploadOnly(admin5, server5.base, samplePath, "Reprise worker.mp4", 2);
+  const up5b = startUploadRequest(admin5, server5.base, samplePath, "Reprise worker.mp4", 2);
   const id5b = up5b.id;
+  await waitFor(
+    async () => {
+      const response = await admin5.request("GET", `/api/jobs/${id5b}`);
+      return response.status === 200 && response.data?.status === "queued";
+    },
+    10_000,
+    "deuxième job d'envoi en flux visible en file"
+  );
   workerRes = await workerApi(workerToken, "/api/workers/claim", {
     body: { name: "Worker test", concurrency: 2, hasTikTok: false },
   });
@@ -2654,10 +2728,22 @@ try {
     body: { leaseId: lease5b, error: "Panne simulée du worker.", retryable: false },
   });
   check(workerRes.status === 200 && workerRes.data?.requeued === false, "Échec non temporaire du worker enregistré sans remise en file");
+  const up5bResult = await up5b.promise;
+  check(
+    up5bResult.status === 502 && /flux|renvoie|interrompu/i.test(up5bResult.data?.error || ""),
+    "Échec du worker pendant le relais : envoi interrompu avec un message clair"
+  );
   res = await admin5.request("GET", `/api/jobs/${id5b}`);
-  check(res.data?.status === "error" && /Panne simulée du worker/.test(res.data?.error || ""), "Job en échec avec message clair du worker");
+  check(
+    res.data?.status === "error" && /Panne simulée du worker/.test(res.data?.error || "") &&
+      /pas conservée|renvoie/i.test(res.data?.error || ""),
+    "Job en échec avec message clair du worker et demande de renvoyer la vidéo"
+  );
   res = await admin5.request("POST", `/api/contents/${id5b}/resume`);
-  check(res.status === 202 && res.data?.mode === "queued" && res.data?.ok, "Reprise d'un job worker : remis en file pour un worker");
+  check(
+    res.status === 409 && /pas conservée|renvoie/i.test(res.data?.error || ""),
+    "Reprise d'un envoi en flux refusée avec un message clair (source non conservée)"
+  );
   worker5 = await startWorkerProcess(DIR5_WORKER, {
     WORKER_SERVER_URL: server5.base,
     WORKER_TOKEN: workerToken,
@@ -2666,9 +2752,6 @@ try {
     WORKER_POLL_MS: "150",
     WORKER_HEARTBEAT_MS: "400",
   });
-  let job5b = await waitJob(admin5, id5b, 60_000);
-  eq(job5b.status, "done", "Job repris terminé par le worker après remise en file");
-  eq(job5b.workerName, "Worker test", "Job repris attribué au worker externe");
 
   res = await admin5.request("DELETE", `/api/workers/${workerId}`);
   check(res.status === 200 && res.data?.ok, "Révocation d'un worker par l'administrateur");
@@ -3823,9 +3906,10 @@ try {
   };
   await workerApi12(tokenAlpha, "/api/workers/heartbeat", { name: "Worker alpha", concurrency: 2 });
   await workerApi12(tokenBeta, "/api/workers/heartbeat", { name: "Worker beta", concurrency: 1 });
-  const upPriority1 = await uploadOnly(admin12, server12.base, samplePath, "Priorite job 1.mp4", 2);
+  const upPriority1 = startUploadRequest(admin12, server12.base, samplePath, "Priorite job 1.mp4", 2);
   const jobPriority1 = upPriority1.id;
-  check(upPriority1.status === 202 && Boolean(jobPriority1), "Job 1 mis en file pour le test de priorité");
+  await waitRelayQueued(admin12, jobPriority1);
+  check(true, "Job 1 mis en file pour le test de priorité");
   let claim12 = await workerApi12(tokenAlpha, "/api/workers/claim", { name: "Worker alpha", concurrency: 2 });
   check(
     claim12.status === 200 && claim12.data?.job === null,
@@ -3840,14 +3924,23 @@ try {
       Boolean(claimBeta.data?.job?.leaseId),
     "Worker préféré : reçoit le job en premier"
   );
-  const upPriority2 = await uploadOnly(admin12, server12.base, samplePath, "Priorite job 2.mp4", 2);
+  const sourcePriority1 = await downloadRelaySource(server12.base, tokenBeta, jobPriority1, leaseBeta1);
+  const upPriority1Done = await upPriority1.promise;
+  check(
+    sourcePriority1.status === 200 && upPriority1Done.status === 202 && upPriority1Done.data?.jobId === jobPriority1,
+    "Job 1 relayé en flux au worker préféré (202 après transmission)"
+  );
+  const upPriority2 = startUploadRequest(admin12, server12.base, samplePath, "Priorite job 2.mp4", 2);
   const jobPriority2 = upPriority2.id;
+  await waitRelayQueued(admin12, jobPriority2);
   const claimAlpha2 = await workerApi12(tokenAlpha, "/api/workers/claim", { name: "Worker alpha", concurrency: 2 });
   const leaseAlpha2 = claimAlpha2.data?.job?.leaseId || "";
   check(
     claimAlpha2.status === 200 && claimAlpha2.data?.job?.id === jobPriority2,
     "Worker préféré saturé (concurrence atteinte) : le job passe au worker suivant"
   );
+  await downloadRelaySource(server12.base, tokenAlpha, jobPriority2, leaseAlpha2);
+  await upPriority2.promise;
   await workerApi12(tokenBeta, `/api/workers/jobs/${jobPriority1}/fail`, {
     leaseId: leaseBeta1,
     error: "Test priorité : job libéré.",
@@ -3858,8 +3951,9 @@ try {
     error: "Test priorité : job libéré.",
     retryable: false,
   });
-  const upPriority3 = await uploadOnly(admin12, server12.base, samplePath, "Priorite job 3.mp4", 2);
+  const upPriority3 = startUploadRequest(admin12, server12.base, samplePath, "Priorite job 3.mp4", 2);
   const jobPriority3 = upPriority3.id;
+  await waitRelayQueued(admin12, jobPriority3);
   await sleep(2300);
   await workerApi12(tokenAlpha, "/api/workers/heartbeat", { name: "Worker alpha", concurrency: 2 });
   const claimOffline = await workerApi12(tokenAlpha, "/api/workers/claim", { name: "Worker alpha", concurrency: 2 });
@@ -3867,6 +3961,9 @@ try {
     claimOffline.status === 200 && claimOffline.data?.job?.id === jobPriority3,
     "Worker préféré hors ligne : le job va au worker suivant dans la liste"
   );
+  const leaseAlpha3 = claimOffline.data?.job?.leaseId || "";
+  await downloadRelaySource(server12.base, tokenAlpha, jobPriority3, leaseAlpha3);
+  await upPriority3.promise;
   const workersUiJs9 = fs.readFileSync(path.join(ROOT, "public", "js", "workers.js"), "utf8");
   const indexHtml9 = fs.readFileSync(path.join(ROOT, "public", "index.html"), "utf8");
   const uiCss9 = fs.readFileSync(path.join(ROOT, "public", "style.css"), "utf8");
@@ -3971,6 +4068,7 @@ try {
   const remoteRequiredReferer = "https://source.example/watch";
   const remoteRequiredOrigin = "https://source.example";
   const remoteServerClosed = new Map();
+  const remoteStats = { hugeClosed: 0 };
   remoteSourceServer = http.createServer((req, res) => {
     const remoteUrl = new URL(req.url, `http://127.0.0.1:${REMOTE_PORT}`);
     const remotePath = remoteUrl.pathname;
@@ -4025,6 +4123,20 @@ try {
         for (const timer of timers) clearTimeout(timer);
       });
       sendNext();
+      return;
+    }
+    if (remotePath === "/huge.mp4") {
+      // Lien de 2 Go (> disque Wispbyte) : en-tête seulement, le serveur ne
+      // doit lire que les premiers octets puis couper la connexion.
+      if (!remoteHeadersOk) return sendRemoteText(403, "forbidden");
+      res.writeHead(200, {
+        "Content-Type": "video/mp4",
+        "Content-Length": 2 * 1024 * 1024 * 1024,
+      });
+      res.write(remoteVideoBytes.subarray(0, Math.min(remoteVideoBytes.length, 4096)));
+      res.on("close", () => {
+        remoteStats.hugeClosed += 1;
+      });
       return;
     }
     if (remotePath === "/stall.mp4") {
@@ -4410,8 +4522,9 @@ try {
   );
   check(
     /await checkSpoolDiskSpace\(declaredBytes[\s\S]*await checkDiskSpace\(\{ dir: config\.outputsDir \}\)/.test(runnerJs) &&
+      /await checkSpoolDiskSpace\(expectedSize/.test(runnerJs) &&
       !/runtimeNeededBytes\(observed\) \+ sourceBytes/.test(runnerJs) &&
-      /size: sourceStat\.size/.test(workersJs) &&
+      /sourceStat\.size/.test(workersJs) &&
       /stat\(sourcePath\)/.test(workersJs),
     "Espace disque : taille réelle de la source avant téléchargement puis contrôle après téléchargement sans double comptage"
   );
@@ -4694,104 +4807,183 @@ try {
     "Lien sans contenu (fichier vide) : refusé avec un message clair"
   );
 
-  // Serveur 5 : file distribuée sans worker local. Le Dashboard télécharge le
-  // lien lui-même ; « En attente d'un worker » n'arrive qu'après la fin.
+  // Serveur 5 : file distribuée sans worker local. Un lien n'est JAMAIS
+  // téléchargé sur le disque du serveur : l'URL part dans le job et le worker
+  // télécharge directement depuis l'origine.
   const admin5n = makeClient(server5.base);
   eq(
     (await admin5n.login(ADMIN_USER, ADMIN_PASS)).status,
     200,
     "Reconnexion admin sur le serveur 5 pour le téléchargement par lien"
   );
-  const slowId = crypto.randomUUID();
-  const slowStartedAt = Date.now();
+  res = await admin5n.request("POST", "/api/workers", { json: { name: "Worker lien", concurrency: 1 } });
+  const lienToken = res.data?.token || "";
+  const lienWorkerId = res.data?.worker?.id || "";
+  const lienApi = async (pathname, body, headers = {}) => {
+    const response = await fetch(`${server5.base}${pathname}`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${lienToken}`,
+        "X-Worker-Name": "Worker lien",
+        "Content-Type": "application/json",
+        ...headers,
+      },
+      body: JSON.stringify(body || {}),
+    });
+    return { status: response.status, data: await response.json().catch(() => null) };
+  };
+  let workerRes = null;
+  check(Boolean(lienToken) && UUID_RE_TEST(lienWorkerId), "Worker dédié aux liens créé pour les tests de la file distribuée");
+
+  // 1) Lien de 2 Go, plus gros que le disque de Wispbyte (1 Go) : le serveur
+  // accepte tout de suite et ne télécharge rien.
+  const hugeId = crypto.randomUUID();
+  const hugeStartedAt = Date.now();
   remoteRes = await admin5n.request("POST", "/upload-url", {
     json: {
-      id: slowId,
+      id: hugeId,
       seg: 2,
-      url: `${remoteBase}/slow.mp4?token=secret-remote-token-xyz`,
+      url: `${remoteBase}/huge.mp4`,
       referer: remoteRequiredReferer,
       origin: remoteRequiredOrigin,
     },
   });
-  const slowAckMs = Date.now() - slowStartedAt;
+  const hugeAckMs = Date.now() - hugeStartedAt;
   check(
-    remoteRes.status === 202 && remoteRes.data?.jobId === slowId && slowAckMs < 1200,
-    "POST /upload-url répond 202 tout de suite, sans attendre la fin du téléchargement"
+    remoteRes.status === 202 && remoteRes.data?.jobId === hugeId && hugeAckMs < 1500,
+    "Lien de 2 Go (> disque du serveur) accepté en 202 tout de suite, sans téléchargement sur le serveur"
   );
-  let sawDownloading = null;
-  let sawProgress = null;
-  let statusDownload = null;
-  for (let attempt = 0; attempt < 60; attempt += 1) {
-    const jobRes = await admin5n.request("GET", `/api/jobs/${slowId}`);
-    const job = jobRes.data;
-    if (job?.stage === "downloading" && job.downloadReceived > 0) {
-      if (!sawDownloading) sawDownloading = job;
-      if (!statusDownload) {
-        const statusRes = await admin5n.request("GET", "/api/status");
-        statusDownload = (statusRes.data?.jobs || []).find((entry) => entry.id === slowId) || null;
-      }
-      if (job.downloadSpeed > 0 && job.etaSeconds != null) {
-        sawProgress = job;
-        break;
-      }
-    }
-    if (job?.status === "queued") break;
-    await sleep(50);
-  }
-  check(
-    sawDownloading &&
-      sawDownloading.status === "downloading" &&
-      /Téléchargement du lien/i.test(sawDownloading.stageLabel || "") &&
-      sawDownloading.downloadTotal === remoteVideoBytes.length &&
-      sawDownloading.downloadReceived > 0 &&
-      sawDownloading.downloadReceived <= remoteVideoBytes.length &&
-      !/En attente d'un worker/i.test(sawDownloading.stageLabel || "") &&
-      sawDownloading.workerName === null,
-    "Status pendant le lien : étape « Téléchargement du lien » avec octets reçus, sans worker"
-  );
-  check(
-    sawProgress &&
-      sawProgress.downloadSpeed > 0 &&
-      sawProgress.downloadEtaSeconds != null &&
-      sawProgress.downloadEtaSeconds >= 0 &&
-      sawProgress.downloadPercent >= 0 &&
-      sawProgress.downloadPercent <= 100 &&
-      Number.isFinite(sawProgress.percent) &&
-      Number.isFinite(sawProgress.etaSeconds),
-    "Status pendant le lien : pourcentage, vitesse et temps restant estimés en direct"
-  );
-  check(
-    statusDownload &&
-      statusDownload.stage === "downloading" &&
-      /Téléchargement du lien/i.test(statusDownload.stageLabel || "") &&
-      statusDownload.downloadTotal === remoteVideoBytes.length &&
-      statusDownload.downloadReceived > 0 &&
-      statusDownload.downloadPercent != null,
-    "/api/status expose les champs de progression du téléchargement du lien"
-  );
-  const queuedSlow = await waitFor(
+  const hugeJob = await waitFor(
     async () => {
-      const jobRes = await admin5n.request("GET", `/api/jobs/${slowId}`);
-      return jobRes.data?.status === "queued" ? jobRes.data : null;
+      const jobRes = await admin5n.request("GET", `/api/jobs/${hugeId}`);
+      return jobRes.status === 200 && jobRes.data ? jobRes.data : null;
     },
-    15_000,
-    "fin du téléchargement par lien"
+    5000,
+    "job du lien géant en file"
   );
-  const slowSourcePath = path.join(DIR5, "outputs", slowId, "source");
   check(
-    queuedSlow.stage === "queued" &&
-      /En attente d'un worker/i.test(queuedSlow.stageLabel || "") &&
-      queuedSlow.workerName === null &&
-      queuedSlow.downloadReceived === remoteVideoBytes.length &&
-      queuedSlow.downloadTotal === remoteVideoBytes.length &&
-      queuedSlow.downloadPercent === 100 &&
-      Number.isFinite(queuedSlow.percent) &&
-      fs.existsSync(slowSourcePath) &&
-      fs.statSync(slowSourcePath).size === remoteVideoBytes.length,
-    "« En attente d'un worker » seulement après le fichier entièrement téléchargé par le serveur (aucun worker requis)"
+    hugeJob.status === "queued" &&
+      /En attente d'un worker/i.test(hugeJob.stageLabel || "") &&
+      hugeJob.workerName === null &&
+      hugeJob.active === true &&
+      hugeJob.size === 2 * 1024 * 1024 * 1024 &&
+      hugeJob.stage !== "downloading",
+    "Lien distribué : job en attente d'un worker avec la taille annoncée, sans étape de téléchargement serveur"
+  );
+  const hugeDisk = JSON.parse(fs.readFileSync(path.join(DIR5, "outputs", hugeId, "job.json"), "utf8"));
+  check(
+    !fs.existsSync(path.join(DIR5, "outputs", hugeId, "source")) &&
+      fs.existsSync(path.join(DIR5, "outputs", hugeId, "enc.key")),
+    "Lien distribué : aucun fichier source écrit sur le disque du serveur"
+  );
+  check(
+    hugeDisk.sourceMode === "remote" &&
+      String(hugeDisk.sourceRemote?.url || "").startsWith(`${remoteBase}/huge.mp4`) &&
+      hugeDisk.sourceRemote?.referer === remoteRequiredReferer &&
+      hugeDisk.sourceRemote?.origin === remoteRequiredOrigin &&
+      hugeDisk.sourceRemote?.size === 2 * 1024 * 1024 * 1024,
+    "Lien distribué : URL source, taille et en-têtes Referer/Origin stockés dans le job pour le worker"
+  );
+  await waitFor(
+    async () => remoteStats.hugeClosed >= 1,
+    3000,
+    "fermeture de la connexion sonde du lien géant"
+  ).catch(() => false);
+  check(
+    remoteStats.hugeClosed >= 1,
+    "Lien géant : le serveur lit seulement les premiers octets (en-têtes) puis coupe la connexion"
+  );
+  workerRes = await lienApi("/api/workers/claim", {
+    name: "Worker lien",
+    concurrency: 1,
+    hasTikTok: false,
+  });
+  const claimHuge = workerRes.data?.job;
+  check(
+    workerRes.status === 200 && claimHuge?.id === hugeId &&
+      claimHuge?.sourceRemote?.url?.startsWith(`${remoteBase}/huge.mp4`) &&
+      claimHuge?.sourceRemote?.referer === remoteRequiredReferer &&
+      claimHuge?.sourceRemote?.origin === remoteRequiredOrigin &&
+      claimHuge?.size === 2 * 1024 * 1024 * 1024,
+    "Claim distribué : le worker reçoit l'URL directe, les en-têtes et la taille (pas un fichier serveur)"
+  );
+  const remoteSourceRes = await fetch(`${server5.base}/api/workers/jobs/${hugeId}/source`, {
+    headers: {
+      Authorization: `Bearer ${lienToken}`,
+      "X-Worker-Name": "Worker lien",
+      "X-Worker-Lease": claimHuge?.leaseId || "",
+    },
+  });
+  const remoteSourceBody = await remoteSourceRes.json().catch(() => ({}));
+  check(
+    remoteSourceRes.status === 400 && /lien/i.test(remoteSourceBody?.error || ""),
+    "Lien distribué : le serveur refuse de servir la source (le worker doit télécharger depuis l'URL)"
+  );
+  workerRes = await lienApi(`/api/workers/jobs/${hugeId}/fail`, {
+    leaseId: claimHuge?.leaseId,
+    error: "Test : lien géant non traité",
+    retryable: false,
+  });
+  eq(workerRes.status, 200, "Lien géant libéré proprement pour le test");
+
+  // 2) Worker réel : téléchargement direct depuis le lien d'origine, conversion
+  // et envoi TikTok, sans aucune source sur le disque du serveur.
+  worker5 = await startWorkerProcess(DIR5_WORKER, {
+    WORKER_SERVER_URL: server5.base,
+    WORKER_TOKEN: lienToken,
+    WORKER_NAME: "Worker lien",
+    WORKER_CONCURRENCY: "1",
+    WORKER_POLL_MS: "150",
+    WORKER_HEARTBEAT_MS: "400",
+    REMOTE_ALLOW_PRIVATE_HOSTS: "1",
+    REMOTE_IDLE_TIMEOUT_MS: "1500",
+  });
+  await waitFor(
+    async () => {
+      const response = await admin5n.request("GET", "/api/workers");
+      const view = response.data?.workers?.find((worker) => worker.id === lienWorkerId);
+      return view && view.online;
+    },
+    10_000,
+    "connexion du worker qui télécharge les liens"
+  );
+  const remoteDoneId = crypto.randomUUID();
+  remoteRes = await admin5n.request("POST", "/upload-url", {
+    json: {
+      id: remoteDoneId,
+      seg: 2,
+      url: `${remoteBase}/video.mp4`,
+      referer: remoteRequiredReferer,
+      origin: remoteRequiredOrigin,
+    },
+  });
+  check(
+    remoteRes.status === 202 && remoteRes.data?.jobId === remoteDoneId,
+    "Lien distribué : accepté en 202 pour un téléchargement direct par le worker"
+  );
+  const remoteDoneJob = await waitJob(admin5n, remoteDoneId, 60_000);
+  check(
+    remoteDoneJob.status === "done" &&
+      remoteDoneJob.segmentsTotal >= 1 &&
+      remoteDoneJob.name === "source-video.mp4",
+    "Lien distribué : le worker télécharge depuis le lien d'origine (Referer/Origin) et convertit"
+  );
+  check(
+    !fs.existsSync(path.join(DIR5, "outputs", remoteDoneId, "source")),
+    "Lien distribué : la vidéo source n'est jamais écrite sur le disque du serveur"
+  );
+  await waitFor(
+    async () => !fs.existsSync(path.join(DIR5_WORKER, "outputs", remoteDoneId)),
+    10_000,
+    "nettoyage du dossier de travail du worker après le lien"
+  );
+  check(
+    !fs.existsSync(path.join(DIR5_WORKER, "outputs", remoteDoneId)),
+    "Worker : dossier de travail nettoyé après le lien"
   );
 
-  // Flux tronqué : moins d'octets que le Content-Length annoncé.
+  // 3) Lien tronqué : la vérification Content-Length se fait côté worker, le
+  // serveur ne reçoit toujours rien et le job échoue avec un message clair.
   const truncId = crypto.randomUUID();
   remoteRes = await admin5n.request("POST", "/upload-url", {
     json: {
@@ -4806,15 +4998,16 @@ try {
     remoteRes.status === 202 && remoteRes.data?.jobId === truncId,
     "Lien tronqué : job créé et suivi en 202"
   );
-  const truncJob = await waitJob(admin5n, truncId, 15_000);
+  const truncJob = await waitJob(admin5n, truncId, 30_000);
   check(
     truncJob.status === "error" &&
-      /interrompu|tronqu|connexion/i.test(truncJob.error || "") &&
+      /interrompu|tronqu|incomplet|connexion/i.test(truncJob.error || "") &&
       !fs.existsSync(path.join(DIR5, "outputs", truncId, "source")),
-    "Flux tronqué (octets reçus < Content-Length) : job en erreur visible et source partielle supprimée"
+    "Lien tronqué en distribué : échec clair côté worker (taille vérifiée), aucune source sur le serveur"
   );
 
-  // Lien qui envoie quelques octets puis ne répond plus.
+  // 4) Lien qui bloque après quelques octets : abandon côté worker selon le
+  // délai sans données, job en erreur, connexion refermée.
   const stallId = crypto.randomUUID();
   remoteRes = await admin5n.request("POST", "/upload-url", {
     json: {
@@ -4830,72 +5023,25 @@ try {
     "Lien bloqué après quelques octets : job créé et suivi en 202"
   );
   const stallStartedAt = Date.now();
-  const stallJob = await waitJob(admin5n, stallId, 15_000);
+  const stallJob = await waitJob(admin5n, stallId, 30_000);
   const stallMs = Date.now() - stallStartedAt;
   check(
     stallJob.status === "error" &&
       /données|répond|délai/i.test(stallJob.error || "") &&
       stallMs >= 1000 &&
-      stallMs < 8000 &&
+      stallMs < 15000 &&
       !fs.existsSync(path.join(DIR5, "outputs", stallId, "source")),
-    "Lien qui n'envoie plus de données : abandon après le délai sans données, job en erreur visible"
+    "Lien qui n'envoie plus de données en distribué : abandon après le délai, job en erreur clair"
   );
 
-  // Lien sans Content-Length (chunked) dans la file distribuée : pourcentage
-  // inconnu pendant le téléchargement, total renseigné une fois terminé.
-  const chunkedId = crypto.randomUUID();
-  remoteRes = await admin5n.request("POST", "/upload-url", {
-    json: { id: chunkedId, seg: 2, url: `${remoteBase}/chunked.mp4` },
-  });
-  check(
-    remoteRes.status === 202 && remoteRes.data?.jobId === chunkedId,
-    "Lien sans Content-Length (chunked) : job créé et suivi en 202"
-  );
-  let sawChunkedDownloading = null;
-  for (let attempt = 0; attempt < 60; attempt += 1) {
-    const jobRes = await admin5n.request("GET", `/api/jobs/${chunkedId}`);
-    if (jobRes.data?.stage === "downloading" && jobRes.data.downloadReceived > 0) {
-      sawChunkedDownloading = jobRes.data;
-      break;
-    }
-    if (jobRes.data?.status === "queued") break;
-    await sleep(50);
-  }
-  check(
-    sawChunkedDownloading &&
-      sawChunkedDownloading.downloadTotal === null &&
-      sawChunkedDownloading.downloadPercent === null &&
-      sawChunkedDownloading.percent === null &&
-      sawChunkedDownloading.downloadEtaSeconds === null &&
-      sawChunkedDownloading.downloadReceived > 0,
-    "Lien sans Content-Length : pourcentage et temps restant inconnus pendant le téléchargement (pas de faux 0 %)"
-  );
-  const queuedChunked = await waitFor(
-    async () => {
-      const jobRes = await admin5n.request("GET", `/api/jobs/${chunkedId}`);
-      return jobRes.data?.status === "queued" ? jobRes.data : null;
-    },
-    15_000,
-    "fin du téléchargement chunked"
-  );
-  check(
-    queuedChunked.downloadReceived === remoteVideoBytes.length &&
-      queuedChunked.downloadTotal === remoteVideoBytes.length &&
-      queuedChunked.downloadPercent === 100 &&
-      fs.statSync(path.join(DIR5, "outputs", chunkedId, "source")).size ===
-        remoteVideoBytes.length,
-    "Lien sans Content-Length : total et 100 % renseignés après téléchargement complet"
-  );
-
-  // Journaux du serveur : clairs, sans paramètres secrets dans l'URL.
+  // Journaux du serveur : lien distribué mis en file, sans paramètres secrets.
   const server5LogText = (server5.logs || []).join("");
   check(
-    /\[lien\] ouverture du lien : http:\/\/127\.0\.0\.1:4598\/slow\.mp4/.test(server5LogText) &&
-      /\[job [0-9a-f-]+\] téléchargement du lien démarré : http:\/\/127\.0\.0\.1:4598\/slow\.mp4/.test(server5LogText) &&
-      /\[job [0-9a-f-]+\] téléchargement du lien : \d+ % — /.test(server5LogText) &&
-      /\[job [0-9a-f-]+\] téléchargement du lien terminé : /.test(server5LogText) &&
-      /\[job [0-9a-f-]+\] téléchargement du lien échoué : /.test(server5LogText),
-    "Journaux serveur : ouverture, démarrage, progression (octets), fin et échec du téléchargement d'un lien"
+    /\[lien\] ouverture du lien : http:\/\/127\.0\.0\.1:4598\/video\.mp4/.test(server5LogText) &&
+      /\[job [0-9a-f-]+\] lien mis en file pour un worker : http:\/\/127\.0\.0\.1:4598\/video\.mp4/.test(server5LogText) &&
+      /aucun téléchargement sur le serveur/.test(server5LogText) &&
+      /\[job [0-9a-f-]+\] lien mis en file pour un worker : http:\/\/127\.0\.0\.1:4598\/huge\.mp4/.test(server5LogText),
+    "Journaux serveur : lien distribué mis en file pour un worker, aucun téléchargement serveur"
   );
   check(
     !server5LogText.includes("secret-remote-token-xyz") &&
@@ -4912,47 +5058,179 @@ try {
       /Téléchargement du lien/.test(readmeText) &&
       /REMOTE_IDLE_TIMEOUT_MS/.test(readmeText) &&
       /Flux vide ou tronqué/.test(readmeText),
-    "Status et Convertir affichent la progression du téléchargement ; README mis à jour"
+    "Status et Convertir affichent la progression du téléchargement (mode direct) ; README mis à jour"
   );
 
-  // Téléchargement interrompu par un redémarrage du serveur : le job passe en
-  // erreur claire (pas de blocage silencieux) et la source partielle est retirée.
-  const restartId = crypto.randomUUID();
+  await stopProcess(worker5.child);
+  workerLogs.push(...worker5.logs);
+  worker5 = null;
+
+  // 5) Lien toujours en file avant le redémarrage : la source distante reste
+  // disponible, il doit rester en attente d'un worker (pas d'échec).
+  const restartRemoteId = crypto.randomUUID();
   remoteRes = await admin5n.request("POST", "/upload-url", {
-    json: { id: restartId, seg: 2, url: `${remoteBase}/veryslow.mp4` },
+    json: {
+      id: restartRemoteId,
+      seg: 2,
+      url: `${remoteBase}/video.mp4`,
+      referer: remoteRequiredReferer,
+      origin: remoteRequiredOrigin,
+    },
   });
   check(
-    remoteRes.status === 202 && remoteRes.data?.jobId === restartId,
-    "Lien lent : job créé avant le redémarrage du serveur"
+    remoteRes.status === 202 && remoteRes.data?.jobId === restartRemoteId,
+    "Lien distribué en attente créé avant le redémarrage du serveur"
   );
-  const restartSourcePath = path.join(DIR5, "outputs", restartId, "source");
-  let restartStarted = false;
-  for (let attempt = 0; attempt < 120; attempt += 1) {
-    const jobRes = await admin5n.request("GET", `/api/jobs/${restartId}`);
-    const size = fs.existsSync(restartSourcePath) ? fs.statSync(restartSourcePath).size : 0;
-    if (jobRes.data?.stage === "downloading" && size > 0) {
-      restartStarted = true;
-      break;
-    }
-    await sleep(50);
-  }
-  check(restartStarted, "Téléchargement du lien en cours avant l'arrêt du serveur");
+
+  // 6) Jobs déjà bloqués (dont une vidéo de 2 Go type TBCxVF_h264.mp4 en
+  // downloading avec source partielle) : au redémarrage ils échouent avec un
+  // message clair et les sources partielles sont nettoyées.
+  const writeStuckJob = (id, name, patch, { partial = false } = {}) => {
+    const dir = path.join(DIR5, "outputs", id);
+    fs.mkdirSync(dir, { recursive: true });
+    if (partial) fs.writeFileSync(path.join(dir, "source"), Buffer.alloc(4096));
+    fs.writeFileSync(
+      path.join(dir, "job.json"),
+      JSON.stringify({
+        id,
+        token: "abcdefghijklmnopqrstuv",
+        name,
+        segDuration: 2,
+        owner: ADMIN_USER,
+        queue: "distributed",
+        execution: "worker",
+        createdAt: Date.now() - 600_000,
+        sourceReady: false,
+        ...patch,
+      })
+    );
+  };
+  const stuckDownloadId = crypto.randomUUID();
+  writeStuckJob(
+    stuckDownloadId,
+    "TBCxVF_h264.mp4",
+    {
+      status: "downloading",
+      stage: "downloading",
+      downloadStartedAt: Date.now() - 300_000,
+      downloadReceived: 2048,
+      downloadTotal: 2 * 1024 * 1024 * 1024,
+    },
+    { partial: true }
+  );
+  const stuckQueuedId = crypto.randomUUID();
+  writeStuckJob(stuckQueuedId, "Envoi interrompu.mp4", { status: "queued", stage: "queued" });
+  const stuckLegacyId = crypto.randomUUID();
+  writeStuckJob(stuckLegacyId, "Source disparue.mp4", {
+    status: "queued",
+    stage: "queued",
+    sourceReady: true,
+  });
+
   await stopServer(server5);
   server5 = await startServer(DIR5, 3315, {
     WORKER_LOCAL: "0",
     WORKER_DISTRIBUTED: "on",
+    UPLOAD_RELAY_WAIT_MS: "2000",
   });
   await admin5n.login(ADMIN_USER, ADMIN_PASS);
-  const restartedRes = await admin5n.request("GET", `/api/jobs/${restartId}`);
-  const restartedJob = restartedRes.data;
+  const restartedDownload = await admin5n.request("GET", `/api/jobs/${stuckDownloadId}`);
   check(
-    restartedJob?.status === "error" &&
-      /redémarrage/i.test(restartedJob.error || "") &&
-      /lien/i.test(restartedJob.error || "") &&
-      restartedJob.stageLabel === "Échec" &&
-      restartedJob.active === false &&
-      !fs.existsSync(restartSourcePath),
-    "Téléchargement interrompu par un redémarrage : job en erreur claire (renvoie le lien) et source partielle supprimée"
+    restartedDownload.data?.status === "error" &&
+      /redémarrage/i.test(restartedDownload.data?.error || "") &&
+      /lien/i.test(restartedDownload.data?.error || "") &&
+      restartedDownload.data?.stageLabel === "Échec" &&
+      restartedDownload.data?.active === false &&
+      !fs.existsSync(path.join(DIR5, "outputs", stuckDownloadId, "source")),
+    "Job bloqué en downloading (TBCxVF_h264.mp4) : échec clair au redémarrage (renvoie le lien), source partielle supprimée"
+  );
+  const restartedQueued = await admin5n.request("GET", `/api/jobs/${stuckQueuedId}`);
+  check(
+    restartedQueued.data?.status === "error" &&
+      /redémarrage/i.test(restartedQueued.data?.error || "") &&
+      /envoi.*vidéo/i.test(restartedQueued.data?.error || "") &&
+      restartedQueued.data?.active === false,
+    "Job bloqué en queued sans source : échec clair au redémarrage (renvoie la vidéo)"
+  );
+  const restartedLegacy = await admin5n.request("GET", `/api/jobs/${stuckLegacyId}`);
+  check(
+    restartedLegacy.data?.status === "error" &&
+      /redémarrage/i.test(restartedLegacy.data?.error || "") &&
+      /source.*introuvable/i.test(restartedLegacy.data?.error || "") &&
+      restartedLegacy.data?.active === false,
+    "Job en queued dont la source a disparu : échec clair au redémarrage, jamais coincé"
+  );
+  const restartedRemoteRes = await admin5n.request("GET", `/api/jobs/${restartRemoteId}`);
+  const restartedRemoteDisk = JSON.parse(
+    fs.readFileSync(path.join(DIR5, "outputs", restartRemoteId, "job.json"), "utf8")
+  );
+  check(
+    restartedRemoteRes.data?.status === "queued" &&
+      /En attente d'un worker/i.test(restartedRemoteRes.data?.stageLabel || "") &&
+      restartedRemoteRes.data?.active === true &&
+      restartedRemoteDisk.sourceMode === "remote" &&
+      String(restartedRemoteDisk.sourceRemote?.url || "").startsWith(`${remoteBase}/video.mp4`) &&
+      !fs.existsSync(path.join(DIR5, "outputs", restartRemoteId, "source")),
+    "Lien distribué encore en file après redémarrage : reste prêt pour un worker (URL conservée, rien sur le disque)"
+  );
+
+  // 7) Aucun worker joignable : l'envoi de fichier est refusé proprement avec
+  // un message clair, sans créer de job ni de fichier sur le serveur.
+  const upNoWorker = startUploadRequest(admin5n, server5.base, samplePath, "Sans worker.mp4", 2);
+  const noWorkerRes = await upNoWorker.promise;
+  check(
+    noWorkerRes.status === 503 && /aucun worker/i.test(noWorkerRes.data?.error || ""),
+    "Envoi distribué sans worker joignable : refusé proprement (503, message clair)"
+  );
+  check(
+    !fs.existsSync(path.join(DIR5, "outputs", upNoWorker.id)),
+    "Envoi refusé sans worker : aucun dossier ni fichier créé sur le serveur"
+  );
+
+  // 8) Worker en ligne mais qui ne récupère pas le flux : échec propre après
+  // le délai, message clair, aucune source partielle.
+  res = await admin5n.request("POST", "/api/workers", {
+    json: { name: "Worker en veille", concurrency: 1 },
+  });
+  const veilleToken = res.data?.token || "";
+  const veilleHeartbeat = await fetch(`${server5.base}/api/workers/heartbeat`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${veilleToken}`,
+      "X-Worker-Name": "Worker en veille",
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({ name: "Worker en veille", concurrency: 1, hasTikTok: false }),
+  });
+  check(veilleHeartbeat.status === 200, "Worker en veille connecté pour tester le délai du relais");
+  const upRelayTimeout = startUploadRequest(admin5n, server5.base, samplePath, "Relais sans preneur.mp4", 2);
+  const relayTimeoutStarted = Date.now();
+  const relayTimeoutRes = await upRelayTimeout.promise;
+  const relayTimeoutMs = Date.now() - relayTimeoutStarted;
+  check(
+    relayTimeoutRes.status === 503 &&
+      /récupéré la vidéo à temps/i.test(relayTimeoutRes.data?.error || "") &&
+      relayTimeoutMs >= 1500 &&
+      relayTimeoutMs < 8000,
+    "Envoi en flux sans worker qui le récupère : échec propre après le délai (503, message clair)"
+  );
+  const relayTimeoutJob = await admin5n.request("GET", `/api/jobs/${upRelayTimeout.id}`);
+  check(
+    relayTimeoutJob.data?.status === "error" &&
+      /récupéré|worker/i.test(relayTimeoutJob.data?.error || "") &&
+      relayTimeoutJob.data?.active === false &&
+      !fs.existsSync(path.join(DIR5, "outputs", upRelayTimeout.id, "source")),
+    "Job d'envoi sans worker : échec clair, aucune source partielle sur le disque"
+  );
+
+  // 9) Non-régression du mode local (serveur seul) : conversion en flux sans
+  // fichier source sur le disque.
+  const directLocalMedia = await uploadMedia(admin1, server1.base, samplePath, "Mode local en flux.mp4", 2);
+  check(
+    directLocalMedia.job.status === "done" &&
+      directLocalMedia.job.queue === null &&
+      !fs.existsSync(path.join(DIR1, "outputs", directLocalMedia.id, "source")),
+    "Non-régression mode direct : conversion en flux, aucune source stockée sur le disque"
   );
 
   // ---------- Mémoire : caches bornés, lecture disque ciblée, ZIP progressif ----------

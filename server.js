@@ -96,18 +96,22 @@ import {
   formatRemoteBytes,
   formatRemoteDuration,
   openRemoteMedia,
+  probeRemoteMedia,
   RemoteMediaError,
   remoteUrlForLog,
 } from "./lib/remote-media.js";
 import {
   enqueueJobFromStream,
+  enqueueRemoteJob,
   finalizeWorkerJob,
   resumeJob,
   runQueuedLocalJob,
   startJobFromStream,
 } from "./lib/pipeline.js";
+import { attachRelayHttp } from "./lib/upload-relay.js";
 import {
   addWorkerSegment,
+  canAcceptDistributedUpload,
   claimWorkerJob,
   createManagedWorker,
   deleteManagedWorker,
@@ -263,14 +267,30 @@ const upload = multer({
       const seg = Math.max(2, Math.min(10, requested));
       const requestedId = typeof req.query.id === "string" ? req.query.id : null;
       const contentLength = Number(req.headers["content-length"]);
+      const rawUploadSize = Number(req.headers["x-upload-size"]);
+      const fileSize =
+        Number.isFinite(rawUploadSize) && rawUploadSize > 0 ? rawUploadSize : null;
       const meta = {
         name: cleanFileName(file.originalname),
         size: Number.isFinite(contentLength) && contentLength > 0 ? contentLength : null,
+        fileSize,
         owner: req.user?.username || null,
       };
-      const startPipeline = isDistributedMode()
-        ? enqueueJobFromStream
-        : startJobFromStream;
+      const distributed = isDistributedMode();
+      if (distributed && !canAcceptDistributedUpload()) {
+        try {
+          file.stream.destroy();
+        } catch {}
+        req.resume?.();
+        cb(
+          new WorkerError(
+            "Aucun worker n'est joignable pour recevoir la vidéo. Vérifie qu'un worker est en ligne (ou active le worker local), puis renvoie la vidéo.",
+            503
+          )
+        );
+        return;
+      }
+      const startPipeline = distributed ? enqueueJobFromStream : startJobFromStream;
       startPipeline(file.stream, seg, meta, requestedId)
         .then(({ job, uploadDone }) => {
           req.streamJob = job;
@@ -491,6 +511,15 @@ app.get("/api/workers/jobs/:id/source", async (req, res) => {
     const check = await progressWorkerSegmentSource(auth.workerId, req.params.id, leaseId);
     if (!check.ok) {
       return res.status(check.status || 409).json({ error: check.error || "Accès refusé." });
+    }
+    if (check.relay) {
+      const attach = attachRelayHttp(req.params.id, res);
+      if (!attach.ok) {
+        return res
+          .status(attach.status || 409)
+          .json({ error: attach.error || "Envoi de la vidéo indisponible." });
+      }
+      return;
     }
     res.setHeader("Content-Type", "application/octet-stream");
     res.setHeader("Content-Length", String(check.size));
@@ -3041,6 +3070,63 @@ app.post(
           : null;
     const logUrl = remoteUrlForLog(rawUrl);
     console.log(`[lien] ouverture du lien : ${logUrl}`);
+    if (isDistributedMode()) {
+      // Mode distribué : le serveur vérifie seulement le lien (en-têtes, type,
+      // taille annoncée) puis transmet l'URL au worker. Aucun téléchargement du
+      // média sur le disque du serveur, même pour une vidéo de plusieurs Go.
+      let probe;
+      try {
+        probe = await probeRemoteMedia(rawUrl, {
+          referer: req.body?.referer,
+          origin: req.body?.origin,
+          idleTimeoutMs: config.remote.idleTimeoutMs,
+          totalTimeoutMs: config.remote.totalTimeoutMs,
+          allowPrivateHosts: config.remote.allowPrivateHosts,
+        });
+      } catch (err) {
+        console.warn(
+          `[lien] téléchargement impossible (${logUrl}) : ${err?.userMessage || err?.message || "erreur inconnue"}`
+        );
+        if (err instanceof RemoteMediaError) {
+          return res.status(err.statusCode).json({ error: err.message });
+        }
+        throw err;
+      }
+      const sourceLog = remoteUrlForLog(probe.finalUrl);
+      const meta = {
+        name: probe.name,
+        size: probe.size,
+        owner: req.user?.username || null,
+        remote: true,
+        remoteSource: {
+          url: probe.finalUrl,
+          kind: probe.kind,
+          size: probe.size,
+          referer: probe.referer,
+          origin: probe.origin,
+        },
+      };
+      try {
+        const { job } = await enqueueRemoteJob(seg, meta, requestedId);
+        console.log(
+          `[job ${job.id}] lien mis en file pour un worker : ${sourceLog} (${probe.kind === "hls" ? "playlist HLS, taille inconnue" : probe.size ? formatRemoteBytes(probe.size) : "taille inconnue"}) — aucun téléchargement sur le serveur`
+        );
+        res.status(202).json({ jobId: job.id });
+      } catch (err) {
+        const status = Number.isFinite(err?.statusCode)
+          ? err.statusCode
+          : err?.code === "ENOSPC"
+            ? 507
+            : 502;
+        console.warn(
+          `[lien] mise en file impossible (${sourceLog}) : ${err?.userMessage || err?.message || "erreur inconnue"}`
+        );
+        res
+          .status(status)
+          .json({ error: err?.userMessage || err?.message || "Mise en file du lien impossible." });
+      }
+      return;
+    }
     let remote;
     try {
       remote = await openRemoteMedia(rawUrl, {
@@ -3907,6 +3993,7 @@ app.use((err, req, res, next) => {
     return res.status(400).json({ error: "Requête invalide." });
   }
   if (Number.isFinite(err?.statusCode) && err.statusCode >= 400 && err.statusCode < 600) {
+    if (err.statusCode === 503) res.setHeader("Connection", "close");
     return res.status(err.statusCode).json({
       error: err.userMessage || err.message || "Le traitement a échoué.",
     });

@@ -329,6 +329,9 @@ function uploadVideo(file, seg, jobId, onProgress) {
       "POST",
       `/upload?id=${encodeURIComponent(jobId)}&seg=${encodeURIComponent(seg)}`
     );
+    // Taille exacte du fichier : en mode distribué, le serveur la transmet au
+    // worker pour vérifier l'espace disque avant le relais en flux.
+    xhr.setRequestHeader("X-Upload-Size", String(file.size));
     xhr.upload.addEventListener("progress", (event) => {
       if (event.lengthComputable) onProgress(event.loaded, event.total);
     });
