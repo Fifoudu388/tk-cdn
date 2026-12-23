@@ -17,7 +17,19 @@ import { WORKER_PACKAGE_FILES, computeInstalledWorkerVersion } from "../../lib/w
 import { verifyWorkerPackage } from "../../lib/worker-update.js";
 import { MAX_UPLOAD_BYTES } from "../../lib/pipeline.js";
 import { computeProgress } from "../../lib/jobs.js";
-import { buildPublicStatus, PUBLIC_ERROR_MESSAGE } from "../../lib/public-status.js";
+import {
+  buildPublicMediaList,
+  buildPublicStatus,
+  PUBLIC_ERROR_MESSAGE,
+  PUBLIC_MEDIA_ITEM_KEYS,
+  PUBLIC_STATUS_KEYS,
+} from "../../lib/public-status.js";
+import {
+  buildStorageReport,
+  cleanupStorage,
+  STALE_MIN_AGE_MS,
+  WISPBYTE_LIMITS,
+} from "../../lib/storage.js";
 import {
   MAX_REMOTE_BYTES,
   REMOTE_IDLE_TIMEOUT_MS,
@@ -913,6 +925,14 @@ try {
       !String(statusPageAnon.data).includes("tokenA"),
     "Page publique /status.html accessible sans session, sans donnée sensible"
   );
+  check(
+    String(statusPageAnon.data).includes("statusList") &&
+      String(statusPageAnon.data).includes("Suivi de tous les médias") &&
+      String(statusPageAnon.data).includes("/api/public/status") &&
+      String(statusPageAnon.data).includes("LIST_ACTIVE_POLL_MS = 2000") &&
+      String(statusPageAnon.data).includes("LIST_IDLE_POLL_MS = 6000"),
+    "Page publique /status.html : mode liste de tous les médias sans paramètre et suivi d'un média conservé"
+  );
   const statusPageNoIndex = await anon.request("GET", "/status.html");
   check(
     String(statusPageNoIndex.headers.get("cache-control") || "").includes("no-store") ||
@@ -969,6 +989,66 @@ try {
     (await anon.request("GET", `/api/status?t=${encodeURIComponent(tokenA)}`)).status,
     401,
     "Le statut privé /api/status reste refusé sans session (401)"
+  );
+
+  console.log("2a-ter. Liste publique de tous les médias");
+  const publicList = await anon.request("GET", "/api/public/status");
+  const publicListMedia = Array.isArray(publicList.data?.media) ? publicList.data.media : [];
+  const publicListItemA = publicListMedia.find(
+    (item) => typeof item?.publicPlayerUrl === "string" && item.publicPlayerUrl.includes(`job=${idA}&`)
+  );
+  const publicListItemB = publicListMedia.find(
+    (item) => typeof item?.publicPlayerUrl === "string" && item.publicPlayerUrl.includes(`job=${idB}&`)
+  );
+  check(
+    publicList.status === 200 &&
+      publicList.data?.ok === true &&
+      publicList.data?.count === publicListMedia.length &&
+      publicListMedia.length >= 2 &&
+      Boolean(publicListItemA) &&
+      Boolean(publicListItemB) &&
+      String(publicList.headers.get("cache-control") || "").includes("no-store") &&
+      String(publicList.headers.get("x-robots-tag") || "").includes("noindex"),
+    "Liste publique /api/public/status : tous les médias accessibles sans session, sans cache"
+  );
+  check(
+    publicListMedia.every((item) => {
+      const keys = Object.keys(item || {});
+      return (
+        keys.length === PUBLIC_MEDIA_ITEM_KEYS.length &&
+        keys.every((key) => PUBLIC_MEDIA_ITEM_KEYS.includes(key))
+      );
+    }) &&
+      publicListItemA?.ok === true &&
+      publicListItemA?.status === "ready" &&
+      publicListItemA?.stage === "done" &&
+      publicListItemA?.percent === 100 &&
+      publicListItemA?.etaSeconds === 0 &&
+      publicListItemA?.ready === true &&
+      publicListItemA?.message === null &&
+      publicListItemA?.publicPlayerUrl === `/player.html?job=${idA}&t=${encodeURIComponent(tokenA)}` &&
+      publicListItemA?.publicStatusUrl === `/status.html?job=${idA}&t=${encodeURIComponent(tokenA)}`, 
+    "Liste publique : champs publics d'un média + liens player et suivi exacts"
+  );
+  const publicListJson = JSON.stringify(publicListMedia);
+  check(
+    !publicListJson.includes(DIR1) &&
+      !publicListJson.includes("Film principal") &&
+      !publicListJson.includes("source") &&
+      !publicListJson.includes("workerName") &&
+      !publicListJson.includes("owner") &&
+      !publicListJson.includes("Rafael") &&
+      !publicListJson.includes("error\":\"") &&
+      publicListMedia.every(
+        (item) =>
+          !("name" in item) &&
+          !("error" in item) &&
+          !("workerName" in item) &&
+          !("owner" in item) &&
+          !("sourceRemote" in item) &&
+          !("token" in item)
+      ),
+    "Liste publique : aucune donnée sensible (chemin, source, worker, propriétaire, erreur interne, nom de fichier)"
   );
 
   const publicPlaylistA = await anon.request(
@@ -1083,6 +1163,28 @@ try {
       corsStatusApi.headers.get("access-control-allow-origin") === VISIONARY_ORIGIN &&
       corsStatusApi.data?.status === "ready",
     "CORS : API de statut publique autorisée pour Visionary"
+  );
+  const corsStatusList = await anon.request(
+    "GET",
+    "/api/public/status",
+    withOrigin(VISIONARY_ORIGIN)
+  );
+  check(
+    corsStatusList.status === 200 &&
+      corsStatusList.headers.get("access-control-allow-origin") === VISIONARY_ORIGIN &&
+      Array.isArray(corsStatusList.data?.media) &&
+      corsStatusList.data.media.length >= 2,
+    "CORS : liste publique de statut autorisée pour Visionary"
+  );
+  const preflightStatusList = await anon.request(
+    "OPTIONS",
+    "/api/public/status",
+    withOrigin(VISIONARY_ORIGIN, { "Access-Control-Request-Method": "GET" })
+  );
+  check(
+    preflightStatusList.status === 204 &&
+      preflightStatusList.headers.get("access-control-allow-origin") === VISIONARY_ORIGIN,
+    "CORS : préflight OPTIONS de la liste publique de statut accepté sans session (204)"
   );
   const corsPlaylist = await anon.request("GET", playlistUrlA, withOrigin(VISIONARY_ORIGIN));
   check(
@@ -2495,6 +2597,15 @@ try {
     ),
     "Média supprimé : lien public refusé (403/404)"
   );
+  const listAfterDeleteA = await anon3.request("GET", "/api/public/status");
+  const listAfterDeleteIds = JSON.stringify(listAfterDeleteA.data?.media || []);
+  check(
+    listAfterDeleteA.status === 200 &&
+      listAfterDeleteA.data?.ok === true &&
+      !listAfterDeleteIds.includes(idA) &&
+      !listAfterDeleteIds.includes(idB),
+    "Liste publique : le média supprimé et le média en corbeille disparaissent de la liste"
+  );
 
   {
   console.log("7d. Workers FFmpeg : file distribuée, worker externe, bail et interface admin");
@@ -2901,6 +3012,93 @@ try {
     !workerLogText.includes(workerToken) && !workerLogText.includes(ENV_WORKER_TOKEN),
     "Aucun jeton worker en clair dans les journaux du serveur ni du worker"
   );
+
+  console.log("7d-bis. Onglet Stockage : rapport, droits admin et nettoyage sûr");
+  {
+    const orphanId = "55555555-5555-4555-8555-555555555555";
+    const orphanDir = path.join(DIR5, "outputs", orphanId);
+    fs.mkdirSync(orphanDir, { recursive: true });
+    fs.writeFileSync(path.join(orphanDir, "source"), Buffer.alloc(4096, 1));
+    const oldDate = new Date(Date.now() - STALE_MIN_AGE_MS - 60_000);
+    fs.utimesSync(orphanDir, oldDate, oldDate);
+    const oldTmp = path.join(DIR5, "tmp", "ancien-envoi.bin");
+    fs.mkdirSync(path.dirname(oldTmp), { recursive: true });
+    fs.writeFileSync(oldTmp, Buffer.alloc(2048, 2));
+    fs.utimesSync(oldTmp, oldDate, oldDate);
+    const readyKeyPath = path.join(DIR5, "outputs", id5, "enc.key");
+    const readyPlaylistPath = path.join(DIR5, "outputs", id5, "master.m3u8");
+    const readyJobPath = path.join(DIR5, "outputs", id5, "job.json");
+    const readyKeyBefore = fs.readFileSync(readyKeyPath);
+    const workersJsonPath = path.join(DIR5, "data", "workers.json");
+    const mediaJsonPath = path.join(DIR5, "data", "media.json");
+
+    eq((await anon5.request("GET", "/api/storage")).status, 401, "GET /api/storage sans session refusé (401)");
+    eq((await bob5.request("GET", "/api/storage")).status, 403, "GET /api/storage refusé à un compte non-admin (403)");
+    eq(
+      (await bob5.request("POST", "/api/storage/cleanup", { json: {} })).status,
+      403,
+      "POST /api/storage/cleanup refusé à un compte non-admin (403)"
+    );
+    const storageRes = await admin5.request("GET", "/api/storage");
+    const storageEntries = (storageRes.data?.groups || []).flatMap((group) => group.entries || []);
+    const orphanEntry = storageEntries.find((entry) => entry.path === `outputs/${orphanId}`);
+    const oldTmpEntry = storageEntries.find((entry) => entry.path === "tmp/ancien-envoi.bin");
+    check(
+      storageRes.status === 200 &&
+        storageRes.data?.ok === true &&
+        storageRes.data?.limits?.diskBytes === 1024 * 1024 * 1024 &&
+        storageRes.data?.limits?.ramBytes === 512 * 1024 * 1024 &&
+        Number.isFinite(storageRes.data?.totals?.usedBytes) &&
+        Number(storageRes.data?.totals?.removableBytes) >= 6144,
+      "Stockage admin : rapport complet avec limites Wispbyte 1 Go / 512 Mo et espace récupérable"
+    );
+    check(
+      orphanEntry?.removable === true &&
+        /orphelin/i.test(orphanEntry?.purpose || "") &&
+        oldTmpEntry?.removable === true &&
+        storageEntries.some(
+          (entry) =>
+            entry.path === `outputs/${id5}/enc.key` &&
+            entry.removable === false &&
+            /clé AES/i.test(entry.purpose || "")
+        ) &&
+        storageEntries.some(
+          (entry) =>
+            entry.path === `outputs/${id5}/master.m3u8` && entry.removable === false
+        ) &&
+        storageEntries.some(
+          (entry) => entry.path === `outputs/${id5}/job.json` && entry.removable === false
+        ) &&
+        storageEntries.every((entry) => !String(entry.path).startsWith("/")),
+      "Stockage admin : utilité et protection de chaque élément (orphelin supprimable, clé/playlist/suivi protégés)"
+    );
+    const cleanupRes = await admin5.request("POST", "/api/storage/cleanup", { json: {} });
+    check(
+      cleanupRes.status === 200 &&
+        cleanupRes.data?.ok === true &&
+        Number(cleanupRes.data?.freedBytes) >= 6144 &&
+        !fs.existsSync(orphanDir) &&
+        !fs.existsSync(oldTmp),
+      "Nettoyage admin : orphelin et temporaire ancien supprimés, espace récupéré résumé"
+    );
+    check(
+      fs.existsSync(readyKeyPath) &&
+        fs.existsSync(readyPlaylistPath) &&
+        fs.existsSync(readyJobPath) &&
+        fs.readFileSync(readyKeyPath).equals(readyKeyBefore) &&
+        fs.existsSync(workersJsonPath) &&
+        fs.existsSync(mediaJsonPath),
+      "Nettoyage admin : média prêt intact et clés protégées (enc.key, workers.json, media.json)"
+    );
+    const afterStorage = await admin5.request("GET", "/api/storage");
+    const afterEntries = (afterStorage.data?.groups || []).flatMap((group) => group.entries || []);
+    check(
+      afterStorage.status === 200 &&
+        !afterEntries.some((entry) => entry.path === `outputs/${orphanId}`) &&
+        !afterEntries.some((entry) => entry.path === "tmp/ancien-envoi.bin"),
+      "Stockage admin : rapport actualisé après nettoyage (éléments supprimés absents)"
+    );
+  }
 
   console.log("7e. Le serveur lui-même comme worker FFmpeg (file distribuée locale)");
   server6 = await startServer(DIR6, 3316, {
@@ -5065,6 +5263,289 @@ try {
       "Statut public : uniquement les champs publics (jamais nom de fichier, URL source, jeton ou erreur brute)"
     );
   }
+  // Liste publique de tous les médias : champs assainis, ordre et liens.
+  {
+    const now = 1_700_000_000_000;
+    const makeJob = (id, status, extra = {}) => ({
+      id,
+      status,
+      stage: status,
+      createdAt: now - 1000,
+      ...extra,
+    });
+    const jobs = [
+      makeJob("00000000-0000-4000-8000-000000000011", "done", {
+        stage: "done",
+        segments: [{ segment: "seg_00000.ts" }],
+        name: "secret.mp4",
+        sourceRemote: { url: "https://secret.example/v.mp4?token=x" },
+        workerName: "Worker secret",
+        owner: "Rafael",
+        error: "boom",
+        finishedAt: now,
+      }),
+      makeJob("00000000-0000-4000-8000-000000000012", "queued", { createdAt: now - 500 }),
+      makeJob("00000000-0000-4000-8000-000000000013", "converting", {
+        createdAt: now - 5000,
+        convertStartedAt: now - 4000,
+        duration: 100,
+        convertDuration: 100,
+        convertOutTime: 50,
+        convertSpeed: 2,
+      }),
+      makeJob("00000000-0000-4000-8000-000000000014", "error", {
+        createdAt: now - 300,
+        error: "chemin /data/secret et https://secret.example/v.mp4",
+      }),
+    ];
+    const resolveUrls = (job) => ({
+      publicPlayerUrl: `/player.html?job=${job.id}&t=jeton-${job.id.slice(-2)}`,
+      publicStatusUrl: `/status.html?job=${job.id}&t=jeton-${job.id.slice(-2)}`,
+    });
+    const list = buildPublicMediaList(jobs, { now, resolveUrls });
+    check(
+      list.ok === true &&
+        list.updatedAt === now &&
+        list.count === 4 &&
+        list.media.length === 4,
+      "Liste publique : réponse ok, date de mise à jour, compteur et tous les médias"
+    );
+    check(
+      list.media[0].status === "processing" &&
+        list.media[1].status === "queued" &&
+        list.media[2].status === "ready" &&
+        list.media[3].status === "error",
+      "Liste publique : médias actifs d'abord (en cours, file), puis prêts et échecs"
+    );
+    check(
+      list.media.every((item) => {
+        const keys = Object.keys(item);
+        return (
+          keys.length === PUBLIC_MEDIA_ITEM_KEYS.length &&
+          PUBLIC_MEDIA_ITEM_KEYS.every((key) => key in item) &&
+          PUBLIC_STATUS_KEYS.every((key) => key in item)
+        );
+      }) &&
+        list.media.every(
+          (item) =>
+            typeof item.publicPlayerUrl === "string" &&
+            item.publicPlayerUrl.startsWith("/player.html?job=") &&
+            typeof item.publicStatusUrl === "string" &&
+            item.publicStatusUrl.startsWith("/status.html?job=")
+        ),
+      "Liste publique : mêmes champs publics que l'API par média, plus les liens player et suivi"
+    );
+    const listJson = JSON.stringify(list.media);
+    check(
+      !listJson.includes("secret") &&
+        !listJson.includes("Worker") &&
+        !listJson.includes("Rafael") &&
+        !listJson.includes("/data/") &&
+        !listJson.includes("sourceRemote") &&
+        list.media[0].stage === "converting" &&
+        list.media[0].percent === 30 &&
+        list.media[0].etaSeconds === 25 &&
+        list.media[3].message === PUBLIC_ERROR_MESSAGE,
+      "Liste publique : aucun nom de fichier, source, worker, propriétaire, chemin, erreur brute ou détail interne"
+    );
+    const emptyList = buildPublicMediaList([], { now });
+    check(
+      emptyList.ok === true && emptyList.count === 0 && Array.isArray(emptyList.media) && emptyList.media.length === 0,
+      "Liste publique : liste vide valide sans erreur"
+    );
+  }
+  // Stockage du Dashboard : rapport détaillé et nettoyage sûr.
+  {
+    const STORAGE_DIR = path.join(FULL_DIR, "storage-unit");
+    fs.rmSync(STORAGE_DIR, { recursive: true, force: true });
+    const outDir = path.join(STORAGE_DIR, "outputs");
+    const tmpDir = path.join(STORAGE_DIR, "tmp");
+    const dataSubDir = path.join(STORAGE_DIR, "data");
+    fs.mkdirSync(outDir, { recursive: true });
+    fs.mkdirSync(tmpDir, { recursive: true });
+    fs.mkdirSync(dataSubDir, { recursive: true });
+    const readyId = "11111111-1111-4111-8111-111111111111";
+    const activeId = "22222222-2222-4222-8222-222222222222";
+    const failedId = "33333333-3333-4333-8333-333333333333";
+    const orphanId = "44444444-4444-4444-8444-444444444444";
+    const write = (rel, content) => {
+      const target = path.join(STORAGE_DIR, rel);
+      fs.mkdirSync(path.dirname(target), { recursive: true });
+      fs.writeFileSync(target, content);
+    };
+    const sizeOf = (rel) => fs.statSync(path.join(STORAGE_DIR, rel)).size;
+    const oldDate = new Date(Date.now() - STALE_MIN_AGE_MS - 60_000);
+    const touchOld = (rel) => fs.utimesSync(path.join(STORAGE_DIR, rel), oldDate, oldDate);
+    write(`outputs/${readyId}/job.json`, JSON.stringify({ id: readyId, status: "done", stage: "done", segments: [{ segment: "seg_00000.ts", name: "n", webUri: "https://cdn/x" }], createdAt: Date.now() - 5000, finishedAt: Date.now() }));
+    write(`outputs/${readyId}/master.m3u8`, "#EXTM3U\n");
+    write(`outputs/${readyId}/enc.key`, Buffer.alloc(16, 7));
+    write(`outputs/${readyId}/public-token`, "jeton-public-stable-1234567890abcdef");
+    write(`outputs/${readyId}/cover.jpg`, Buffer.alloc(300, 1));
+    write(`outputs/${readyId}/source`, Buffer.alloc(600, 2));
+    write(`outputs/${readyId}/seg_00000.ts`, Buffer.alloc(120, 3));
+    write(`outputs/${readyId}/enc.keyinfo`, "/key/x\n/y\n");
+    write(`outputs/${readyId}/.job.json.123.tmp`, "tmp");
+    write(`outputs/${activeId}/job.json`, JSON.stringify({ id: activeId, status: "converting", stage: "converting", createdAt: Date.now() }));
+    write(`outputs/${activeId}/master.m3u8`, "#EXTM3U\n");
+    write(`outputs/${activeId}/enc.key`, Buffer.alloc(16, 8));
+    write(`outputs/${activeId}/source`, Buffer.alloc(700, 4));
+    write(`outputs/${activeId}/source.part.1`, Buffer.alloc(220, 5));
+    write(`outputs/${activeId}/seg_00000.ts`, Buffer.alloc(310, 6));
+    write(`outputs/${activeId}/enc.keyinfo`, "active");
+    write(`outputs/${failedId}/job.json`, JSON.stringify({ id: failedId, status: "error", stage: "error", createdAt: Date.now() - 5000, error: "secret" }));
+    write(`outputs/${failedId}/enc.key`, Buffer.alloc(16, 9));
+    write(`outputs/${failedId}/source`, Buffer.alloc(800, 7));
+    write(`outputs/${failedId}/seg_00001.ts`, Buffer.alloc(140, 8));
+    write(`outputs/${failedId}/enc.keyinfo`, "failed");
+    write(`outputs/${orphanId}/source`, Buffer.alloc(900, 9));
+    write(`outputs/${orphanId}/seg_00000.ts`, Buffer.alloc(15, 1));
+    touchOld(`outputs/${orphanId}`);
+    write("outputs/stray.bin", Buffer.alloc(17, 2));
+    touchOld("outputs/stray.bin");
+    write("users.json", "{\"users\":[]}");
+    write("data/media.json", "{}");
+    write("data/workers.json", "{\"workers\":[]}");
+    write("data/dropbox-backup.json", "{}");
+    write("data/url-cache.json", "{}");
+    write("data/write.tmp", "abc");
+    touchOld("data/write.tmp");
+    write("tmp/old-upload.bin", Buffer.alloc(400, 1));
+    touchOld("tmp/old-upload.bin");
+    write("tmp/fresh-upload.bin", Buffer.alloc(500, 1));
+
+    const diskStub = { totalBytes: 2 * 1024 * 1024 * 1024, freeBytes: 1024 * 1024 * 1024 };
+    const report = await buildStorageReport({ dataDir: STORAGE_DIR, disk: diskStub });
+    const allEntries = report.groups.flatMap((group) => group.entries);
+    const entryAt = (rel) => allEntries.find((entry) => entry.path === rel);
+    const expectedRemovable =
+      sizeOf(`outputs/${readyId}/source`) +
+      sizeOf(`outputs/${readyId}/seg_00000.ts`) +
+      sizeOf(`outputs/${readyId}/enc.keyinfo`) +
+      sizeOf(`outputs/${readyId}/.job.json.123.tmp`) +
+      sizeOf(`outputs/${failedId}/source`) +
+      sizeOf(`outputs/${failedId}/seg_00001.ts`) +
+      sizeOf(`outputs/${failedId}/enc.keyinfo`) +
+      sizeOf(`outputs/${orphanId}/source`) +
+      sizeOf(`outputs/${orphanId}/seg_00000.ts`) +
+      sizeOf("outputs/stray.bin") +
+      sizeOf("tmp/old-upload.bin") +
+      sizeOf("data/write.tmp");
+    check(
+      report.ok === true &&
+        report.limits.diskBytes === 1024 * 1024 * 1024 &&
+        report.limits.ramBytes === 512 * 1024 * 1024 &&
+        WISPBYTE_LIMITS.diskBytes === report.limits.diskBytes &&
+        report.disk?.freeBytes === diskStub.freeBytes &&
+        report.totals.usedBytes === report.totals.removableBytes + report.totals.protectedBytes &&
+        report.totals.removableBytes === expectedRemovable,
+      "Stockage : limites Wispbyte (1 Go, 512 Mo), totaux utilisés, protégés et récupérables exacts"
+    );
+    check(
+      allEntries.every(
+        (entry) =>
+          typeof entry.path === "string" &&
+          !entry.path.startsWith("/") &&
+          typeof entry.purpose === "string" &&
+          entry.purpose.length > 0 &&
+          typeof entry.bytes === "number" &&
+          entry.bytes >= 0
+      ) &&
+        !JSON.stringify(report).includes(STORAGE_DIR),
+      "Stockage : chaque élément a une taille, un chemin relatif et une utilité lisible, sans chemin absolu"
+    );
+    check(
+      entryAt(`outputs/${readyId}/source`)?.removable === true &&
+        entryAt(`outputs/${readyId}/seg_00000.ts`)?.removable === true &&
+        entryAt(`outputs/${readyId}/enc.keyinfo`)?.removable === true &&
+        entryAt(`outputs/${readyId}/enc.key`)?.removable === false &&
+        entryAt(`outputs/${readyId}/master.m3u8`)?.removable === false &&
+        entryAt(`outputs/${readyId}/job.json`)?.removable === false &&
+        entryAt(`outputs/${readyId}/public-token`)?.removable === false &&
+        entryAt(`outputs/${readyId}/cover.jpg`)?.removable === false,
+      "Stockage : média prêt — restes supprimables, playlist, clé, suivi, jeton et couverture protégés"
+    );
+    const activeGroup = report.groups.find((group) => group.id === "active");
+    check(
+      activeGroup?.entries?.length >= 4 &&
+        activeGroup.entries.every((entry) => entry.removable === false) &&
+        entryAt(`outputs/${activeId}/source`)?.removable === false &&
+        entryAt(`outputs/${activeId}/source.part.1`)?.removable === false &&
+        entryAt(`outputs/${activeId}/seg_00000.ts`)?.removable === false &&
+        entryAt(`outputs/${activeId}/enc.key`)?.removable === false,
+      "Stockage : conversion en cours entièrement protégée (source, parties, segments, clé)"
+    );
+    check(
+      entryAt(`outputs/${failedId}/source`)?.removable === true &&
+        Boolean(entryAt(`outputs/${failedId}/source`)?.impact) &&
+        entryAt(`outputs/${failedId}/seg_00001.ts`)?.removable === true &&
+        entryAt(`outputs/${failedId}/enc.key`)?.removable === false &&
+        entryAt(`outputs/${failedId}/job.json`)?.removable === false,
+      "Stockage : reste de job en échec supprimable avec avertissement, clé et suivi protégés"
+    );
+    check(
+      entryAt(`outputs/${orphanId}`)?.removable === true &&
+        entryAt("outputs/stray.bin")?.removable === true &&
+        entryAt("tmp/old-upload.bin")?.removable === true &&
+        entryAt("tmp/fresh-upload.bin")?.removable === false &&
+        entryAt("data/write.tmp")?.removable === true &&
+        entryAt("data/workers.json")?.removable === false &&
+        entryAt("data/media.json")?.removable === false &&
+        entryAt("users.json")?.removable === false,
+      "Stockage : orphelins et temporaires anciens supprimables ; temporaire récent, clés, jetons et comptes protégés"
+    );
+
+    const cleaned = await cleanupStorage({ dataDir: STORAGE_DIR, disk: diskStub });
+    check(
+      cleaned.ok === true &&
+        cleaned.freedBytes === expectedRemovable &&
+        cleaned.removedFiles === 12 &&
+        cleaned.report.totals.removableBytes === 0,
+      "Nettoyage : espace libéré et nombre de fichiers supprimés exacts, plus rien de supprimable ensuite"
+    );
+    check(
+      fs.existsSync(path.join(outDir, readyId, "enc.key")) &&
+        fs.existsSync(path.join(outDir, readyId, "master.m3u8")) &&
+        fs.existsSync(path.join(outDir, readyId, "job.json")) &&
+        fs.existsSync(path.join(outDir, readyId, "public-token")) &&
+        fs.existsSync(path.join(outDir, readyId, "cover.jpg")) &&
+        !fs.existsSync(path.join(outDir, readyId, "source")) &&
+        !fs.existsSync(path.join(outDir, readyId, "seg_00000.ts")) &&
+        !fs.existsSync(path.join(outDir, readyId, "enc.keyinfo")) &&
+        !fs.existsSync(path.join(outDir, readyId, ".job.json.123.tmp")),
+      "Nettoyage : média prêt — clé, playlist, suivi, jeton et couverture intacts, restes supprimés"
+    );
+    check(
+      fs.existsSync(path.join(outDir, activeId, "source")) &&
+        fs.existsSync(path.join(outDir, activeId, "source.part.1")) &&
+        fs.existsSync(path.join(outDir, activeId, "seg_00000.ts")) &&
+        fs.existsSync(path.join(outDir, activeId, "enc.key")) &&
+        fs.existsSync(path.join(outDir, activeId, "enc.keyinfo")) &&
+        fs.existsSync(path.join(outDir, activeId, "master.m3u8")) &&
+        fs.existsSync(path.join(outDir, activeId, "job.json")),
+      "Nettoyage : conversion en cours intacte (aucun fichier touché)"
+    );
+    check(
+      fs.existsSync(path.join(outDir, failedId, "enc.key")) &&
+        fs.existsSync(path.join(outDir, failedId, "job.json")) &&
+        !fs.existsSync(path.join(outDir, failedId, "source")) &&
+        !fs.existsSync(path.join(outDir, failedId, "seg_00001.ts")) &&
+        !fs.existsSync(path.join(outDir, failedId, "enc.keyinfo")),
+      "Nettoyage : job en échec — restes supprimés, clé AES et fichier de suivi conservés"
+    );
+    check(
+      !fs.existsSync(path.join(outDir, orphanId)) &&
+        !fs.existsSync(path.join(outDir, "stray.bin")) &&
+        !fs.existsSync(path.join(tmpDir, "old-upload.bin")) &&
+        fs.existsSync(path.join(tmpDir, "fresh-upload.bin")) &&
+        !fs.existsSync(path.join(dataSubDir, "write.tmp")) &&
+        fs.existsSync(path.join(dataSubDir, "workers.json")) &&
+        fs.existsSync(path.join(dataSubDir, "media.json")) &&
+        fs.existsSync(path.join(dataSubDir, "dropbox-backup.json")) &&
+        fs.existsSync(path.join(dataSubDir, "url-cache.json")) &&
+        fs.existsSync(path.join(STORAGE_DIR, "users.json")),
+      "Nettoyage : orphelins et temporaires anciens supprimés ; comptes, médias, workers et clés protégés"
+    );
+  }
   // Sécurité SSRF : les adresses locales et internes sont refusées par défaut.
   {
     let privateMessage = "";
@@ -5364,6 +5845,19 @@ try {
       hugeStatus.data?.ready === false &&
       hugeStatus.data?.message === null,
     "Statut public d'un job en file : état « queued », étape lisible, 0 % et temps en attente d'estimation"
+  );
+  const hugeList = await anon5.request("GET", "/api/public/status");
+  const hugeListMedia = Array.isArray(hugeList.data?.media) ? hugeList.data.media : [];
+  const hugeListItem = hugeListMedia.find(
+    (item) => typeof item.publicPlayerUrl === "string" && item.publicPlayerUrl.includes(`job=${hugeId}&`)
+  );
+  check(
+    hugeList.status === 200 &&
+      hugeListItem?.status === "queued" &&
+      hugeListItem?.stageLabel === "En file d'attente" &&
+      hugeListItem?.percent === 0 &&
+      hugeListItem?.publicStatusUrl === `/status.html?job=${hugeId}&t=${hugeToken}`,
+    "Liste publique : un média en file apparaît avec son état, son étape, 0 % et son lien de suivi"
   );
   const hugeDisk = JSON.parse(fs.readFileSync(path.join(DIR5, "outputs", hugeId, "job.json"), "utf8"));
   check(
@@ -6917,6 +7411,33 @@ console.log(JSON.stringify({
           /publicStatusUrl/.test(dashboardAppUi) &&
           /item\.publicPlayerUrl/.test(mediaDetailUi),
         "Lien public immédiat dans Convertir/Médias, player en attente (sondage léger, bascule auto) et page /status.html autonome"
+      );
+      const storageUi = fs.readFileSync(path.join(ROOT, "public", "js", "storage.js"), "utf8");
+      const changelogText = fs.readFileSync(path.join(ROOT, "CHANGELOG.md"), "utf8");
+      check(
+        /id="tab-storage"/.test(dashboardIndexUi) &&
+          /id="panel-storage"/.test(dashboardIndexUi) &&
+          /Limites Wispbyte/.test(dashboardIndexUi) &&
+          /1 Go de disque/.test(dashboardIndexUi) &&
+          /512 Mo de RAM/.test(dashboardIndexUi) &&
+          /storageCleanupDialog/.test(dashboardIndexUi) &&
+          /storageTab/.test(dashboardAppUi) &&
+          /TkStorage/.test(dashboardAppUi) &&
+          /\/api\/storage\/cleanup/.test(storageUi) &&
+          /storageCleanupDialog/.test(storageUi) &&
+          /Récupérable/.test(storageUi) &&
+          /formatBytes/.test(storageUi) &&
+          /LIST_ACTIVE_POLL_MS = 2000/.test(publicStatusHtml) &&
+          /LIST_IDLE_POLL_MS = 6000/.test(publicStatusHtml) &&
+          /Suivi de tous les médias/.test(publicStatusHtml) &&
+          /mediaCardHtml/.test(publicStatusHtml) &&
+          /\/api\/public\/status/.test(readmeText) &&
+          /Onglet Stockage/.test(readmeText) &&
+          /Wispbyte/.test(readmeText) &&
+          /Stockage/.test(workersDoc) &&
+          /Stockage/.test(changelogText) &&
+          /liste publique/i.test(changelogText),
+        "Onglet Stockage (limites Wispbyte, détail, confirmation) et liste publique de tous les médias dans le Dashboard, la page /status.html et la documentation"
       );
 
       // ---------- Dashboard : rafraîchissement manuel avec liste identique ----------

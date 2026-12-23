@@ -101,12 +101,13 @@ La page publique d'un dossier permet de partager des vidéos avec des personnes 
 - Après une sauvegarde/restauration Dropbox (`Récupérer depuis Dropbox`), vérifier que le même lien de dossier fonctionne et que le badge **Partagé** est toujours présent.
 - Après un redéploiement Railway, ouvrir un ancien lien `/player.html?job=<id>&t=<jeton>` et vérifier qu'il répond toujours 200 ; le fichier `<DATA_DIR>/outputs/<id>/public-token` doit contenir le même jeton que `media.json`.
 
-## Suivi public d'un média (`/status.html` et API)
+## Suivi public des médias (`/status.html` et API)
 
-Un utilisateur sans compte (ou Visionary) peut suivre un média avec le même jeton de partage stable que le lien du player :
+Un utilisateur sans compte (ou Visionary) peut suivre un média précis ou consulter le statut de tous les médias :
 
-- **Page HTML autonome** : `GET /status.html?job=<id>&t=<jeton>` — page servie par tk-cdn, sans session, `noindex`, sans cache. Elle affiche « Traitement de votre média en cours, merci de patienter », l'étape en cours (envoi de la vidéo, téléchargement, conversion, envoi des segments, finalisation), le pourcentage, le temps estimé restant, puis « Votre média est prêt » avec le lien du lecteur, ou un message d'échec clair. Elle interroge l'API toutes les 1,5 s (3 s en file d'attente) et met en pause les requêtes quand l'onglet est caché.
-- **API JSON stable** : `GET /api/public/status/<id>?t=<jeton>` — sans session, `Cache-Control: no-store`. Réponse :
+- **Page HTML autonome, un média** : `GET /status.html?job=<id>&t=<jeton>` — page servie par tk-cdn, sans session, `noindex`, sans cache. Elle affiche « Traitement de votre média en cours, merci de patienter », l'étape en cours (envoi de la vidéo, téléchargement, conversion, envoi des segments, finalisation), le pourcentage, le temps estimé restant, puis « Votre média est prêt » avec le lien du lecteur, ou un message d'échec clair. Elle interroge l'API toutes les 1,5 s (3 s en file d'attente) et met en pause les requêtes quand l'onglet est caché.
+- **Page HTML autonome, tous les médias** : `GET /status.html` sans paramètre — la même page liste tous les médias (hors corbeille et supprimés) avec leur état (`En file d'attente`, `En cours`, `Prêt`, `Échec`), l'étape lisible, le pourcentage, le temps estimé restant quand il existe, un bouton **Ouvrir le lecteur** et un lien **Suivi de ce média**. Les médias actifs sont en tête. La page se met à jour toutes les 2 s quand un traitement est en cours, toutes les 6 s sinon, met en pause les requêtes quand l'onglet est caché et ralentit progressivement en cas de réseau instable (plafond 15 s).
+- **API JSON par média** : `GET /api/public/status/<id>?t=<jeton>` — sans session, `Cache-Control: no-store`. Réponse :
   ```json
   { "ok": true, "status": "processing", "stage": "converting", "stageLabel": "Conversion de la vidéo", "percent": 30, "etaSeconds": 25, "ready": false, "message": null }
   ```
@@ -114,8 +115,32 @@ Un utilisateur sans compte (ou Visionary) peut suivre un média avec le même je
   - `stage` : `queued`, `uploading_source`, `downloading`, `converting`, `uploading_segments`, `finalizing`, `done` ou `error` ; `stageLabel` est le libellé français affichable.
   - `percent` : entier de 0 à 100 ; `etaSeconds` : entier en secondes, ou `null` quand aucune estimation n'est encore possible (le player et la page affichent alors « Temps estimé : en cours d'estimation »).
   - `ready` : `true` quand le média est lisible ; `message` : `null`, sauf en échec où il contient un texte générique clair (jamais `job.error`).
-- **Données exposées** : uniquement ces huit champs. Aucun nom de fichier, aucune URL source, aucun chemin, aucun jeton (hors paramètre `t` fourni par l'appelant), aucun identifiant interne, aucun nom de worker, aucune erreur serveur. Retourne `401` sans jeton, `403` avec un mauvais jeton ou le jeton d'un autre média, `404` si le média est absent ou en corbeille. Un média en corbeille ou supprimé n'est plus suivi.
-- **Depuis Visionary** : utiliser le lien `publicStatusUrl` (`/status.html?job=<id>&t=<jeton>`) dans une iframe ou un nouvel onglet, ou appeler l'API en `fetch` depuis une origine présente dans `CORS_ORIGINS` (Visionary est autorisée par défaut). Les chemins `/status.html` et `/api/public/status/...` sont publics (sans session) et doivent être ajoutés à la règle Cloudflare ci-dessous si un challenge bloque Visionary.
+- **API JSON de la liste de tous les médias** : `GET /api/public/status` — sans session et sans jeton, `Cache-Control: no-store`, `X-Robots-Tag: noindex`. Réponse :
+  ```json
+  {
+    "ok": true,
+    "updatedAt": 1766500000000,
+    "count": 1,
+    "media": [
+      {
+        "ok": true,
+        "status": "processing",
+        "stage": "converting",
+        "stageLabel": "Conversion de la vidéo",
+        "percent": 42,
+        "etaSeconds": 95,
+        "ready": false,
+        "message": null,
+        "publicPlayerUrl": "/player.html?job=<uuid>&t=<jeton stable>",
+        "publicStatusUrl": "/status.html?job=<uuid>&t=<jeton stable>"
+      }
+    ]
+  }
+  ```
+  - Chaque élément de `media` contient exactement les huit champs publics de l'API par média, plus `publicPlayerUrl` et `publicStatusUrl`. `media` est trié : médias en cours puis en file d'attente, puis prêts et échecs, du plus récent au plus ancien. Les médias en corbeille ou supprimés sont absents.
+  - **Données exposées par la liste** : aucun nom de fichier, aucune URL source, aucun chemin disque, aucune erreur interne, aucun nom de worker, aucun propriétaire, aucun champ interne. **Les deux URL publiques contiennent le jeton de partage stable du média**, puisqu'elles servent à ouvrir le player et le suivi : toute personne qui peut ouvrir `/status.html` sans paramètre ou appeler `GET /api/public/status` voit donc les liens publics de tous les médias non supprimés. La page est `noindex`, sans cache ; pour restreindre l'accès, placer `/status.html` et `/api/public/status` derrière une règle Cloudflare ou un accès privé.
+- **Données exposées par l'API d'un média** : uniquement ces huit champs. Aucun nom de fichier, aucune URL source, aucun chemin, aucun jeton (hors paramètre `t` fourni par l'appelant), aucun identifiant interne, aucun nom de worker, aucune erreur serveur. Retourne `401` sans jeton, `403` avec un mauvais jeton ou le jeton d'un autre média, `404` si le média est absent ou en corbeille. Un média en corbeille ou supprimé n'est plus suivi.
+- **Depuis Visionary** : utiliser le lien `publicStatusUrl` (`/status.html?job=<id>&t=<jeton>`) dans une iframe ou un nouvel onglet, appeler l'API par média `GET /api/public/status/<id>?t=<jeton>`, ou récupérer toute la liste avec `GET /api/public/status` (chaque élément fournit ses deux URL publiques prêtes à ouvrir). Ces appels `fetch` fonctionnent depuis une origine présente dans `CORS_ORIGINS` (Visionary est autorisée par défaut). Les chemins `/status.html`, `/api/public/status` (liste) et `/api/public/status/...` (un média) sont publics (sans session) et doivent être ajoutés à la règle Cloudflare ci-dessous si un challenge bloque Visionary.
 
 ## Lire un média depuis Visionary (CORS et Cloudflare)
 
@@ -124,7 +149,7 @@ Visionary (`https://alpha-visionary.xo.je`) lit un média tk-cdn dans son propre
 ### CORS (côté tk-cdn)
 
 - **Origines autorisées** : variable `CORS_ORIGINS` (liste séparée par des virgules). Par défaut : `https://alpha-visionary.xo.je`, `http://localhost:3000`, `http://127.0.0.1:3000`, `http://localhost:5173` et `http://127.0.0.1:5173`. Pour n'autoriser que Visionary en production : `CORS_ORIGINS=https://alpha-visionary.xo.je`. Une entrée `*` (ou contenant `*`) est ignorée ; le serveur ne renvoie jamais `Access-Control-Allow-Origin: *`.
-- **Routes concernées** (GET et préflight OPTIONS uniquement) : `/player.html`, `/status.html`, `/api/public/player/<id>/master.m3u8`, `/api/public/player/<id>/key`, `/api/public/status/<id>`, ainsi que les fichiers statiques publics (`/style.css`, `/sw.js`, `/js/player.js`, `/js/png-payload.js`, `/vendor/hls.min.js`). La clé privée `/key/<id>` n'est pas concernée.
+- **Routes concernées** (GET et préflight OPTIONS uniquement) : `/player.html`, `/status.html`, `/api/public/player/<id>/master.m3u8`, `/api/public/player/<id>/key`, `/api/public/status` (liste de tous les médias), `/api/public/status/<id>` (un média), ainsi que les fichiers statiques publics (`/style.css`, `/sw.js`, `/js/player.js`, `/js/png-payload.js`, `/vendor/hls.min.js`). La clé privée `/key/<id>` n'est pas concernée.
 - **Réponse** : si l'en-tête `Origin` est exactement dans la liste, `Access-Control-Allow-Origin` renvoie cette origine, avec `Vary: Origin` et `Access-Control-Expose-Headers` (type, longueur, cache, plage). Sinon, aucun en-tête CORS n'est ajouté : le navigateur bloque la lecture de la réponse.
 - **Préflight `OPTIONS`** : traité avant le contrôle de session, sans authentification. Origine autorisée : `204` avec `Access-Control-Allow-Methods: GET, OPTIONS`, `Access-Control-Allow-Headers` (`Accept`, `Cache-Control`, `Content-Type`, `If-Modified-Since`, `If-None-Match`, `Pragma`, `Range`) et `Access-Control-Max-Age: 600`. Origine inconnue : `403` sans en-tête CORS.
 - **Protection inchangée** : le jeton éphémère reste lié au média et à l'IP du visiteur (`403` depuis une autre IP), TTL 4 h (`410` expiré), jeton stable du lien de partage refusé (`403`). `/api/media`, `/api/contents`, `/api/jobs`, `/api/status`, `/hls/<id>` et `/key/<id>` restent `401` sans session, sans en-tête CORS et avec un préflight `OPTIONS` refusé (`401`). Aucun cookie n'est utilisé par ces routes CORS publiques.
@@ -137,9 +162,9 @@ Quand le domaine est proxifié par Cloudflare (nuage orange), un challenge (règ
 2. Nom : `Visionary - player public sans challenge`.
 3. **When incoming requests match** → **Edit expression** :
    ```
-   (http.host eq "tk.visionary.qzz.io" and (http.request.uri.path eq "/player.html" or http.request.uri.path eq "/status.html" or starts_with(http.request.uri.path, "/api/public/player/") or starts_with(http.request.uri.path, "/api/public/status/") or http.request.uri.path eq "/style.css" or http.request.uri.path eq "/sw.js" or http.request.uri.path eq "/js/player.js" or http.request.uri.path eq "/js/png-payload.js" or http.request.uri.path eq "/vendor/hls.min.js"))
+   (http.host eq "tk.visionary.qzz.io" and (http.request.uri.path eq "/player.html" or http.request.uri.path eq "/status.html" or starts_with(http.request.uri.path, "/api/public/player/") or http.request.uri.path eq "/api/public/status" or starts_with(http.request.uri.path, "/api/public/status/") or http.request.uri.path eq "/style.css" or http.request.uri.path eq "/sw.js" or http.request.uri.path eq "/js/player.js" or http.request.uri.path eq "/js/png-payload.js" or http.request.uri.path eq "/vendor/hls.min.js"))
    ```
-4. **Then take action** → **Skip**. Cocher ce qui bloque aujourd'hui : au minimum **All managed rules**, **All Super Bot Fight Mode rules** et **Security Level** (ajouter **Browser Integrity Check** si le challenge persiste). Placer la règle **avant** toute règle personnalisée *Managed Challenge* (les règles personnalisées s'exécutent dans l'ordre). Ajoute aussi `/status.html` et `/api/public/status/` pour que le suivi public fonctionne depuis Visionary.
+4. **Then take action** → **Skip**. Cocher ce qui bloque aujourd'hui : au minimum **All managed rules**, **All Super Bot Fight Mode rules** et **Security Level** (ajouter **Browser Integrity Check** si le challenge persiste). Placer la règle **avant** toute règle personnalisée *Managed Challenge* (les règles personnalisées s'exécutent dans l'ordre). Ajoute aussi `/status.html`, `/api/public/status` (liste) et `/api/public/status/` pour que le suivi public fonctionne depuis Visionary.
 5. Déployer. Si un challenge venait d'une règle *Custom rules* `Managed Challenge` qui couvre tout le domaine, alternative : modifier son expression avec `and not (http.request.uri.path eq "/player.html" or starts_with(http.request.uri.path, "/api/public/player/"))`.
 6. **Bot Fight Mode** (offre Free, **Security → Bots**) ne peut pas être ignoré par une règle Skip (limite documentée par Cloudflare) : s'il est activé et qu'il challenge ces requêtes, le désactiver ou passer à Super Bot Fight Mode (qui, lui, peut être ignoré par la règle Skip).
 7. Ne pas créer de règle Cache « Cache Everything » ni de règle Transform qui ajoute `Access-Control-Allow-Origin` sur ces chemins : tk-cdn envoie déjà les en-têtes CORS et `Cache-Control: no-store` ; un en-tête CORS en double ferait échouer le navigateur.
@@ -159,7 +184,7 @@ Quand le domaine est proxifié par Cloudflare (nuage orange), un challenge (règ
     -H "Origin: https://alpha-visionary.xo.je" -H "Access-Control-Request-Method: GET"
   ```
 - Ouvrir le lien public d'un média prêt depuis Visionary : la lecture doit démarrer ; le jeton éphémère reste lié à l'IP du visiteur et les segments viennent du CDN TikTok.
-- Envoyer une nouvelle vidéo et ouvrir son lien public immédiatement : le player doit afficher « Traitement de votre média en cours, merci de patienter » avec pourcentage et temps estimé, puis basculer sur le lecteur tout seul. Vérifier aussi `/status.html?job=<id>&t=<jeton>` sans session et `GET /api/public/status/<id>?t=<jeton>` (aucune URL source, aucun jeton, aucun chemin dans la réponse).
+- Envoyer une nouvelle vidéo et ouvrir son lien public immédiatement : le player doit afficher « Traitement de votre média en cours, merci de patienter » avec pourcentage et temps estimé, puis basculer sur le lecteur tout seul. Vérifier aussi `/status.html?job=<id>&t=<jeton>` sans session, `/status.html` sans paramètre (liste de tous les médias), `GET /api/public/status/<id>?t=<jeton>` et `GET /api/public/status` (aucune URL source, aucun chemin, aucun nom de worker ni erreur interne dans les réponses). Vérifier enfin l'onglet **Stockage** (admin) : le rapport s'affiche et **Libérer l'espace** demande confirmation avant de supprimer les restes.
 
 ## Workers FFmpeg (file distribuée)
 
@@ -245,6 +270,31 @@ Variables utiles sur la box : `WORKER_SERVER_URL`, `WORKER_TOKEN`, `WORKER_NAME`
 - Dans les journaux du serveur et du worker, vérifier qu'aucun jeton (`WORKER_TOKEN`) ni cookie TikTok n'apparaît en clair, et que le service worker affiche bien `prêt`.
 - Tester une coupure : arrêter le worker pendant un job ; après le délai `WORKER_LEASE_SECONDS`, le job doit être remis en file et terminé par un autre worker (ou par le worker local si `WORKER_LOCAL=1`).
 - Vérifier l'espace disque du volume `/data` du serveur : en mode distribué, aucune vidéo source n'y est stockée (seulement la place de travail ~128 Mo par job). Sur un worker Railway sans volume, vérifier que le disque temporaire suffit pour la plus grosse vidéo (source + un ou deux segments + réserve).
+
+## Onglet Stockage (administrateur)
+
+L'onglet **Stockage** (à côté de **Workers**, visible seulement pour le rôle `admin`) sert à vider le disque du Dashboard sans casser les médias ni les clés. Il rappelle les limites du serveur Wispbyte : **1 Go de disque** et **512 Mo de RAM**.
+
+### Ce que l'onglet affiche
+
+- **Résumé** : espace utilisé par le Dashboard, espace récupérable, espace protégé, espace libre et total du disque (`statfs`).
+- **Détail par catégorie**, avec pour chaque élément sa taille, son chemin relatif à `DATA_DIR`, ce à quoi il sert et s'il est supprimable ou protégé :
+  - **Conversions en cours (protégées)** : `job.json`, `master.m3u8`, `enc.key`, `enc.keyinfo`, `source`, `source.part.*` et `seg_*.ts` d'un job actif (tout est protégé).
+  - **Médias prêts (protégés)** : playlist, clé AES, fichier de suivi, jeton public et couverture sont protégés ; seuls les restes inutiles (`source`, `seg_*.ts`, `enc.keyinfo`, fichiers `.tmp`) sont supprimables, car le média prêt est déjà hébergé sur TikTok.
+  - **Contenus terminés ou en échec — restes** : `source`, `source.part.*`, `seg_*.ts`, `enc.keyinfo` et `.tmp` d'un job en échec sont supprimables avec un avertissement (supprimer `source` ou les segments d'un job en échec empêche sa reprise automatique par **Reprendre**) ; `enc.key`, `job.json`, `master.m3u8`, `public-token` et `cover.jpg` restent protégés.
+  - **Fichiers orphelins** : dossiers `outputs/<uuid>` sans `job.json` lisible, dossiers ou fichiers hors média dans `outputs/`. Supprimables après une heure d'ancienneté.
+  - **Dossier temporaire (`tmp/`)** : fichiers abandonnés de plus d'une heure supprimables ; les fichiers récents sont conservés par précaution.
+  - **Données et clés du serveur (protégées)** : `users.json`, `data/media.json`, `data/workers.json` (empreintes des jetons), `data/dropbox-backup.json`, `data/url-cache.json`, `worker.pid`. Seuls les `.tmp` abandonnés de plus d'une heure dans `data/` peuvent être retirés.
+- Tout chemin affiché est relatif (`outputs/<id>/...`, `tmp/...`, `data/...`) : aucun chemin absolu du serveur n'est renvoyé.
+
+### Libérer l'espace
+
+Le bouton **Libérer l'espace** ouvre une confirmation qui liste les éléments supprimables et le total à récupérer. Après confirmation, `POST /api/storage/cleanup` supprime uniquement ces éléments, puis affiche l'espace libéré et le nombre d'éléments supprimés. Chaque cible est revérifiée au moment de la suppression (état du job relu, ancienneté d'une heure, fichier protégé) : **aucun média prêt, aucune conversion en cours, aucune clé (`enc.key`, jetons, `workers.json`, `media.json`), aucun compte et aucun fichier de suivi n'est jamais supprimé**.
+
+### API (administrateur)
+
+- `GET /api/storage` — `401` sans session, `403` pour un compte non-admin, sinon rapport JSON `{ ok, generatedAt, limits: { diskBytes, ramBytes }, disk: { totalBytes, freeBytes, usedBytes } | null, totals: { usedBytes, removableBytes, protectedBytes, files }, groups: [ { id, label, description, bytes, removableBytes, protectedBytes, entries: [ { name, path, purpose, bytes, files, removable, impact, kind } ] } ] }`.
+- `POST /api/storage/cleanup` — mêmes droits (`401`/`403`) ; supprime les éléments supprimables et renvoie `{ ok, freedBytes, removedFiles, removed, skipped, report }` où `report` est le rapport actualisé.
 
 ## Récupérer une vidéo après la perte du serveur
 

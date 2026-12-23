@@ -74,7 +74,7 @@ Ce guide décrit exactement comment ajouter, configurer, sécuriser et dépanner
 
 ### Lien public et suivi pendant le traitement
 
-Le lien public stable d'un média (`/player.html?job=<id>&t=<jeton>`) et le lien de suivi (`/status.html?job=<id>&t=<jeton>`) sont créés par le Dashboard dès la création du job, puis renvoyés par `POST /upload`, `POST /upload-url` et `GET /api/jobs/:id`. Ils fonctionnent aussi quand le job est en file ou en cours sur un worker : le player affiche l'attente (étape, pourcentage, temps estimé) en interrogeant `GET /api/public/status/<id>?t=<jeton>` toutes les 1,5 s, puis bascule sur le lecteur dès que le média est prêt. La page `/status.html` offre le même suivi sans compte. Le worker n'a rien à faire pour cela et ne reçoit jamais le jeton public ; aucune mise à jour du paquet worker n'est nécessaire pour cette fonctionnalité.
+Le lien public stable d'un média (`/player.html?job=<id>&t=<jeton>`) et le lien de suivi (`/status.html?job=<id>&t=<jeton>`) sont créés par le Dashboard dès la création du job, puis renvoyés par `POST /upload`, `POST /upload-url` et `GET /api/jobs/:id`. Ils fonctionnent aussi quand le job est en file ou en cours sur un worker : le player affiche l'attente (étape, pourcentage, temps estimé) en interrogeant `GET /api/public/status/<id>?t=<jeton>` toutes les 1,5 s, puis bascule sur le lecteur dès que le média est prêt. La page `/status.html` sans paramètre liste tous les médias (état, étape, pourcentage, temps estimé, liens player et suivi) via `GET /api/public/status`, sans session ; `/status.html?job=<id>&t=<jeton>` garde le suivi d'un seul média. Le worker n'a rien à faire pour cela et ne reçoit jamais le jeton public ; aucune mise à jour du paquet worker n'est nécessaire pour cette fonctionnalité.
 
 ### Ce que le worker reçoit du Dashboard
 
@@ -709,6 +709,7 @@ Fichiers associés :
 - **Après réussite** : `cleanupDoneFiles` supprime un éventuel `source`, les segments locaux, `enc.keyinfo` et les fichiers temporaires. Ne restent que `master.m3u8`, `enc.key` et `job.json`.
 - **Après échec** : un lien distribué peut être repris (**Reprendre** remet le job en file avec la même URL). Un envoi de fichier en flux n'est pas conservé : il faut renvoyer la vidéo. Un ancien job avec `source` sur disque garde la source pour **Reprendre**.
 - **Suppression d'un contenu** : dans **Contenus**, supprimer le contenu efface son dossier `outputs/<id>` et ses images TikTok préfixées par `<id>-seg_`.
+- **Onglet Stockage du Dashboard (admin)** : `GET /api/storage` liste l'occupation du disque du Dashboard (restes de médias prêts ou en échec, orphelins, `tmp/`, données et clés) avec taille, utilité et caractère supprimable ; `POST /api/storage/cleanup` (confirmation dans l'interface) retire uniquement les restes supprimables de plus d'une heure. Cet onglet est **côté Dashboard uniquement** : il ne touche jamais au disque d'un worker, ne supprime ni média prêt, ni conversion en cours, ni clé (`enc.key`, jetons, `workers.json`, `media.json`). Aucune mise à jour du worker n'est nécessaire.
 - **Sur Railway** : monte un volume sur `/data` et garde `DATA_DIR=/data`, comme pour le Dashboard (état, clés, playlists). La place nécessaire sur le Dashboard ne dépend plus de la taille des vidéos envoyées.
 
 ### Sur le worker

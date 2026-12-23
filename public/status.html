@@ -43,8 +43,14 @@
         </div>
       </section>
 
+      <section id="statusListSection" class="public-status-list-section" hidden>
+        <p id="statusListCount" class="public-status-count"></p>
+        <div id="statusList" class="public-status-list" aria-live="polite"></div>
+        <p id="statusListEmpty" class="public-status-empty" hidden>Aucun média suivi pour le moment.</p>
+      </section>
+
       <footer class="share-foot">
-        <p>Le suivi se met à jour automatiquement pendant le traitement. Aucune donnée personnelle ni information interne du serveur n'est affichée sur cette page.</p>
+        <p>Sans paramètre, cette page affiche le suivi de tous les médias et se met à jour automatiquement. Aucune information interne du serveur n'est affichée ici.</p>
       </footer>
     </main>
 
@@ -53,6 +59,11 @@
         const $ = (id) => document.getElementById(id);
         const titleEl = $("statusTitle");
         const leadEl = $("statusLead");
+        const cardEl = $("statusCard");
+        const listSectionEl = $("statusListSection");
+        const listCountEl = $("statusListCount");
+        const listEl = $("statusList");
+        const listEmptyEl = $("statusListEmpty");
         const stageEl = $("statusStage");
         const percentEl = $("statusPercent");
         const progressEl = $("statusProgress");
@@ -65,6 +76,11 @@
         const PROCESSING_TITLE = "Traitement de votre média en cours, merci de patienter";
         const ACTIVE_POLL_MS = 1500;
         const QUEUED_POLL_MS = 3000;
+        const LIST_ACTIVE_POLL_MS = 2000;
+        const LIST_IDLE_POLL_MS = 6000;
+        const LIST_ERROR_MAX_MS = 15000;
+        const GENERIC_ERROR =
+          "Le traitement de ce média a échoué. Contacte la personne qui t'a partagé ce lien pour renvoyer la vidéo.";
 
         const params = new URLSearchParams(window.location.search);
         const job = params.get("job") || "";
@@ -73,6 +89,13 @@
         let stopped = false;
         let failures = 0;
         let timer = null;
+        let listTimer = null;
+
+        function escapeHtml(value) {
+          return String(value ?? "").replace(/[&<>"']/g, (c) =>
+            ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]
+          );
+        }
 
         function formatEta(seconds) {
           if (!Number.isFinite(seconds) || seconds < 0) return null;
@@ -83,6 +106,10 @@
           if (m < 60) return `${m} min ${String(s).padStart(2, "0")} s`;
           const h = Math.floor(m / 60);
           return `${h} h ${String(m % 60).padStart(2, "0")} min`;
+        }
+
+        function safePublicUrl(value, prefix) {
+          return typeof value === "string" && value.startsWith(prefix) ? value : "";
         }
 
         function setProgress(percent) {
@@ -103,6 +130,8 @@
           messageEl.hidden = false;
           actionsEl.hidden = true;
         }
+
+        // ---------- Suivi d'un seul média (?job=...&t=...) ----------
 
         function render(data) {
           const status = data && typeof data === "object" ? data.status : "";
@@ -127,8 +156,7 @@
             stageEl.textContent = data.stageLabel || "Échec";
             setProgress(data.percent);
             etaEl.hidden = true;
-            messageEl.textContent =
-              data.message || "Le traitement de ce média a échoué. Contacte la personne qui t'a partagé ce lien pour renvoyer la vidéo.";
+            messageEl.textContent = data.message || GENERIC_ERROR;
             messageEl.hidden = false;
             actionsEl.hidden = true;
             return;
@@ -199,8 +227,116 @@
           }
         }
 
-        if (!job || !token) {
+        // ---------- Liste de tous les médias (sans paramètre) ----------
+
+        const LIST_STATUS_LABELS = {
+          queued: "En file d'attente",
+          processing: "En cours",
+          ready: "Prêt",
+          error: "Échec",
+        };
+
+        function etaTextFor(item) {
+          if (item.status === "ready") return "Traitement terminé";
+          if (item.status === "error") return "";
+          const eta = formatEta(Number(item.etaSeconds));
+          return eta ? `Temps estimé restant : ~${eta}` : "Temps estimé : en cours d'estimation";
+        }
+
+        function mediaCardHtml(item) {
+          const status = ["queued", "processing", "ready", "error"].includes(item.status)
+            ? item.status
+            : "processing";
+          const percent = Number.isFinite(Number(item.percent))
+            ? Math.max(0, Math.min(100, Math.round(Number(item.percent))))
+            : 0;
+          const stageLabel = item.stageLabel || LIST_STATUS_LABELS[status];
+          const etaText = etaTextFor(item);
+          const message = status === "error" ? item.message || GENERIC_ERROR : "";
+          const playerUrl = safePublicUrl(item.publicPlayerUrl, "/player.html?");
+          const statusUrl = safePublicUrl(item.publicStatusUrl, "/status.html?");
+          const links = [];
+          if (playerUrl && status !== "error") {
+            links.push(`<a class="btn primary btn-sm" href="${escapeHtml(playerUrl)}">Ouvrir le lecteur</a>`);
+          }
+          if (statusUrl) {
+            links.push(`<a class="btn ghost btn-sm" href="${escapeHtml(statusUrl)}">Suivi de ce média</a>`);
+          }
+          return `
+            <article class="public-status-card public-status-item is-${status}">
+              <div class="public-status-head">
+                <span class="public-status-stage">${escapeHtml(stageLabel)}</span>
+                <strong class="public-status-percent">${percent} %</strong>
+              </div>
+              <div class="public-status-progress" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${percent}" aria-label="Avancement du média">
+                <span class="public-status-progress-fill" style="width:${percent}%"></span>
+              </div>
+              ${etaText ? `<p class="public-status-eta">${escapeHtml(etaText)}</p>` : ""}
+              ${message ? `<p class="public-status-message">${escapeHtml(message)}</p>` : ""}
+              ${links.length > 0 ? `<div class="public-status-actions">${links.join("")}</div>` : ""}
+            </article>`;
+        }
+
+        function scheduleList(ms) {
+          listTimer = setTimeout(async () => {
+            if (document.hidden) {
+              scheduleList(Math.max(ms, 1000));
+              return;
+            }
+            await pollList();
+          }, ms);
+        }
+
+        async function pollList() {
+          let response;
+          try {
+            response = await fetch("/api/public/status", { cache: "no-store" });
+          } catch {
+            failures += 1;
+            leadEl.textContent = "Connexion instable, nouvelle tentative automatique…";
+            scheduleList(Math.min(LIST_ERROR_MAX_MS, LIST_ACTIVE_POLL_MS * (failures + 1)));
+            return;
+          }
+          if (!response.ok) {
+            failures += 1;
+            scheduleList(Math.min(LIST_ERROR_MAX_MS, LIST_ACTIVE_POLL_MS * (failures + 1)));
+            return;
+          }
+          let data;
+          try {
+            data = await response.json();
+          } catch {
+            failures += 1;
+            scheduleList(Math.min(LIST_ERROR_MAX_MS, LIST_ACTIVE_POLL_MS * 2));
+            return;
+          }
+          failures = 0;
+          const media = Array.isArray(data?.media) ? data.media : [];
+          const active = media.some((item) => item.status === "queued" || item.status === "processing");
+          const now = new Date();
+          const clock = Number.isNaN(now.getTime())
+            ? ""
+            : now.toLocaleTimeString("fr-FR", { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+          titleEl.textContent = "Suivi de tous les médias";
+          leadEl.textContent = `${media.length} ${media.length > 1 ? "médias" : "média"} · mis à jour à ${clock} · mise à jour automatique`;
+          listCountEl.textContent = active
+            ? "Des traitements sont en cours : actualisation toutes les 2 s."
+            : "Aucun traitement en cours : actualisation toutes les 6 s.";
+          listEmptyEl.hidden = media.length > 0;
+          listEl.innerHTML = media.map(mediaCardHtml).join("");
+          scheduleList(active ? LIST_ACTIVE_POLL_MS : LIST_IDLE_POLL_MS);
+        }
+
+        if (job && !token) {
           showTerminalError("Lien de suivi incomplet : ouvre le lien fourni avec le média.");
+          return;
+        }
+        if (!job) {
+          cardEl.hidden = true;
+          listSectionEl.hidden = false;
+          titleEl.textContent = "Suivi de tous les médias";
+          leadEl.textContent = "Chargement de la liste des médias…";
+          pollList();
           return;
         }
         poll();

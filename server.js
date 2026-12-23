@@ -94,7 +94,12 @@ import {
 } from "./lib/media.js";
 import { rewritePlaylist, validateWorkerPlaylist } from "./lib/playlist.js";
 import { renderPublicFolderError, renderPublicFolderPage } from "./lib/public-folder.js";
-import { buildPublicStatus, PUBLIC_ERROR_MESSAGE } from "./lib/public-status.js";
+import {
+  buildPublicMediaList,
+  buildPublicStatus,
+  PUBLIC_ERROR_MESSAGE,
+} from "./lib/public-status.js";
+import { buildStorageReport, cleanupStorage } from "./lib/storage.js";
 import {
   formatRemoteBytes,
   formatRemoteDuration,
@@ -668,6 +673,7 @@ function isPublicPlayerCorsPath(pathname) {
   return (
     CORS_PUBLIC_PLAYER_PATHS.has(pathname) ||
     pathname.startsWith("/api/public/player/") ||
+    pathname === "/api/public/status" ||
     pathname.startsWith("/api/public/status/")
   );
 }
@@ -712,7 +718,7 @@ app.use((req, res, next) => {
   if (req.method === "GET" && req.path.startsWith("/hls-direct/")) return next();
   // Lecteur public et dossier partagé : chaque route vérifie son jeton.
   if (req.method === "GET" && req.path.startsWith("/api/public/player/")) return next();
-  if (req.method === "GET" && req.path.startsWith("/api/public/status/")) return next();
+  if (req.method === "GET" && (req.path === "/api/public/status" || req.path.startsWith("/api/public/status/"))) return next();
   if (req.method === "GET" && req.path.startsWith("/api/public/folder/")) return next();
   if (req.method === "GET" && req.path.startsWith("/partage/")) return next();
   const user = getSessionUser(req);
@@ -902,6 +908,28 @@ function sendPublicJsonError(res, status, message) {
   res.setHeader("X-Robots-Tag", "noindex, nofollow");
   res.json({ ok: false, error: message });
 }
+
+// Liste publique assainie de tous les médias (page /status.html sans paramètre
+// et API pour Visionary). Sans session ; chaque média n'expose que ses huit
+// champs publics et ses deux URL publiques (player et suivi). Les médias en
+// corbeille ou supprimés sont absents.
+app.get("/api/public/status", (req, res) => {
+  res.setHeader("Cache-Control", "no-store, max-age=0");
+  res.setHeader("Pragma", "no-cache");
+  res.setHeader("X-Robots-Tag", "noindex, nofollow");
+  try {
+    const jobs = listJobs().filter((job) => {
+      if (!job?.id) return false;
+      const found = findMediaEntryById(job.id);
+      if (found?.entry && Number.isFinite(found.entry.trashedAt)) return false;
+      return true;
+    });
+    res.json(buildPublicMediaList(jobs, { resolveUrls: publicUrlsForJob }));
+  } catch (err) {
+    console.error("[public status list]", err.message);
+    sendPublicJsonError(res, 500, "Liste des médias indisponible pour le moment.");
+  }
+});
 
 app.get("/api/public/status/:jobId", (req, res) => {
   res.setHeader("Cache-Control", "no-store, max-age=0");
@@ -2437,6 +2465,39 @@ app.post("/api/workers/priority", express.json(), async (req, res) => {
     }
     console.error("[workers priority]", err.message);
     res.status(500).json({ error: err.message });
+  }
+});
+
+// ---------- Stockage du Dashboard (administrateur) ----------
+
+// Rapport d'occupation du disque : tailles, utilité de chaque élément et
+// éléments supprimables sans risque. Les chemins sont relatifs à DATA_DIR.
+app.get("/api/storage", async (req, res) => {
+  res.setHeader("Cache-Control", "no-store");
+  if (!isAdminUser(req.user)) {
+    return res.status(403).json({ error: "Le stockage est réservé à l'administrateur." });
+  }
+  try {
+    res.json(await buildStorageReport());
+  } catch (err) {
+    console.error("[storage]", err.message);
+    res.status(500).json({ error: "Impossible de lire le stockage du serveur." });
+  }
+});
+
+// Libère l'espace : seuls les éléments supprimables (restes de médias prêts ou
+// en échec, orphelins et temporaires anciens) sont retirés. Aucune clé, aucun
+// fichier de suivi, aucun média prêt ni conversion en cours n'est touché.
+app.post("/api/storage/cleanup", express.json(), async (req, res) => {
+  res.setHeader("Cache-Control", "no-store");
+  if (!isAdminUser(req.user)) {
+    return res.status(403).json({ error: "Le stockage est réservé à l'administrateur." });
+  }
+  try {
+    res.json(await cleanupStorage());
+  } catch (err) {
+    console.error("[storage cleanup]", err.message);
+    res.status(500).json({ error: "Nettoyage du stockage impossible." });
   }
 });
 

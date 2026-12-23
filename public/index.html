@@ -99,6 +99,19 @@
             <span>Workers</span>
             <span class="tab-badge" id="workersBadge" hidden>0</span>
           </button>
+          <button
+            type="button"
+            class="tab"
+            id="tab-storage"
+            role="tab"
+            aria-selected="false"
+            aria-controls="panel-storage"
+            data-tab="storage"
+            hidden
+          >
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6c0-1.1 3.6-2 8-2s8 .9 8 2v12c0 1.1-3.6 2-8 2s-8-.9-8-2V6Z" /><path d="M4 6c0 1.1 3.6 2 8 2s8-.9 8-2M4 12c0 1.1 3.6 2 8 2s8-.9 8-2" /></svg>
+            <span>Stockage</span>
+          </button>
         </nav>
 
         <div class="topbar-user">
@@ -627,6 +640,42 @@
         <div id="workersList" class="workers-list"></div>
         <div id="workersSkeleton" class="workers-list" hidden></div>
       </section>
+
+      <!-- Onglet Stockage (administrateur uniquement) -->
+      <section class="panel" id="panel-storage" role="tabpanel" aria-labelledby="tab-storage" hidden>
+        <div class="hero compact">
+          <p class="eyebrow">Stockage <span>·</span> Disque du Dashboard</p>
+          <h1>Libère de la place, <em>sans rien casser</em>.</h1>
+          <p class="lead">
+            Ce serveur Wispbyte ne dispose que de <strong>1 Go de disque</strong> et
+            <strong>512 Mo de RAM</strong>. Cet onglet montre ce qui occupe la place, à quoi chaque
+            élément sert et ce qui peut être supprimé sans risque.
+          </p>
+        </div>
+
+        <div class="callout warning storage-limits">
+          <strong>Limites Wispbyte :</strong> 1 Go de disque, 512 Mo de RAM. Les médias prêts, les
+          conversions en cours, les clés (<code>enc.key</code>, jetons, <code>workers.json</code>,
+          <code>media.json</code>) et les fichiers de suivi ne sont jamais supprimés.
+        </div>
+
+        <div id="storageSummary" class="storage-summary"></div>
+
+        <div class="section-head">
+          <h2>Détail du stockage</h2>
+          <div class="storage-head-actions">
+            <span class="muted" id="storageCount"></span>
+            <button type="button" id="storageCleanupBtn" class="btn danger btn-sm" disabled>Libérer l'espace</button>
+            <button type="button" id="storageRefresh" class="btn ghost icon-btn" title="Actualiser" aria-label="Actualiser le stockage">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2.3 5.7M20 5v6h-6" /></svg>
+            </button>
+          </div>
+        </div>
+
+        <p id="storageMessage" class="callout" hidden></p>
+        <div id="storageGroups" class="storage-groups"></div>
+        <div id="storageSkeleton" class="storage-groups" hidden></div>
+      </section>
     </main>
 
     <footer class="foot">Démo éducative · les images sont stockées sur ton compte TikTok Business.</footer>
@@ -869,6 +918,26 @@
       </div>
     </dialog>
 
+    <dialog id="storageCleanupDialog" class="dialog" aria-labelledby="storageCleanupTitle">
+      <div class="dialog-body">
+        <div class="dialog-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h16M9 7V5a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2m-8 0 1 12a2 2 0 0 0 2 2h4a2 2 0 0 0 2-2l1-12M10 11v6M14 11v6" /></svg>
+        </div>
+        <h2 id="storageCleanupTitle">Libérer de l'espace disque ?</h2>
+        <p class="muted" id="storageCleanupText"></p>
+        <ul id="storageCleanupList" class="confirm-list"></ul>
+        <p class="dialog-warn">
+          Les médias prêts, les conversions en cours, les clés (enc.key, jetons, workers.json,
+          media.json) et les fichiers de suivi ne seront pas touchés. La suppression est définitive.
+        </p>
+        <p id="storageCleanupError" class="callout error" hidden></p>
+        <div class="dialog-actions">
+          <button type="button" class="btn ghost" id="storageCleanupCancel">Annuler</button>
+          <button type="button" class="btn danger" id="storageCleanupOk">Libérer l'espace</button>
+        </div>
+      </div>
+    </dialog>
+
     <div id="mediaMenu" class="media-menu" role="menu" hidden></div>
 
     <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
@@ -879,6 +948,7 @@
     <script src="/js/contents.js"></script>
     <script src="/js/status.js"></script>
     <script src="/js/workers.js"></script>
+    <script src="/js/storage.js"></script>
     <script src="/js/app.js"></script>
   </body>
 </html>
