@@ -16,7 +16,12 @@ import { validateWorkerPlaylist } from "../../lib/workers.js";
 import { WORKER_PACKAGE_FILES, computeInstalledWorkerVersion } from "../../lib/worker-package.js";
 import { verifyWorkerPackage } from "../../lib/worker-update.js";
 import { MAX_UPLOAD_BYTES } from "../../lib/pipeline.js";
-import { computeProgress, hasAllSegments } from "../../lib/jobs.js";
+import {
+  collectJobSegments,
+  computeProgress,
+  hasAllSegments,
+  isLateFailure,
+} from "../../lib/jobs.js";
 import {
   buildPublicMediaList,
   buildPublicStatus,
@@ -3113,6 +3118,181 @@ try {
         validateWorkerPlaylist(fs.readFileSync(latePlaylistPath, "utf8"), lateDiskAfter) === null &&
         !fs.existsSync(path.join(DIR5, "outputs", lateId, "source")),
       "Échec tardif : playlist reconstruite valide et aucune source stockée"
+    );
+  }
+  // 7d-quater. Ancien job.json (avant c402809) : segments au format { name }
+  // sans webUri, ancien message d'erreur, clé/segments manquants -> bouton
+  // Reprendre visible, message corrigé et raison claire si la reprise est bloquée.
+  console.log("7d-quater. Anciens jobs en échec : reprise tolérante et raison affichée");
+  {
+    const idLegacy = crypto.randomUUID();
+    const tokenLegacy = crypto.randomBytes(16).toString("base64url");
+    const legacyDir = path.join(DIR5, "outputs", idLegacy);
+    fs.mkdirSync(legacyDir, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(path.join(legacyDir, "enc.key"), crypto.randomBytes(16), { mode: 0o600 });
+    const legacySegments = [
+      { name: `${idLegacy}-seg_00001` },
+      { name: `${idLegacy}-seg_00002` },
+    ];
+    fs.writeFileSync(
+      path.join(legacyDir, "job.json"),
+      JSON.stringify({
+        id: idLegacy,
+        token: tokenLegacy,
+        status: "error",
+        stage: "error",
+        queue: "distributed",
+        execution: "worker",
+        inputMode: "relay",
+        sourceMode: "relay",
+        name: "Ancien Dune.mp4",
+        size: 2_280_000_000,
+        duration: 9355,
+        segDuration: 6,
+        createdAt: Date.now() - 3600_000,
+        finishedAt: Date.now() - 600_000,
+        segmentsTotal: 2,
+        segmentsUploaded: 2,
+        segmentsGenerated: 2,
+        segments: legacySegments,
+        error:
+          "Le worker a interrompu le téléchargement de la vidéo. Renvoie la vidéo pour recommencer.",
+        owner: ADMIN_USER,
+      }),
+      { mode: 0o600 }
+    );
+    const stateLegacyUnit = collectJobSegments(
+      { id: idLegacy, segmentsTotal: 2, segmentsUploaded: 2, segments: [] },
+      { libraryImages: legacySegments.map((entry) => ({ name: entry.name })) }
+    );
+    const stateLegacyNames = collectJobSegments({
+      id: idLegacy,
+      segmentsTotal: 2,
+      segmentsUploaded: 2,
+      segments: legacySegments,
+    });
+    check(
+      stateLegacyUnit.hasAll &&
+        stateLegacyNames.hasAll &&
+        stateLegacyNames.segments.every((entry) => /^seg_\d{5}\.ts$/.test(entry.segment)) &&
+        isLateFailure({
+          status: "error",
+          segmentsTotal: 2,
+          segmentsUploaded: 2,
+          error: "Le worker a interrompu le téléchargement de la vidéo. Renvoie la vidéo pour recommencer.",
+        }),
+      "Ancien job : segments { name } ou bibliothèque TikTok reconnus, échec tardif détecté"
+    );
+    const legacyContents = await admin5.request("GET", "/api/contents");
+    const legacyContent = legacyContents.data?.contents?.find((item) => item.id === idLegacy);
+    check(
+      legacyContent?.resumable === true &&
+        legacyContent?.resumeIssue == null &&
+        /finalisation/i.test(legacyContent?.error || "") &&
+        /Reprendre/.test(legacyContent?.error || "") &&
+        !/interrompu le téléchargement/i.test(legacyContent?.error || ""),
+      "Ancien job : bouton Reprendre possible et ancien message remplacé par l'échec en finalisation"
+    );
+    const legacyResume = await admin5.request("POST", `/api/contents/${idLegacy}/resume`);
+    const legacyPlaylistPath = path.join(legacyDir, "master.m3u8");
+    const legacyDisk = JSON.parse(fs.readFileSync(path.join(legacyDir, "job.json"), "utf8"));
+    check(
+      legacyResume.status === 202 &&
+        legacyResume.data?.mode === "finalize" &&
+        legacyResume.data?.job?.status === "done" &&
+        fs.existsSync(legacyPlaylistPath) &&
+        validateWorkerPlaylist(fs.readFileSync(legacyPlaylistPath, "utf8"), legacyDisk) === null &&
+        legacyDisk.segments.every((entry) => entry.segment && entry.name),
+      "Ancien job sans webUri ni champ segment : Reprendre finalise et reconstruit la playlist"
+    );
+
+    const idNoKey = crypto.randomUUID();
+    const noKeyDir = path.join(DIR5, "outputs", idNoKey);
+    fs.mkdirSync(noKeyDir, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(
+      path.join(noKeyDir, "job.json"),
+      JSON.stringify({
+        id: idNoKey,
+        token: crypto.randomBytes(16).toString("base64url"),
+        status: "error",
+        stage: "error",
+        queue: "distributed",
+        sourceMode: "relay",
+        name: "Ancien sans clé.mp4",
+        createdAt: Date.now() - 7200_000,
+        segmentsTotal: 2,
+        segmentsUploaded: 2,
+        segments: legacySegments.map((entry) => ({ name: entry.name.replace(idLegacy, idNoKey) })),
+        error:
+          "Le worker a interrompu le téléchargement de la vidéo. Renvoie la vidéo pour recommencer.",
+        owner: ADMIN_USER,
+      }),
+      { mode: 0o600 }
+    );
+    const noKeyContents = await admin5.request("GET", "/api/contents");
+    const noKeyContent = noKeyContents.data?.contents?.find((item) => item.id === idNoKey);
+    check(
+      noKeyContent?.resumable === false &&
+        /clé AES \(enc\.key\) est absente/i.test(noKeyContent?.resumeIssue || "") &&
+        /finalisation/i.test(noKeyContent?.error || ""),
+      "Ancien job sans clé AES : reprise bloquée avec la raison précise affichée"
+    );
+    const noKeyResume = await admin5.request("POST", `/api/contents/${idNoKey}/resume`);
+    check(
+      noKeyResume.status === 409 && /clé AES \(enc\.key\) est absente/i.test(noKeyResume.data?.error || ""),
+      "Ancien job sans clé AES : Reprendre refuse avec la raison précise"
+    );
+
+    const idMissing = crypto.randomUUID();
+    const missingDir = path.join(DIR5, "outputs", idMissing);
+    fs.mkdirSync(missingDir, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(path.join(missingDir, "enc.key"), crypto.randomBytes(16), { mode: 0o600 });
+    fs.writeFileSync(
+      path.join(missingDir, "job.json"),
+      JSON.stringify({
+        id: idMissing,
+        token: crypto.randomBytes(16).toString("base64url"),
+        status: "error",
+        stage: "error",
+        queue: "distributed",
+        sourceMode: "relay",
+        name: "Ancien segments manquants.mp4",
+        createdAt: Date.now() - 10800_000,
+        segmentsTotal: 5,
+        segmentsUploaded: 5,
+        segments: [
+          { name: `${idMissing}-seg_00001` },
+          { name: `${idMissing}-seg_00002` },
+        ],
+        error:
+          "Le worker a interrompu le téléchargement de la vidéo. Renvoie la vidéo pour recommencer.",
+        owner: ADMIN_USER,
+      }),
+      { mode: 0o600 }
+    );
+    const missingContents = await admin5.request("GET", "/api/contents");
+    const missingContent = missingContents.data?.contents?.find((item) => item.id === idMissing);
+    check(
+      missingContent?.resumable === false &&
+        /il manque 3 segment\(s\) sur 5/i.test(missingContent?.resumeIssue || ""),
+      "Ancien job incomplet : nombre de segments manquants expliqué sur la carte"
+    );
+    const missingResume = await admin5.request("POST", `/api/contents/${idMissing}/resume`);
+    check(
+      missingResume.status === 409 && /il manque 3 segment\(s\) sur 5/i.test(missingResume.data?.error || ""),
+      "Ancien job incomplet : Reprendre refuse en indiquant ce qui manque"
+    );
+
+    const contentsUiSrc = fs.readFileSync(path.join(ROOT, "public", "js", "contents.js"), "utf8");
+    const mediaUiSrc = fs.readFileSync(path.join(ROOT, "public", "js", "media.js"), "utf8");
+    check(
+      /const resumeBlocked = item\.origin === "local" && item\.status === "error" && item\.resumable === false;/.test(contentsUiSrc) &&
+        /data-action="resume"\$\{resumeBlocked \? ` disabled/.test(contentsUiSrc) &&
+        /content-resume-issue/.test(contentsUiSrc) &&
+        /item\.origin === "local" && item\.status === "error"/.test(mediaUiSrc) &&
+        /disabled: blocked/.test(mediaUiSrc) &&
+        /resumeIssue/.test(mediaUiSrc),
+      "Interface : bouton Reprendre toujours visible sur un échec, désactivé avec la raison si nécessaire (Contenus et menu Médias)"
     );
   }
   worker5 = await startWorkerProcess(DIR5_WORKER, {

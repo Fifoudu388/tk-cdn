@@ -176,9 +176,11 @@
     const dropboxFailed = dropbox?.status === "error";
 
     const actions = [];
-    if (item.origin === "local" && item.status === "error" && item.resumable !== false) {
+    const resumeBlocked = item.origin === "local" && item.status === "error" && item.resumable === false;
+    if (item.origin === "local" && item.status === "error") {
+      const resumeIssue = item.resumeIssue || "les données nécessaires ne sont pas disponibles.";
       actions.push(
-        `<button type="button" class="btn primary btn-sm" data-action="resume">${ICON.resume}<span>Reprendre</span></button>`
+        `<button type="button" class="btn primary btn-sm" data-action="resume"${resumeBlocked ? ` disabled title="Reprise impossible : ${escapeHtml(resumeIssue)}"` : ' title="Finaliser ou relancer ce contenu"'}>${ICON.resume}<span>Reprendre</span></button>`
       );
     }
     if (canPlay) {
@@ -241,6 +243,9 @@
       item.origin === "local" && missingImage > 0
         ? `<p class="content-note">${plural(missingImage, "segment")} sans image TikTok : la lecture recherche l'image par nom et file_id dans la bibliothèque TikTok. Si elle reste introuvable, le player indique quels segments manquent et pourquoi.</p>`
         : "";
+    const resumeBlockedNote = resumeBlocked
+      ? `<p class="content-note content-resume-issue">Reprise impossible : ${escapeHtml(item.resumeIssue || "les données nécessaires ne sont pas disponibles.")}.</p>`
+      : "";
 
     const dropboxNote = dropboxSent
       ? dropboxOutdated
@@ -276,6 +281,7 @@
           ${recoveredNote}
           ${missingImageNote}
           ${item.error ? `<p class="content-error">${escapeHtml(item.error)}</p>` : ""}
+          ${resumeBlockedNote}
           ${dropboxNote}
           <div class="content-actions">${actions.join("")}</div>
           ${segmentsHtml}

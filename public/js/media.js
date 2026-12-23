@@ -1620,10 +1620,15 @@
         onClick: () => openDetail(item.id),
       });
     }
-    if (item.origin === "local" && item.status === "error" && item.resumable !== false) {
+    if (item.origin === "local" && item.status === "error") {
+      const blocked = item.resumable === false;
       entries.push({
         label: "Reprendre",
         icon: ICON.resume,
+        disabled: blocked,
+        hint: blocked
+          ? `Reprise impossible : ${item.resumeIssue || "les données nécessaires ne sont pas disponibles."}`
+          : "Finaliser ou relancer ce contenu",
         onClick: () => resumeContent(item),
       });
     }

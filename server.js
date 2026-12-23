@@ -40,10 +40,12 @@ import {
   startDropboxScheduler,
 } from "./lib/dropbox.js";
 import {
+  collectJobSegments,
   getJob,
-  hasAllSegments,
+  isLateFailure,
   listJobs,
   migrateLegacyJobOwners,
+  segmentNameForJob,
   publicJob,
   removeJob,
   saveJob,
@@ -1377,51 +1379,87 @@ function isRecentlyDeleted(image) {
 
 // ---------- Contenus envoyés ----------
 
-function isJobResumable(job) {
-  if (job.status !== "error") return false;
-  const jobDir = path.join(config.outputsDir, job.id);
-  // Tous les segments sont déjà envoyés avec leur image : Reprendre finalise
-  // le média sans la source (playlist reconstruite si elle manque).
-  if (
-    hasAllSegments(job) &&
-    typeof job.token === "string" &&
-    job.token &&
-    fs.existsSync(path.join(jobDir, "enc.key"))
-  ) {
-    return true;
+// Évalue si un contenu en échec peut être repris et, sinon, dit précisément
+// ce qui manque (segments introuvables, clé AES absente, source de flux perdue).
+// Tolérant aux anciens job.json : entrées sans webUri ou au format { name },
+// segments retrouvés dans la bibliothèque TikTok, jeton régénérable.
+function assessJobResume(job, libraryImages = []) {
+  if (job.status !== "error") {
+    return { resumable: false, issue: "Le contenu n'est pas en échec.", state: null };
   }
-  if (fs.existsSync(path.join(jobDir, "source"))) return true;
+  const jobDir = path.join(config.outputsDir, job.id);
+  const state = collectJobSegments(job, { libraryImages });
+  const hasKey = fs.existsSync(path.join(jobDir, "enc.key"));
+  const hasSource = fs.existsSync(path.join(jobDir, "source"));
+  const distributedRemote =
+    job.queue === "distributed" &&
+    job.sourceMode === "remote" &&
+    typeof job.sourceRemote?.url === "string" &&
+    job.sourceRemote.url.length > 0;
+  // Tous les segments sont retrouvés (job.json et/ou bibliothèque TikTok) et
+  // la clé AES est là : Reprendre finalise sans la source.
+  if (state.hasAll && hasKey) return { resumable: true, issue: null, state };
+  if (hasSource) return { resumable: true, issue: null, state };
+  if (distributedRemote) return { resumable: true, issue: null, state };
   const expectedTotal = Number(job.segmentsTotal) || 0;
-  if (expectedTotal <= 0) return false;
-  const uploaded = Array.isArray(job.segments)
-    ? job.segments.filter((entry) => entry?.segment && entry?.webUri).length
-    : 0;
-  if (uploaded >= expectedTotal) return false;
+  const uploaded = (Array.isArray(job.segments) ? job.segments : []).filter(
+    (entry) =>
+      segmentNameForJob(job.id, entry) &&
+      typeof entry?.webUri === "string" &&
+      entry.webUri.trim()
+  ).length;
   let localCount = 0;
   try {
     localCount = fs
       .readdirSync(jobDir)
       .filter((name) => /^seg_\d{5}\.ts$/.test(name)).length;
   } catch {
-    return false;
+    localCount = 0;
   }
-  return (
+  const canContinueLocal =
+    expectedTotal > 0 &&
+    hasKey &&
+    uploaded < expectedTotal &&
     (localCount === expectedTotal || localCount === expectedTotal - uploaded) &&
-    fs.existsSync(path.join(jobDir, "master.m3u8")) &&
-    fs.existsSync(path.join(jobDir, "enc.key"))
-  );
+    fs.existsSync(path.join(jobDir, "master.m3u8"));
+  if (canContinueLocal) return { resumable: true, issue: null, state };
+  let issue;
+  if (state.hasAll && !hasKey) {
+    issue = "la clé AES (enc.key) est absente du dossier du contenu";
+  } else if (state.expected > 0 && state.missing > 0) {
+    issue = `il manque ${state.missing} segment(s) sur ${state.expected} (absents de job.json et de la bibliothèque TikTok)`;
+  } else if (job.queue === "distributed" && job.sourceMode === "relay") {
+    issue = "la vidéo envoyée en flux n'est pas conservée sur le serveur ; il faut renvoyer la vidéo";
+  } else if (job.queue === "distributed") {
+    issue = "la vidéo source n'est plus disponible sur le serveur ; il faut renvoyer la vidéo";
+  } else {
+    issue = "la vidéo source et les segments nécessaires ne sont plus disponibles ; il faut renvoyer la vidéo";
+  }
+  return { resumable: false, issue, state };
 }
 
 function contentFromJob(job, libraryByJob = new Map(), { includeSegments = true } = {}) {
   const segments = Array.isArray(job.segments) ? job.segments : [];
-  const lateFinalize = job.status === "error" && hasAllSegments(job);
-  const lateTotal = Number(job.segmentsTotal) || segments.length;
-  const contentError =
-    lateFinalize &&
-    (!job.error || /interrompu le téléchargement|renvoie la vidéo/i.test(job.error))
-      ? `Les ${lateTotal} segments ont déjà été envoyés : l'échec s'est produit pendant la finalisation. Les segments sont conservés, utilise « Reprendre » pour finaliser sans renvoyer la vidéo.`
-      : job.error || null;
   const libraryImages = libraryByJob.get(job.id) || [];
+  const resume = assessJobResume(job, libraryImages);
+  const lateFinalize = isLateFailure(job);
+  const lateTotal = Math.max(
+    Number(job.segmentsTotal) || 0,
+    Number(job.segmentsUploaded) || 0,
+    segments.length
+  );
+  const rawError = job.error || null;
+  const oldBlame =
+    !rawError || /interrompu le téléchargement|renvoie la vidéo pour recommencer/i.test(rawError);
+  const contentError = lateFinalize
+    ? resume.resumable
+      ? oldBlame
+        ? `Les ${lateTotal} segments ont déjà été envoyés : l'échec s'est produit pendant la finalisation. Les segments sont conservés, utilise « Reprendre » pour finaliser sans renvoyer la vidéo.`
+        : rawError
+      : oldBlame
+        ? `Les ${lateTotal} segments ont déjà été envoyés : l'échec s'est produit pendant la finalisation.`
+        : rawError
+    : rawError;
   const segmentName = (segment) =>
     segment.name ||
     (segment.segment ? `${job.id}-${String(segment.segment).replace(/\.ts$/, "")}` : null);
@@ -1510,7 +1548,8 @@ function contentFromJob(job, libraryByJob = new Map(), { includeSegments = true 
       job.status === "done" &&
       fs.existsSync(path.join(config.outputsDir, job.id, "master.m3u8")) &&
       fs.existsSync(path.join(config.outputsDir, job.id, "enc.key")),
-    resumable: isJobResumable(job),
+    resumable: resume.resumable,
+    resumeIssue: resume.resumable ? null : resume.issue,
     dropbox: publicDropboxState(job),
     publicPlayerUrl: null,
   };
@@ -1562,6 +1601,7 @@ function contentFromLibrary(id, images, { includeSegments = true } = {}) {
     incomplete: true,
     archivable: false,
     resumable: false,
+    resumeIssue: null,
     dropbox: null,
     publicPlayerUrl: null,
   };
