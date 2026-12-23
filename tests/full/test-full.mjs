@@ -16,7 +16,7 @@ import { validateWorkerPlaylist } from "../../lib/workers.js";
 import { WORKER_PACKAGE_FILES, computeInstalledWorkerVersion } from "../../lib/worker-package.js";
 import { verifyWorkerPackage } from "../../lib/worker-update.js";
 import { MAX_UPLOAD_BYTES } from "../../lib/pipeline.js";
-import { computeProgress } from "../../lib/jobs.js";
+import { computeProgress, hasAllSegments } from "../../lib/jobs.js";
 import {
   buildPublicMediaList,
   buildPublicStatus,
@@ -38,7 +38,11 @@ import {
   openRemoteMedia,
   remoteUrlForLog,
 } from "../../lib/remote-media.js";
-import { MAX_SOURCE_BYTES, SOURCE_DOWNLOAD_TIMEOUT_MS } from "../../lib/worker-runner.js";
+import {
+  MAX_SOURCE_BYTES,
+  SOURCE_DOWNLOAD_TIMEOUT_MS,
+  SOURCE_IDLE_TIMEOUT_MS,
+} from "../../lib/worker-runner.js";
 
 const ROOT = process.cwd();
 const FULL_DIR = "/tmp/tkcdn-full";
@@ -2987,6 +2991,130 @@ try {
     res.status === 409 && /pas conservée|renvoie/i.test(res.data?.error || ""),
     "Reprise d'un envoi en flux refusée avec un message clair (source non conservée)"
   );
+
+  // 7d-ter. Échec tardif après envoi de tous les segments : la fermeture de la
+  // source par le worker ne doit pas casser le job, le message doit désigner la
+  // finalisation et « Reprendre » doit finaliser sans renvoyer la vidéo.
+  console.log("7d-ter. Échec tardif après 100 % des segments : finalisation et reprise sans renvoi");
+  {
+    const late = startSlowUploadRequest(admin5, server5.base, samplePath, "Finalisation tardive.mp4", 2, {
+      chunks: 40,
+      delayMs: 120,
+    });
+    const lateId = late.id;
+    await waitRelayQueued(admin5, lateId);
+    const lateClaim = await workerApi(workerToken, "/api/workers/claim", {
+      body: { name: "Worker test", concurrency: 2, hasTikTok: false },
+    });
+    const lateLease = lateClaim.data?.job?.id === lateId ? lateClaim.data.job.leaseId || "" : "";
+    check(lateClaim.status === 200 && Boolean(lateLease), "Échec tardif : job relayé réclamé par le worker");
+    const lateSourceCtrl = new AbortController();
+    const lateSourcePromise = fetch(`${server5.base}/api/workers/jobs/${lateId}/source`, {
+      headers: {
+        Authorization: `Bearer ${workerToken}`,
+        "X-Worker-Name": "Worker test",
+        "X-Worker-Lease": lateLease,
+      },
+      signal: lateSourceCtrl.signal,
+    }).catch(() => null);
+    await sleep(250);
+    const lateConverting = await admin5.request("GET", `/api/jobs/${lateId}`);
+    check(
+      lateConverting.data?.status === "converting" && late.progress.finishedBody === false,
+      "Échec tardif : source encore en cours d'envoi pendant la conversion"
+    );
+    for (const segName of ["seg_00001.ts", "seg_00002.ts"]) {
+      const addRes = await workerApi(workerToken, `/api/workers/jobs/${lateId}/segment`, {
+        body: {
+          leaseId: lateLease,
+          segment: segName,
+          name: `${lateId}-${segName.replace(/\.ts$/, "")}`,
+          webUri: `https://example.test/${segName}.png`,
+        },
+      });
+      check(addRes.status === 200, `Échec tardif : segment ${segName} enregistré`);
+    }
+    await workerApi(workerToken, `/api/workers/jobs/${lateId}/progress`, {
+      body: {
+        leaseId: lateLease,
+        status: "uploading",
+        stage: "uploading",
+        segmentsTotal: 2,
+        segmentsUploaded: 2,
+      },
+    });
+    const lateDiskBefore = JSON.parse(
+      fs.readFileSync(path.join(DIR5, "outputs", lateId, "job.json"), "utf8")
+    );
+    check(
+      hasAllSegments(lateDiskBefore),
+      "Échec tardif : tous les segments sont présents avec leur image TikTok"
+    );
+    lateSourceCtrl.abort();
+    await lateSourcePromise;
+    await sleep(300);
+    const afterClose = await admin5.request("GET", `/api/jobs/${lateId}`);
+    check(
+      afterClose.data?.status !== "error",
+      "Échec tardif : la fermeture de la source après envoi complet ne met pas le job en échec"
+    );
+    // Le bail de test est très court (2 s) : signaler l'échec de finalisation
+    // tout de suite, puis vérifier que l'envoi navigateur se termine en 202.
+    const lateFail = await workerApi(workerToken, `/api/workers/jobs/${lateId}/fail`, {
+      body: {
+        leaseId: lateLease,
+        error: "Finalisation interrompue : le serveur n'a pas répondu.",
+        retryable: true,
+      },
+    });
+    check(
+      lateFail.status === 200 && lateFail.data?.requeued === false,
+      "Échec tardif : pas de nouvelle conversion complète, segments conservés"
+    );
+    const lateUploadResult = await late.promise;
+    check(
+      lateUploadResult.status === 202 && lateUploadResult.data?.jobId === lateId,
+      "Échec tardif : l'envoi navigateur se termine proprement en 202"
+    );
+    const lateError = await admin5.request("GET", `/api/jobs/${lateId}`);
+    const lateErrorText = lateError.data?.error || "";
+    check(
+      lateError.data?.status === "error" &&
+        /2\/2 segments/.test(lateErrorText) &&
+        /Reprendre/.test(lateErrorText) &&
+        /sans renvoyer la vidéo/.test(lateErrorText) &&
+        !/renvoie-la pour recommencer/i.test(lateErrorText) &&
+        /finalisation/i.test(lateError.data?.stageLabel || ""),
+      "Échec tardif : message juste (finalisation, reprise sans renvoyer la vidéo)"
+    );
+    const lateContents = await admin5.request("GET", "/api/contents");
+    const lateContent = lateContents.data?.contents?.find((content) => content.id === lateId);
+    check(
+      lateContent?.resumable === true &&
+        /finalisation/i.test(lateContent?.error || "") &&
+        /Reprendre/.test(lateContent?.error || ""),
+      "Échec tardif : contenu repris possible avec un message clair"
+    );
+    const lateResume = await admin5.request("POST", `/api/contents/${lateId}/resume`);
+    check(
+      lateResume.status === 202 &&
+        lateResume.data?.mode === "finalize" &&
+        lateResume.data?.job?.status === "done" &&
+        lateResume.data?.job?.segmentsUploaded === 2 &&
+        Boolean(lateResume.data?.job?.playerUrl),
+      "Échec tardif : Reprendre finalise le média prêt sans renvoyer la vidéo"
+    );
+    const latePlaylistPath = path.join(DIR5, "outputs", lateId, "master.m3u8");
+    const lateDiskAfter = JSON.parse(
+      fs.readFileSync(path.join(DIR5, "outputs", lateId, "job.json"), "utf8")
+    );
+    check(
+      fs.existsSync(latePlaylistPath) &&
+        validateWorkerPlaylist(fs.readFileSync(latePlaylistPath, "utf8"), lateDiskAfter) === null &&
+        !fs.existsSync(path.join(DIR5, "outputs", lateId, "source")),
+      "Échec tardif : playlist reconstruite valide et aucune source stockée"
+    );
+  }
   worker5 = await startWorkerProcess(DIR5_WORKER, {
     WORKER_SERVER_URL: server5.base,
     WORKER_TOKEN: workerToken,
@@ -5052,9 +5180,13 @@ try {
   );
   check(
     SOURCE_DOWNLOAD_TIMEOUT_MS === 60 * 60 * 1000 &&
+      SOURCE_IDLE_TIMEOUT_MS === 10 * 60 * 1000 &&
+      !/AbortSignal\.timeout\(SOURCE_DOWNLOAD_TIMEOUT_MS\)/.test(runnerJs) &&
+      /keepOpen: true/.test(runnerJs) &&
+      /aucune donnée reçue depuis \$\{Math\.round\(SOURCE_IDLE_TIMEOUT_MS \/ 60000\)\} minutes/.test(runnerJs) &&
       /httpServer\.requestTimeout = 0/.test(serverJs) &&
-      /délai maximal de 60 minutes/.test(workersDoc),
-    "Délais compatibles avec un envoi et un téléchargement de 5 à 8 Go (requête HTTP et source worker)"
+      /sans aucune donnée pendant 10 minutes/.test(workersDoc),
+    "Délais compatibles avec un envoi et une conversion de plus d'une heure (source relayée : 10 min sans données seulement)"
   );
 
   console.log("7n. Téléchargement d'un lien : progression, délais, flux tronqué et journaux");

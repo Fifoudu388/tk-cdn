@@ -41,6 +41,7 @@ import {
 } from "./lib/dropbox.js";
 import {
   getJob,
+  hasAllSegments,
   listJobs,
   migrateLegacyJobOwners,
   publicJob,
@@ -1379,6 +1380,16 @@ function isRecentlyDeleted(image) {
 function isJobResumable(job) {
   if (job.status !== "error") return false;
   const jobDir = path.join(config.outputsDir, job.id);
+  // Tous les segments sont déjà envoyés avec leur image : Reprendre finalise
+  // le média sans la source (playlist reconstruite si elle manque).
+  if (
+    hasAllSegments(job) &&
+    typeof job.token === "string" &&
+    job.token &&
+    fs.existsSync(path.join(jobDir, "enc.key"))
+  ) {
+    return true;
+  }
   if (fs.existsSync(path.join(jobDir, "source"))) return true;
   const expectedTotal = Number(job.segmentsTotal) || 0;
   if (expectedTotal <= 0) return false;
@@ -1403,6 +1414,13 @@ function isJobResumable(job) {
 
 function contentFromJob(job, libraryByJob = new Map(), { includeSegments = true } = {}) {
   const segments = Array.isArray(job.segments) ? job.segments : [];
+  const lateFinalize = job.status === "error" && hasAllSegments(job);
+  const lateTotal = Number(job.segmentsTotal) || segments.length;
+  const contentError =
+    lateFinalize &&
+    (!job.error || /interrompu le téléchargement|renvoie la vidéo/i.test(job.error))
+      ? `Les ${lateTotal} segments ont déjà été envoyés : l'échec s'est produit pendant la finalisation. Les segments sont conservés, utilise « Reprendre » pour finaliser sans renvoyer la vidéo.`
+      : job.error || null;
   const libraryImages = libraryByJob.get(job.id) || [];
   const segmentName = (segment) =>
     segment.name ||
@@ -1476,7 +1494,7 @@ function contentFromJob(job, libraryByJob = new Map(), { includeSegments = true 
     segDuration: job.segDuration || null,
     status:
       job.status === "done" ? "done" : job.status === "error" ? "error" : "processing",
-    error: job.error || null,
+    error: contentError,
     segmentsTotal: job.segmentsTotal || countSegments() || null,
     segmentsUploaded: job.segmentsUploaded ?? countSegments(),
     segmentsWithoutImage: segments.filter(
