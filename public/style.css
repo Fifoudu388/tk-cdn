@@ -1433,6 +1433,20 @@ input[type="checkbox"] {
   overflow-wrap: anywhere;
 }
 
+.content-diagnostic {
+  padding: 0.6rem 0.75rem;
+  border-radius: 10px;
+  border: 1px solid rgba(255, 196, 107, 0.25);
+  background: rgba(255, 196, 107, 0.05);
+  color: var(--muted);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.content-diagnostic strong {
+  color: var(--text);
+}
+
 .content-card.skeleton {
   display: flex;
   flex-direction: column;

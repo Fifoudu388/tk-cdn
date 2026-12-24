@@ -249,6 +249,25 @@
     const resumeBlockedNote = resumeBlocked
       ? `<p class="content-note content-resume-issue">Reprise impossible : ${escapeHtml(item.resumeIssue || "les données nécessaires ne sont pas disponibles.")}.</p>`
       : "";
+    const diagnostic =
+      item.diagnostic && typeof item.diagnostic === "object" ? item.diagnostic : null;
+    const diagnosticDetails = diagnostic
+      ? diagnostic.segmentsExpected
+        ? `${escapeHtml(String(diagnostic.segmentsSent ?? 0))} / ${escapeHtml(String(diagnostic.segmentsExpected))} segments envoyés${
+            diagnostic.percent != null ? ` (${escapeHtml(String(diagnostic.percent))} %)` : ""
+          }`
+        : diagnostic.segmentsSent
+          ? `${escapeHtml(String(diagnostic.segmentsSent))} segment(s) envoyé(s)`
+          : ""
+      : "";
+    const diagnosticNote =
+      item.origin === "local" && item.status === "error" && diagnostic
+        ? `<div class="content-note content-diagnostic"><strong>Diagnostic</strong> — échec ${escapeHtml(
+            diagnostic.phaseLabel || "pendant le traitement"
+          )}${diagnosticDetails ? ` : ${diagnosticDetails}` : ""}. ${escapeHtml(
+            String(diagnostic.reason || "")
+          )}. ${escapeHtml(String(diagnostic.action || ""))}</div>`
+        : "";
     const queueNote =
       item.origin === "local" && item.status === "processing" && item.stage === "queued"
         ? `<p class="content-note">Vidéo en attente d'envoi dans la file du Dashboard${
@@ -294,6 +313,7 @@
           ${queueNote}
           ${missingImageNote}
           ${item.error ? `<p class="content-error">${escapeHtml(item.error)}</p>` : ""}
+          ${diagnosticNote}
           ${resumeBlockedNote}
           ${dropboxNote}
           <div class="content-actions">${actions.join("")}</div>
@@ -595,9 +615,13 @@
       const payload = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(payload.error || `Erreur HTTP ${response.status}`);
       const text =
-        payload.mode === "restart"
-          ? "Segments locaux absents : la conversion repart de zéro."
-          : `Reprise lancée à partir du segment ${payload.resumedFrom} sur ${payload.total}.`;
+        payload.mode === "finalize"
+          ? "Reprise : le média est finalisé sans renvoyer la vidéo."
+          : payload.mode === "queued"
+            ? "Reprise lancée : la conversion repart depuis la source conservée."
+            : payload.mode === "restart"
+              ? "Segments locaux absents : la conversion repart de zéro."
+              : `Reprise lancée à partir du segment ${payload.resumedFrom} sur ${payload.total}.`;
       toast(text, "ok");
       window.TkStatus?.refresh?.();
       state.selected.clear();

@@ -242,9 +242,10 @@
           const sourceTotal = Number(item.downloadTotal) || 0;
           if (sourceTotal > 0 ? received < sourceTotal : received > 0) {
             const pct = sourceTotal > 0 ? ` · ${Math.min(100, Math.floor((received / sourceTotal) * 100))} %` : "";
+            const rate = Number(item.downloadSpeed) > 0 ? ` · ${formatRate(item.downloadSpeed)}` : "";
             metrics.unshift([
               "Source téléchargée",
-              `${formatSize(received)}${sourceTotal > 0 ? ` / ${formatSize(sourceTotal)}` : ""}${pct}`,
+              `${formatSize(received)}${sourceTotal > 0 ? ` / ${formatSize(sourceTotal)}` : ""}${pct}${rate}`,
             ]);
           }
         }

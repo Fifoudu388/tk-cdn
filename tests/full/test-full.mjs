@@ -2625,6 +2625,7 @@ try {
     WORKER_LEASE_SECONDS: "2",
     WORKER_MAX_ATTEMPTS: "2",
     WORKER_TOKEN: ENV_WORKER_TOKEN,
+    WORKER_RANGE_CONNECTIONS: "6",
   });
   createUserInDir(DIR5, BOB_USER, BOB_PASS);
   const admin5 = makeClient(server5.base);
@@ -2765,8 +2766,9 @@ try {
     workerRes.status === 200 && claimJob?.id === id5relay && /^[A-Za-z0-9_-]{16,}$/.test(leaseId) &&
       /^[0-9a-f]{32}$/i.test(claimJob?.keyHex || "") &&
       claimJob?.keyUri?.startsWith(`/key/${id5relay}?k=`) &&
-      claimJob?.sourceMode === "relay",
-    "Claim : job réservé avec bail, clé AES, référence de clé et relais en flux"
+      claimJob?.sourceMode === "relay" &&
+      claimJob?.rangeConnections === 6,
+    "Claim : job réservé avec bail, clé AES, référence de clé, relais en flux et parallélisme Range du Dashboard"
   );
   check(
     claimJob?.tiktok?.orgId === "org_test_integration" && claimJob?.tiktok?.cookie?.includes("test-session"),
@@ -3283,8 +3285,96 @@ try {
       "Ancien job incomplet : Reprendre refuse en indiquant ce qui manque"
     );
 
+    // Job interrompu pendant la conversion avec seulement une partie des
+    // segments envoyés : il ne doit jamais être pris pour un échec tardif, sinon
+    // « Reprendre » finaliserait une vidéo tronquée.
+    const idPartial = crypto.randomUUID();
+    const partialDir = path.join(DIR5, "outputs", idPartial);
+    fs.mkdirSync(partialDir, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(path.join(partialDir, "enc.key"), crypto.randomBytes(16), { mode: 0o600 });
+    const partialSegments = Array.from({ length: 100 }, (_, index) => {
+      const seg = `seg_${String(index + 1).padStart(5, "0")}.ts`;
+      return {
+        segment: seg,
+        name: `${idPartial}-${seg.replace(/\.ts$/, "")}`,
+        webUri: `https://example.test/${seg}.png`,
+      };
+    });
+    const partialJob = {
+      id: idPartial,
+      token: crypto.randomBytes(16).toString("base64url"),
+      status: "error",
+      stage: "error",
+      queue: "distributed",
+      execution: "worker",
+      inputMode: "relay",
+      sourceMode: "relay",
+      name: "Dune partie.mp4",
+      size: 2_280_000_000,
+      duration: 9300,
+      convertDuration: 9300,
+      segDuration: 6,
+      createdAt: Date.now() - 4200_000,
+      finishedAt: Date.now() - 600_000,
+      segmentsTotal: 0,
+      segmentsUploaded: 100,
+      segmentsGenerated: 100,
+      segments: partialSegments,
+      error:
+        "Le worker a interrompu le téléchargement de la vidéo. Renvoie la vidéo pour recommencer.",
+      owner: ADMIN_USER,
+    };
+    fs.writeFileSync(path.join(partialDir, "job.json"), JSON.stringify(partialJob), {
+      mode: 0o600,
+    });
+    const partialState = collectJobSegments(partialJob);
+    check(
+      partialState.expected === 1550 &&
+        partialState.required === 1549 &&
+        !partialState.hasAll &&
+        partialState.missing === 1449 &&
+        !hasAllSegments(partialJob) &&
+        !isLateFailure(partialJob),
+      "Job interrompu à 100 / 1550 segments : jamais considéré comme complet (durée 155 min, segments de 6 s)"
+    );
+    const partialContents = await admin5.request("GET", "/api/contents");
+    const partialContent = partialContents.data?.contents?.find((item) => item.id === idPartial);
+    check(
+      partialContent?.resumable === false &&
+        /il manque 1449 segment\(s\) sur 1550/i.test(partialContent?.resumeIssue || "") &&
+        partialContent?.diagnostic?.phase === "upload" &&
+        partialContent?.diagnostic?.segmentsSent === 100 &&
+        partialContent?.diagnostic?.segmentsExpected === 1550 &&
+        partialContent?.diagnostic?.percent === 6 &&
+        partialContent?.diagnostic?.sourceMode === "relay" &&
+        partialContent?.diagnostic?.sourceAvailable === false &&
+        partialContent?.diagnostic?.resumable === false &&
+        /renvoie la vidéo/i.test(partialContent?.diagnostic?.action || "") &&
+        !/finalisation/i.test(partialContent?.error || ""),
+      "Job interrompu : diagnostic clair (envoi des segments, 100 / 1550, 6 %, action renvoyer la vidéo) sans fausse finalisation"
+    );
+    const partialResume = await admin5.request("POST", `/api/contents/${idPartial}/resume`);
+    const partialAfter = JSON.parse(fs.readFileSync(path.join(partialDir, "job.json"), "utf8"));
+    check(
+      partialResume.status === 409 &&
+        /il manque 1449 segment\(s\) sur 1550/i.test(partialResume.data?.error || "") &&
+        !fs.existsSync(path.join(partialDir, "master.m3u8")) &&
+        partialAfter.status === "error",
+      "Job interrompu : Reprendre refuse au lieu de finaliser une vidéo tronquée"
+    );
+
     const contentsUiSrc = fs.readFileSync(path.join(ROOT, "public", "js", "contents.js"), "utf8");
     const mediaUiSrc = fs.readFileSync(path.join(ROOT, "public", "js", "media.js"), "utf8");
+    check(
+      /content-diagnostic/.test(contentsUiSrc) &&
+        /item\.diagnostic/.test(contentsUiSrc) &&
+        /diagnostic\.phaseLabel/.test(contentsUiSrc) &&
+        /diagnostic\.reason/.test(contentsUiSrc) &&
+        /diagnostic\.action/.test(contentsUiSrc) &&
+        /payload\.mode === "finalize"/.test(contentsUiSrc) &&
+        /payload\.mode === "queued"/.test(mediaUiSrc),
+      "Interface : bloc Diagnostic affiché sur un contenu en échec et messages de reprise justes (finalisation / source conservée)"
+    );
     check(
       /const resumeBlocked = item\.origin === "local" && item\.status === "error" && item\.resumable === false;/.test(contentsUiSrc) &&
         /data-action="resume"\$\{resumeBlocked \? ` disabled/.test(contentsUiSrc) &&
@@ -3295,6 +3385,115 @@ try {
       "Interface : bouton Reprendre toujours visible sur un échec, désactivé avec la raison si nécessaire (Contenus et menu Médias)"
     );
   }
+
+  // 7d-quinquies. Envoi relayé échoué après réception complète : le worker a
+  // gardé la vidéo sur son disque, « Reprendre » relance sans renvoyer la vidéo.
+  console.log("7d-quinquies. Envoi relayé : source conservée sur le worker et reprise sans renvoi");
+  {
+    const retainedHb = await workerApi(workerToken, "/api/workers/heartbeat", {
+      body: { name: "Worker test", concurrency: 2, hasTikTok: false },
+    });
+    check(
+      retainedHb.status === 200,
+      "Source conservée : worker joignable avant l'envoi relayé"
+    );
+    const retainedUp = startUploadRequest(admin5, server5.base, samplePath, "Source conservée.mp4", 2);
+    const retainedId = retainedUp.id;
+    await waitRelayQueued(admin5, retainedId);
+    const firstClaim = await workerApi(workerToken, "/api/workers/claim", {
+      body: { name: "Worker test", concurrency: 2, hasTikTok: false },
+    });
+    const firstLease = firstClaim.data?.job?.id === retainedId ? firstClaim.data.job.leaseId || "" : "";
+    check(
+      firstClaim.status === 200 && Boolean(firstLease),
+      "Source conservée : job relayé réclamé par le worker"
+    );
+    const sourceRes = await fetch(`${server5.base}/api/workers/jobs/${retainedId}/source`, {
+      headers: {
+        Authorization: `Bearer ${workerToken}`,
+        "X-Worker-Name": "Worker test",
+        "X-Worker-Lease": firstLease,
+      },
+    });
+    const retainedBytes = Buffer.from(await sourceRes.arrayBuffer());
+    check(
+      sourceRes.status === 200 && retainedBytes.length === fs.statSync(samplePath).size,
+      "Source conservée : vidéo relayée entièrement reçue par le worker"
+    );
+    const retainedUpload = await retainedUp.promise;
+    check(
+      retainedUpload.status === 202 && retainedUpload.data?.jobId === retainedId,
+      "Source conservée : l'envoi navigateur se termine en 202"
+    );
+    await sleep(150);
+    const failRetained = await workerApi(workerToken, `/api/workers/jobs/${retainedId}/fail`, {
+      body: {
+        leaseId: firstLease,
+        error: "Panne simulée après réception de la vidéo.",
+        retryable: true,
+        sourceRetained: true,
+      },
+    });
+    check(
+      failRetained.status === 200 && failRetained.data?.requeued === true,
+      "Source conservée : échec temporaire remis en file automatiquement"
+    );
+    const retainedDisk = JSON.parse(
+      fs.readFileSync(path.join(DIR5, "outputs", retainedId, "job.json"), "utf8")
+    );
+    check(
+      retainedDisk.status === "queued" &&
+        retainedDisk.sourceRetained?.workerId === workerId &&
+        Number(retainedDisk.sourceRetained?.size) > 0 &&
+        !fs.existsSync(path.join(DIR5, "outputs", retainedId, "source")),
+      "Source conservée : job en file avec sourceRetained pointant le worker, aucune source sur le serveur"
+    );
+    const retainedContents = await admin5.request("GET", "/api/contents");
+    const retainedContent = retainedContents.data?.contents?.find((item) => item.id === retainedId);
+    check(
+      retainedContent?.status === "processing" &&
+        !retainedDisk.error &&
+        retainedDisk.attempts === 1,
+      "Source conservée : job actif remis en file (essai 1 / 2) sans erreur"
+    );
+    // Le worker réel retrouve la source dans son dossier de travail et convertit
+    // sans que le navigateur renvoie la vidéo.
+    const workerSourceDir = path.join(DIR5_WORKER, "outputs", retainedId);
+    fs.mkdirSync(workerSourceDir, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(path.join(workerSourceDir, "source"), retainedBytes);
+    worker5 = await startWorkerProcess(DIR5_WORKER, {
+      WORKER_SERVER_URL: server5.base,
+      WORKER_TOKEN: workerToken,
+      WORKER_NAME: "Worker test",
+      WORKER_CONCURRENCY: "2",
+      WORKER_POLL_MS: "150",
+      WORKER_HEARTBEAT_MS: "400",
+    });
+    const retainedJob = await waitJob(admin5, retainedId, 60_000);
+    check(
+      retainedJob.status === "done" &&
+        retainedJob.workerName === "Worker test" &&
+        retainedJob.segmentsTotal >= 1 &&
+        /reprise depuis la vidéo conservée/.test(worker5.logs.join("")),
+      "Source conservée : le worker reprend la vidéo sur son disque et termine sans nouvel envoi"
+    );
+    await waitFor(
+      async () => !fs.existsSync(workerSourceDir),
+      10_000,
+      "nettoyage de la source conservée après réussite"
+    ).catch(() => false);
+    const retainedDoneDisk = JSON.parse(
+      fs.readFileSync(path.join(DIR5, "outputs", retainedId, "job.json"), "utf8")
+    );
+    check(
+      !fs.existsSync(workerSourceDir) && retainedDoneDisk.sourceRetained == null,
+      "Source conservée : dossier worker nettoyé et sourceRetained effacé après réussite"
+    );
+    await stopProcess(worker5.child);
+    workerLogs.push(...worker5.logs);
+    worker5 = null;
+  }
+
   worker5 = await startWorkerProcess(DIR5_WORKER, {
     WORKER_SERVER_URL: server5.base,
     WORKER_TOKEN: workerToken,
@@ -4734,6 +4933,9 @@ try {
     rangesMoovRangeRequests: 0,
     rangesMoovCompleted: 0,
     badRangeRangeRequests: 0,
+    flakyRangeRequests: 0,
+    flakyCut: 0,
+    flakyCompleted: 0,
   };
   const streamSlowBody = (
     req,
@@ -4893,6 +5095,52 @@ try {
         "Content-Disposition": 'attachment; filename="ranges-moov-end.mp4"',
       });
       return res.end(remoteMoovEndBytes);
+    }
+    if (remotePath === "/ranges-flaky.mp4") {
+      if (!remoteHeadersOk) return sendRemoteText(403, "forbidden");
+      const range = parseByteRange(req.headers.range, remoteVideoBytes.length);
+      if (range) {
+        remoteStats.flakyRangeRequests += 1;
+        const slice = remoteVideoBytes.subarray(range.start, range.end + 1);
+        const rangeHeaders = {
+          "Accept-Ranges": "bytes",
+          "Content-Range": `bytes ${range.start}-${range.end}/${remoteVideoBytes.length}`,
+        };
+        if (remoteStats.flakyCut < 2) {
+          remoteStats.flakyCut += 1;
+          res.writeHead(206, {
+            "Content-Type": "video/mp4",
+            "Content-Length": slice.length,
+            ...rangeHeaders,
+          });
+          const half = Math.max(1, Math.floor(slice.length / 2));
+          res.write(slice.subarray(0, half), () => {
+            setTimeout(() => {
+              try {
+                res.socket?.destroy();
+              } catch {}
+            }, 40);
+          });
+          return;
+        }
+        streamSlowBody(req, res, slice, {
+          chunks: 6,
+          delayMs: 60,
+          status: 206,
+          headers: rangeHeaders,
+          onComplete: () => {
+            remoteStats.flakyCompleted += 1;
+          },
+        });
+        return;
+      }
+      res.writeHead(200, {
+        "Content-Type": "video/mp4",
+        "Content-Length": remoteVideoBytes.length,
+        "Accept-Ranges": "bytes",
+        "Content-Disposition": 'attachment; filename="ranges-flaky.mp4"',
+      });
+      return res.end(remoteVideoBytes);
     }
     if (remotePath === "/ranges-ignored.mp4") {
       if (!remoteHeadersOk) return sendRemoteText(403, "forbidden");
@@ -5359,8 +5607,9 @@ try {
     "Espace disque serveur : taille réelle de la source contrôlée avant la conversion"
   );
   check(
-    SOURCE_DOWNLOAD_TIMEOUT_MS === 60 * 60 * 1000 &&
+    SOURCE_DOWNLOAD_TIMEOUT_MS === 2 * 60 * 60 * 1000 &&
       SOURCE_IDLE_TIMEOUT_MS === 10 * 60 * 1000 &&
+      /WORKER_SOURCE_TIMEOUT_MS/.test(runnerJs) &&
       !/AbortSignal\.timeout\(SOURCE_DOWNLOAD_TIMEOUT_MS\)/.test(runnerJs) &&
       /keepOpen: true/.test(runnerJs) &&
       /aucune donnée reçue depuis \$\{Math\.round\(SOURCE_IDLE_TIMEOUT_MS \/ 60000\)\} minutes/.test(runnerJs) &&
@@ -6573,6 +6822,42 @@ try {
     "Range annoncé mais ignoré (HTTP 200) : repli propre sur une seule connexion, conversion terminée"
   );
 
+  // Plages parallèles coupées en plein milieu : le worker reprend chaque plage
+  // à l'octet déjà reçu au lieu de tout relancer.
+  console.log("7n-3b. Worker : plages parallèles reprises après coupure");
+  const rangesFlakyId = crypto.randomUUID();
+  remoteRes = await admin5n.request("POST", "/upload-url", {
+    json: {
+      id: rangesFlakyId,
+      seg: 2,
+      url: `${remoteBase}/ranges-flaky.mp4`,
+      referer: remoteRequiredReferer,
+      origin: remoteRequiredOrigin,
+    },
+  });
+  check(
+    remoteRes.status === 202 && remoteRes.data?.jobId === rangesFlakyId,
+    "Lien à plages instables : accepté en 202"
+  );
+  const rangesFlakyJob = await waitJob(admin5n, rangesFlakyId, 60_000);
+  check(
+    rangesFlakyJob.status === "done" &&
+      rangesFlakyJob.segmentsTotal >= 1 &&
+      remoteStats.flakyCut >= 2 &&
+      remoteStats.flakyRangeRequests >= 5 &&
+      remoteStats.flakyCompleted >= 4,
+    `Plages coupées puis reprises au bon octet : conversion terminée (${remoteStats.flakyCut} coupures, ${remoteStats.flakyRangeRequests} requêtes)`
+  );
+  await waitFor(
+    async () => !fs.existsSync(path.join(DIR5_WORKER, "outputs", rangesFlakyId)),
+    10_000,
+    "nettoyage des plages sur le worker"
+  ).catch(() => false);
+  check(
+    !fs.existsSync(path.join(DIR5_WORKER, "outputs", rangesFlakyId)),
+    "Plages parallèles : fichiers de plages nettoyés sur le worker"
+  );
+
   // 2e) Envoi local relayé : FFmpeg démarre pendant que le navigateur envoie
   // encore la vidéo, sans stockage de la source sur Wispbyte.
   console.log("7n-4. Worker : FFmpeg démarre pendant un envoi local relayé");
@@ -6604,6 +6889,18 @@ try {
     10000,
     "conversion en flux pendant un envoi local relayé"
   ).catch(() => null);
+  const workerRelaySpoolPath = path.join(DIR5_WORKER, "outputs", slowUpload.id, "source");
+  let sawWorkerRelaySpool = null;
+  if (sawRelayMidUpload) {
+    const spoolStat = fs.existsSync(workerRelaySpoolPath)
+      ? fs.statSync(workerRelaySpoolPath)
+      : null;
+    if (spoolStat && spoolStat.size > 0) sawWorkerRelaySpool = spoolStat.size;
+  }
+  check(
+    sawWorkerRelaySpool !== null,
+    "Envoi local relayé : la source s'écrit sur le disque du worker pendant l'envoi (découplée de FFmpeg)"
+  );
   const slowUploadResult = await slowUpload.promise;
   check(
     slowUploadResult.status === 202 && slowUploadResult.data?.jobId === slowUpload.id,
@@ -6625,6 +6922,15 @@ try {
       sawRelayMidUpload !== null &&
       !fs.existsSync(path.join(DIR5, "outputs", slowUpload.id, "source")),
     "Envoi local relayé : FFmpeg démarre avant la fin de l'envoi, aucune source stockée sur le serveur"
+  );
+  await waitFor(
+    async () => !fs.existsSync(workerRelaySpoolPath),
+    10_000,
+    "suppression de la source spoolée sur le worker"
+  ).catch(() => false);
+  check(
+    !fs.existsSync(workerRelaySpoolPath),
+    "Envoi local relayé : source retirée du disque du worker après réussite"
   );
 
   // 3) Lien tronqué : la vérification Content-Length se fait côté worker, le
@@ -6862,6 +7168,7 @@ console.log(JSON.stringify({
     /downloading/.test(fs.readFileSync(path.join(ROOT, "lib", "jobs.js"), "utf8")) &&
       /item\.stage === "downloading"/.test(statusJsDownload) &&
       /item\.downloadSpeed/.test(statusJsDownload) &&
+      /formatRate\(item\.downloadSpeed\)/.test(statusJsDownload) &&
       /item\.downloadReceived/.test(statusJsDownload) &&
       /stage === "downloading"/.test(appJsSize) &&
       /job\.downloadSpeed/.test(appJsSize) &&

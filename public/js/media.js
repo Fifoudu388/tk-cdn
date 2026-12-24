@@ -1455,9 +1455,13 @@
       const payload = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(payload.error || `Erreur HTTP ${response.status}`);
       const text =
-        payload.mode === "restart"
-          ? "Segments locaux absents : la conversion repart de zéro."
-          : `Reprise lancée à partir du segment ${payload.resumedFrom} sur ${payload.total}.`;
+        payload.mode === "finalize"
+          ? "Reprise : le média est finalisé sans renvoyer la vidéo."
+          : payload.mode === "queued"
+            ? "Reprise lancée : la conversion repart depuis la source conservée."
+            : payload.mode === "restart"
+              ? "Segments locaux absents : la conversion repart de zéro."
+              : `Reprise lancée à partir du segment ${payload.resumedFrom} sur ${payload.total}.`;
       toast(text, "ok");
       window.TkStatus?.refresh?.();
       await load({ silent: true });

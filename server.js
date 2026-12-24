@@ -1398,10 +1398,15 @@ function assessJobResume(job, libraryImages = []) {
     job.sourceMode === "remote" &&
     typeof job.sourceRemote?.url === "string" &&
     job.sourceRemote.url.length > 0;
+  // Envoi relayé : le worker peut avoir conservé la vidéo sur son propre disque.
+  const retainedSource =
+    job.queue === "distributed" &&
+    job.sourceMode === "relay" &&
+    Boolean(job.sourceRetained?.workerId);
   // Tous les segments sont retrouvés (job.json et/ou bibliothèque TikTok) et
   // la clé AES est là : Reprendre finalise sans la source.
   if (state.hasAll && hasKey) return { resumable: true, issue: null, state };
-  if (hasSource) return { resumable: true, issue: null, state };
+  if (hasSource || retainedSource) return { resumable: true, issue: null, state };
   if (distributedRemote) return { resumable: true, issue: null, state };
   const expectedTotal = Number(job.segmentsTotal) || 0;
   const uploaded = (Array.isArray(job.segments) ? job.segments : []).filter(
@@ -1440,11 +1445,98 @@ function assessJobResume(job, libraryImages = []) {
   return { resumable: false, issue, state };
 }
 
+function formatDiagnosticSize(bytes) {
+  const value = Number(bytes);
+  if (!Number.isFinite(value) || value <= 0) return null;
+  if (value >= 1024 * 1024 * 1024) return `${(value / (1024 * 1024 * 1024)).toFixed(2)} Go`;
+  return `${Math.max(1, Math.round(value / (1024 * 1024)))} Mo`;
+}
+
+// Diagnostic lisible d'un job en échec : où il s'est arrêté, combien de
+// segments sont prêts, où se trouve la source et ce que fait « Reprendre ».
+function jobFailureDiagnostic(job, resume) {
+  if (job.status !== "error") return null;
+  const state = resume?.state || collectJobSegments(job);
+  const jobDir = path.join(config.outputsDir, job.id);
+  const list = Array.isArray(job.segments) ? job.segments : [];
+  const sent = Math.max(
+    Number(job.segmentsUploaded) || 0,
+    list.length,
+    state.segments.length
+  );
+  const expected = state.expected || sent || null;
+  const percent =
+    expected && expected > 0 ? Math.min(100, Math.round((sent / expected) * 100)) : null;
+  const sourceMode =
+    job.queue === "distributed"
+      ? job.sourceMode || "file"
+      : job.inputMode === "remote"
+        ? "remote"
+        : "file";
+  const retained = job.sourceRetained?.workerId ? job.sourceRetained : null;
+  const hasSourceFile = fs.existsSync(path.join(jobDir, "source"));
+  const hasKey = fs.existsSync(path.join(jobDir, "enc.key"));
+  const playlist = fs.existsSync(path.join(jobDir, "master.m3u8"));
+  const hasRemote = sourceMode === "remote" && typeof job.sourceRemote?.url === "string";
+  let phase = "source";
+  if (state.hasAll) phase = "finalize";
+  else if (sent > 0) phase = "upload";
+  else if (Number(job.convertOutTime) > 0 || Number(job.convertDuration) > 0) phase = "conversion";
+  const phaseLabels = {
+    finalize: "pendant la finalisation",
+    upload: "pendant l'envoi des segments",
+    conversion: "pendant la conversion",
+    source: "pendant la préparation de la source",
+  };
+  const diagnostic = {
+    phase,
+    phaseLabel: phaseLabels[phase],
+    segmentsSent: sent,
+    segmentsExpected: expected,
+    percent,
+    sourceMode,
+    sourceAvailable: Boolean(retained || hasSourceFile || hasRemote),
+    sourceRetainedOn: retained ? retained.workerName || "worker" : null,
+    sourceRetainedSize: retained ? formatDiagnosticSize(retained.size) : null,
+    keyPresent: hasKey,
+    playlistPresent: playlist,
+    resumable: Boolean(resume?.resumable),
+  };
+  if (diagnostic.resumable) {
+    if (state.hasAll && hasKey) {
+      diagnostic.reason = `les ${sent}${expected ? ` / ${expected}` : ""} segments sont déjà envoyés avec leur image TikTok et la clé AES est là${playlist ? "" : " (la playlist sera reconstruite)"}`;
+      diagnostic.action = "Clique sur « Reprendre » : le média est finalisé sans renvoyer la vidéo.";
+    } else if (state.hasAll && !hasKey) {
+      diagnostic.reason = "tous les segments sont envoyés mais la clé AES est absente : la conversion peut repartir de la source conservée avec une nouvelle clé";
+      diagnostic.action = "Clique sur « Reprendre » : la conversion relance depuis la source conservée.";
+    } else if (retained) {
+      const size = formatDiagnosticSize(retained.size);
+      diagnostic.reason = `la vidéo${size ? ` (${size})` : ""} est conservée sur le worker « ${retained.workerName || "worker"} »`;
+      diagnostic.action = "Clique sur « Reprendre » : la conversion relance depuis la source conservée, sans renvoyer la vidéo.";
+    } else if (hasRemote) {
+      diagnostic.reason = "le lien source est conservé dans le job : la conversion peut repartir du lien";
+      diagnostic.action = "Clique sur « Reprendre » : la conversion relance depuis le lien source.";
+    } else if (hasSourceFile) {
+      diagnostic.reason = "la vidéo source est conservée sur le serveur";
+      diagnostic.action = "Clique sur « Reprendre » : la conversion relance depuis la source conservée.";
+    } else {
+      diagnostic.reason = "la reprise est possible depuis les fichiers conservés";
+      diagnostic.action = "Clique sur « Reprendre » pour relancer ce contenu.";
+    }
+  } else {
+    diagnostic.reason = resume?.issue || "les données nécessaires ne sont pas disponibles";
+    diagnostic.action = /clé AES/i.test(diagnostic.reason)
+      ? "La clé de chiffrement est perdue : renvoie la vidéo pour recommencer."
+      : "Reprendre est impossible : renvoie la vidéo pour recommencer.";
+  }
+  return diagnostic;
+}
+
 function contentFromJob(job, libraryByJob = new Map(), { includeSegments = true, queueInfo = null } = {}) {
   const segments = Array.isArray(job.segments) ? job.segments : [];
   const libraryImages = libraryByJob.get(job.id) || [];
   const resume = assessJobResume(job, libraryImages);
-  const lateFinalize = isLateFailure(job);
+  const lateFinalize = isLateFailure(job, libraryImages);
   const lateTotal = Math.max(
     Number(job.segmentsTotal) || 0,
     Number(job.segmentsUploaded) || 0,
@@ -1555,6 +1647,7 @@ function contentFromJob(job, libraryByJob = new Map(), { includeSegments = true,
       fs.existsSync(path.join(config.outputsDir, job.id, "enc.key")),
     resumable: resume.resumable,
     resumeIssue: resume.resumable ? null : resume.issue,
+    diagnostic: job.status === "error" ? jobFailureDiagnostic(job, resume) : null,
     dropbox: publicDropboxState(job),
     publicPlayerUrl: null,
   };
