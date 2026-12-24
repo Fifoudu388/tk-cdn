@@ -39,7 +39,10 @@ import {
   MAX_REMOTE_BYTES,
   REMOTE_IDLE_TIMEOUT_MS,
   REMOTE_TOTAL_TIMEOUT_MS,
+  buildRemoteHeaders,
   formatRemoteDuration,
+  normalizeOriginHeader,
+  normalizeRefererHeader,
   openRemoteMedia,
   remoteUrlForLog,
 } from "../../lib/remote-media.js";
@@ -4901,6 +4904,27 @@ try {
     remoteHlsFf.status === 0 && fs.existsSync(path.join(remoteHlsDir, "index.m3u8")),
     "Playlist HLS de test générée par FFmpeg"
   );
+  const remoteHlsVariantDir = path.join(remoteHlsDir, "low");
+  fs.rmSync(remoteHlsVariantDir, { recursive: true, force: true });
+  fs.mkdirSync(remoteHlsVariantDir, { recursive: true });
+  for (const name of fs.readdirSync(remoteHlsDir)) {
+    if (name === "low" || name === "master.m3u8") continue;
+    fs.copyFileSync(path.join(remoteHlsDir, name), path.join(remoteHlsVariantDir, name));
+  }
+  const remoteHlsMaster = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000000\nlow/index.m3u8\n";
+  const remoteAuthLog = [];
+  const remoteAuthStats = { missingHeaders: 0 };
+  const logRemoteAuth = (kind, req, ok) => {
+    remoteAuthLog.push({
+      kind,
+      path: String(req.url || "").split("?")[0],
+      referer: req.headers.referer || null,
+      origin: req.headers.origin || null,
+      range: req.headers.range || null,
+      ok,
+    });
+    if (!ok) remoteAuthStats.missingHeaders += 1;
+  };
   const remoteVideoBytes = fs.readFileSync(samplePath);
   const remoteMoovEndPath = path.join(FULL_DIR, "sample-moov-end.mp4");
   const remoteMoovEndFf = spawnSync(
@@ -5407,6 +5431,82 @@ try {
       });
       return res.end(bytes);
     }
+    // Routes strictes pour vérifier Referer et Origin sur CHAQUE requête :
+    // fichier, redirection, plages Range, HLS maître → variante → init →
+    // segments, et en-tête seul (Referer ou Origin uniquement).
+    const sendAuthVideo = (body, filename) => {
+      const range = req.headers.range
+        ? parseByteRange(req.headers.range, body.length)
+        : null;
+      if (range) {
+        const slice = body.subarray(range.start, range.end + 1);
+        res.writeHead(206, {
+          "Content-Type": "video/mp4",
+          "Content-Length": slice.length,
+          "Accept-Ranges": "bytes",
+          "Content-Range": `bytes ${range.start}-${range.end}/${body.length}`,
+        });
+        return res.end(slice);
+      }
+      res.writeHead(200, {
+        "Content-Type": "video/mp4",
+        "Content-Length": body.length,
+        "Accept-Ranges": "bytes",
+        "Content-Disposition": `attachment; filename="${filename}"`,
+      });
+      return res.end(body);
+    };
+    if (remotePath === "/auth/file.mp4" || remotePath === "/auth/final.mp4") {
+      const ok = remoteHeadersOk;
+      logRemoteAuth(remotePath === "/auth/final.mp4" ? "redirect-target" : "both", req, ok);
+      if (!ok) return sendRemoteText(403, "forbidden");
+      return sendAuthVideo(remoteVideoBytes, "auth-video.mp4");
+    }
+    if (remotePath === "/auth/redirect.mp4") {
+      const ok = remoteHeadersOk;
+      logRemoteAuth("redirect", req, ok);
+      if (!ok) return sendRemoteText(403, "forbidden");
+      res.writeHead(302, { Location: "/auth/final.mp4" });
+      return res.end();
+    }
+    if (remotePath === "/auth/referer-only.mp4") {
+      const ok = req.headers.referer === remoteRequiredReferer;
+      logRemoteAuth("referer-only", req, ok);
+      if (!ok) return sendRemoteText(403, "forbidden");
+      return sendAuthVideo(remoteVideoBytes, "referer-video.mp4");
+    }
+    if (remotePath === "/auth/origin-only.mp4") {
+      const ok = req.headers.origin === remoteRequiredOrigin;
+      logRemoteAuth("origin-only", req, ok);
+      if (!ok) return sendRemoteText(403, "forbidden");
+      return sendAuthVideo(remoteVideoBytes, "origin-video.mp4");
+    }
+    if (remotePath === "/auth/hls/master.m3u8" || remotePath.startsWith("/auth/hls/")) {
+      const ok = remoteHeadersOk;
+      logRemoteAuth("hls", req, ok);
+      if (!ok) return sendRemoteText(403, "forbidden");
+      if (remotePath === "/auth/hls/master.m3u8") {
+        const bytes = Buffer.from(remoteHlsMaster);
+        res.writeHead(200, {
+          "Content-Type": "application/vnd.apple.mpegurl",
+          "Content-Length": bytes.length,
+        });
+        return res.end(bytes);
+      }
+      const rel = remotePath.slice("/auth/hls/".length);
+      const authHlsFile = path.join(remoteHlsVariantDir, path.basename(rel));
+      if (!fs.existsSync(authHlsFile)) return sendRemoteText(404, "not found");
+      const bytes = fs.readFileSync(authHlsFile);
+      res.writeHead(200, {
+        "Content-Type": rel.endsWith(".m3u8")
+          ? "application/vnd.apple.mpegurl"
+          : rel.endsWith(".ts")
+            ? "video/mp2t"
+            : "video/mp4",
+        "Content-Length": bytes.length,
+      });
+      return res.end(bytes);
+    }
     return sendRemoteText(404, "not found");
   });
   await new Promise((resolve) => remoteSourceServer.listen(REMOTE_PORT, "127.0.0.1", resolve));
@@ -5519,6 +5619,56 @@ try {
     "Playlist M3U8 téléchargée puis convertie comme un envoi habituel"
   );
 
+  // Referer et Origin : normalisation des valeurs recopiées puis vérification
+  // HTTP réelle sur une playlist maître, sa variante, l'init et les segments.
+  const normalizedHeaders = buildRemoteHeaders({
+    referer: "  Referer: source.example/watch#part  ",
+    origin: "https://source.example/some/page/",
+  });
+  const emptyHeaders = buildRemoteHeaders({});
+  check(
+    normalizedHeaders.referer === remoteRequiredReferer &&
+      normalizedHeaders.origin === remoteRequiredOrigin &&
+      normalizeRefererHeader('"https://source.example/watch"') === remoteRequiredReferer &&
+      normalizeOriginHeader("https://source.example/") === remoteRequiredOrigin &&
+      normalizeOriginHeader("source.example") === remoteRequiredOrigin &&
+      emptyHeaders.referer === undefined &&
+      emptyHeaders.origin === undefined,
+    "Referer et Origin normalisés : espaces, préfixe copié, guillemets, fragment, schéma manquant, slash ou chemin d'Origin retirés"
+  );
+  remoteAuthLog.length = 0;
+  remoteAuthStats.missingHeaders = 0;
+  const directAuthHlsId = crypto.randomUUID();
+  remoteRes = await admin1.request("POST", "/upload-url", {
+    json: {
+      id: directAuthHlsId,
+      seg: 2,
+      url: `${remoteBase}/auth/hls/master.m3u8`,
+      referer: remoteRequiredReferer,
+      origin: remoteRequiredOrigin,
+    },
+  });
+  const directAuthHlsJob = await waitJob(admin1, directAuthHlsId);
+  const directAuthHlsEntries = remoteAuthLog.filter((entry) => entry.kind === "hls");
+  const directAuthHlsPaths = directAuthHlsEntries.map((entry) => entry.path);
+  check(
+    remoteRes.status === 202 &&
+      directAuthHlsJob.status === "done" &&
+      directAuthHlsJob.segmentsTotal >= 1 &&
+      directAuthHlsPaths.includes("/auth/hls/master.m3u8") &&
+      directAuthHlsPaths.includes("/auth/hls/low/index.m3u8") &&
+      directAuthHlsPaths.includes("/auth/hls/low/init.mp4") &&
+      directAuthHlsPaths.some((p) => /^\/auth\/hls\/low\/seg_\d+\.m4s$/.test(p)) &&
+      directAuthHlsEntries.every(
+        (entry) =>
+          entry.referer === remoteRequiredReferer &&
+          entry.origin === remoteRequiredOrigin &&
+          entry.ok
+      ) &&
+      remoteAuthStats.missingHeaders === 0,
+    "Playlist M3U8 maître → variante → init → segments : Referer et Origin reçus par la source sur chaque requête (mode direct)"
+  );
+
   const remoteMediaRes = await admin1.request("GET", "/api/media");
   const remoteMediaIds = new Set((remoteMediaRes.data?.items || []).map((item) => item.id));
   check(
@@ -5559,8 +5709,10 @@ try {
     "Formulaire Convertir : Referer et Origin sur leur propre ligne, pleine largeur (placeholders non coupés)"
   );
   check(
-    /\/upload-url/.test(remoteAppJs) && /referer/i.test(remoteAppJs) && /origin/i.test(remoteAppJs),
-    "Interface : le lien, le Referer et l'Origin sont envoyés à /upload-url"
+    /\/upload-url/.test(remoteAppJs) && /referer/i.test(remoteAppJs) && /origin/i.test(remoteAppJs) &&
+      /referer:\s*mediaRefererInput\?\.value\.trim\(\)\s*\|\|\s*""/.test(remoteAppJs) &&
+      /origin:\s*mediaOriginInput\?\.value\.trim\(\)\s*\|\|\s*""/.test(remoteAppJs),
+    "Interface : le lien, le Referer et l'Origin saisis sont lus et envoyés à /upload-url"
   );
 
   console.log("7m. Limite de 8 Go : envoi local, lien, worker, espace disque et délais");
@@ -6858,6 +7010,144 @@ try {
     "Plages parallèles : fichiers de plages nettoyés sur le worker"
   );
 
+  // 7n-3c. Referer et Origin sur toutes les requêtes du worker : HLS maître et
+  // variante, redirection, plages Range, en-tête seul et valeurs recopiées.
+  console.log("7n-3c. Worker : Referer et Origin sur toutes les requêtes HTTP");
+  remoteAuthLog.length = 0;
+  remoteAuthStats.missingHeaders = 0;
+  const workerAuthHlsId = crypto.randomUUID();
+  remoteRes = await admin5n.request("POST", "/upload-url", {
+    json: {
+      id: workerAuthHlsId,
+      seg: 2,
+      url: `${remoteBase}/auth/hls/master.m3u8`,
+      referer: remoteRequiredReferer,
+      origin: remoteRequiredOrigin,
+    },
+  });
+  const workerAuthHlsJob = await waitJob(admin5n, workerAuthHlsId, 60_000);
+  const workerAuthHlsEntries = remoteAuthLog.filter((entry) => entry.kind === "hls");
+  const workerAuthHlsPaths = workerAuthHlsEntries.map((entry) => entry.path);
+  check(
+    remoteRes.status === 202 &&
+      workerAuthHlsJob.status === "done" &&
+      workerAuthHlsJob.segmentsTotal >= 1 &&
+      workerAuthHlsPaths.includes("/auth/hls/master.m3u8") &&
+      workerAuthHlsPaths.includes("/auth/hls/low/index.m3u8") &&
+      workerAuthHlsPaths.includes("/auth/hls/low/init.mp4") &&
+      workerAuthHlsPaths.some((p) => /^\/auth\/hls\/low\/seg_\d+\.m4s$/.test(p)) &&
+      workerAuthHlsEntries.every(
+        (entry) =>
+          entry.referer === remoteRequiredReferer &&
+          entry.origin === remoteRequiredOrigin &&
+          entry.ok
+      ) &&
+      remoteAuthStats.missingHeaders === 0,
+    "Worker + M3U8 (maître, variante, init, segments) : Referer et Origin présents à chaque requête HTTP"
+  );
+
+  const workerAuthRedirectId = crypto.randomUUID();
+  remoteRes = await admin5n.request("POST", "/upload-url", {
+    json: {
+      id: workerAuthRedirectId,
+      seg: 2,
+      url: `${remoteBase}/auth/redirect.mp4`,
+      referer: remoteRequiredReferer,
+      origin: remoteRequiredOrigin,
+    },
+  });
+  const workerAuthRedirectJob = await waitJob(admin5n, workerAuthRedirectId, 60_000);
+  const workerAuthRedirectEntries = remoteAuthLog.filter(
+    (entry) => entry.kind === "redirect" || entry.kind === "redirect-target"
+  );
+  check(
+    remoteRes.status === 202 &&
+      workerAuthRedirectJob.status === "done" &&
+      workerAuthRedirectEntries.some((entry) => entry.kind === "redirect" && entry.ok) &&
+      workerAuthRedirectEntries.some((entry) => entry.kind === "redirect-target" && entry.ok) &&
+      workerAuthRedirectEntries.some((entry) => Boolean(entry.range)) &&
+      workerAuthRedirectEntries.every(
+        (entry) =>
+          entry.referer === remoteRequiredReferer &&
+          entry.origin === remoteRequiredOrigin &&
+          entry.ok
+      ) &&
+      remoteAuthStats.missingHeaders === 0,
+    "Worker + redirection + plages Range : Referer et Origin conservés sur la redirection et chaque plage"
+  );
+
+  const workerAuthRefererId = crypto.randomUUID();
+  remoteRes = await admin5n.request("POST", "/upload-url", {
+    json: {
+      id: workerAuthRefererId,
+      seg: 2,
+      url: `${remoteBase}/auth/referer-only.mp4`,
+      referer: remoteRequiredReferer,
+    },
+  });
+  const workerAuthRefererJob = await waitJob(admin5n, workerAuthRefererId, 60_000);
+  const refererEntries = remoteAuthLog.filter((entry) => entry.kind === "referer-only");
+  check(
+    remoteRes.status === 202 &&
+      workerAuthRefererJob.status === "done" &&
+      refererEntries.length >= 1 &&
+      refererEntries.every(
+        (entry) => entry.referer === remoteRequiredReferer && entry.origin === null && entry.ok
+      ) &&
+      remoteAuthStats.missingHeaders === 0,
+    "Lien exigeant seulement Referer : Referer envoyé, aucun Origin inventé, conversion terminée par le worker"
+  );
+
+  const workerAuthOriginId = crypto.randomUUID();
+  remoteRes = await admin5n.request("POST", "/upload-url", {
+    json: {
+      id: workerAuthOriginId,
+      seg: 2,
+      url: `${remoteBase}/auth/origin-only.mp4`,
+      origin: remoteRequiredOrigin,
+    },
+  });
+  const workerAuthOriginJob = await waitJob(admin5n, workerAuthOriginId, 60_000);
+  const originEntries = remoteAuthLog.filter((entry) => entry.kind === "origin-only");
+  check(
+    remoteRes.status === 202 &&
+      workerAuthOriginJob.status === "done" &&
+      originEntries.length >= 1 &&
+      originEntries.every(
+        (entry) => entry.origin === remoteRequiredOrigin && entry.referer === null && entry.ok
+      ) &&
+      remoteAuthStats.missingHeaders === 0,
+    "Lien exigeant seulement Origin : Origin envoyé, aucun Referer inventé, conversion terminée par le worker"
+  );
+
+  remoteAuthLog.length = 0;
+  remoteAuthStats.missingHeaders = 0;
+  const workerAuthNormId = crypto.randomUUID();
+  remoteRes = await admin5n.request("POST", "/upload-url", {
+    json: {
+      id: workerAuthNormId,
+      seg: 2,
+      url: `${remoteBase}/auth/file.mp4`,
+      referer: "  Referer: source.example/watch#part  ",
+      origin: "https://source.example/some/page/",
+    },
+  });
+  const workerAuthNormJob = await waitJob(admin5n, workerAuthNormId, 60_000);
+  const normEntries = remoteAuthLog.filter((entry) => entry.kind === "both");
+  check(
+    remoteRes.status === 202 &&
+      workerAuthNormJob.status === "done" &&
+      normEntries.length >= 2 &&
+      normEntries.every(
+        (entry) =>
+          entry.referer === remoteRequiredReferer &&
+          entry.origin === remoteRequiredOrigin &&
+          entry.ok
+      ) &&
+      remoteAuthStats.missingHeaders === 0,
+    "Referer/Origin recopiés (préfixe, espaces, fragment, chemin) : normalisés puis reçus exacts par la source par le worker"
+  );
+
   // 2e) Envoi local relayé : FFmpeg démarre pendant que le navigateur envoie
   // encore la vidéo, sans stockage de la source sur Wispbyte.
   console.log("7n-4. Worker : FFmpeg démarre pendant un envoi local relayé");
@@ -7181,6 +7471,71 @@ console.log(JSON.stringify({
   await stopProcess(worker5.child);
   workerLogs.push(...worker5.logs);
   worker5 = null;
+
+  // Lien distribué en échec puis « Reprendre » : Referer et Origin conservés
+  // dans job.json et renvoyés au worker suivant.
+  await lienApi("/api/workers/heartbeat", {
+    name: "Worker lien",
+    concurrency: 1,
+    hasTikTok: false,
+  });
+  const resumeAuthId = crypto.randomUUID();
+  remoteRes = await admin5n.request("POST", "/upload-url", {
+    json: {
+      id: resumeAuthId,
+      seg: 2,
+      url: `${remoteBase}/auth/file.mp4`,
+      referer: remoteRequiredReferer,
+      origin: remoteRequiredOrigin,
+    },
+  });
+  const resumeAuthClaim = await lienApi("/api/workers/claim", {
+    name: "Worker lien",
+    concurrency: 1,
+    hasTikTok: false,
+  });
+  const resumeAuthPayload =
+    resumeAuthClaim.data?.job?.id === resumeAuthId ? resumeAuthClaim.data.job : null;
+  check(
+    remoteRes.status === 202 &&
+      resumeAuthPayload?.sourceRemote?.referer === remoteRequiredReferer &&
+      resumeAuthPayload?.sourceRemote?.origin === remoteRequiredOrigin,
+    "Reprise d'un lien : le claim transmet Referer et Origin au worker"
+  );
+  const resumeAuthFail = await lienApi(`/api/workers/jobs/${resumeAuthId}/fail`, {
+    leaseId: resumeAuthPayload?.leaseId || "",
+    error: "Test : échec avant téléchargement du lien",
+    retryable: false,
+  });
+  const resumeAuthAfterFail = await admin5n.request("GET", `/api/jobs/${resumeAuthId}`);
+  const resumeAuthRequest = await admin5n.request("POST", `/api/contents/${resumeAuthId}/resume`);
+  const resumeAuthDisk = JSON.parse(
+    fs.readFileSync(path.join(DIR5, "outputs", resumeAuthId, "job.json"), "utf8")
+  );
+  const resumeAuthClaim2 = await lienApi("/api/workers/claim", {
+    name: "Worker lien",
+    concurrency: 1,
+    hasTikTok: false,
+  });
+  const resumeAuthPayload2 =
+    resumeAuthClaim2.data?.job?.id === resumeAuthId ? resumeAuthClaim2.data.job : null;
+  check(
+    resumeAuthFail.status === 200 &&
+      resumeAuthAfterFail.data?.status === "error" &&
+      resumeAuthRequest.status === 202 &&
+      resumeAuthRequest.data?.mode === "queued" &&
+      resumeAuthDisk.status === "queued" &&
+      resumeAuthDisk.sourceRemote?.referer === remoteRequiredReferer &&
+      resumeAuthDisk.sourceRemote?.origin === remoteRequiredOrigin &&
+      resumeAuthPayload2?.sourceRemote?.referer === remoteRequiredReferer &&
+      resumeAuthPayload2?.sourceRemote?.origin === remoteRequiredOrigin,
+    "Lien en échec puis Reprendre : Referer et Origin conservés dans job.json et renvoyés au worker"
+  );
+  await lienApi(`/api/workers/jobs/${resumeAuthId}/fail`, {
+    leaseId: resumeAuthPayload2?.leaseId || "",
+    error: "Test : lien non traité après vérification de la reprise",
+    retryable: false,
+  });
 
   // 5) Lien toujours en file avant le redémarrage : la source distante reste
   // disponible, il doit rester en attente d'un worker (pas d'échec).

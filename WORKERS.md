@@ -87,7 +87,7 @@ Quand un worker réclame un job (`POST /api/workers/claim`), le serveur lui tran
 - l'identifiant du job (`id`) et son nom ;
 - un `leaseId` unique (le bail qui réserve le job) ;
 - `sourceUrl` : `/api/workers/jobs/<id>/source` (relais en flux pour un fichier envoyé ; en mode lien, le worker utilise `sourceRemote`) ;
-- `sourceRemote` (lien distribué uniquement) : `{ url, referer, origin, kind, size }`. Le worker télécharge directement cette URL d'origine avec les mêmes en-têtes Referer/Origin et vérifie la taille (`Content-Length`) ; le serveur ne relaie pas le contenu ;
+- `sourceRemote` (lien distribué uniquement) : `{ url, referer, origin, kind, size }`. Le worker télécharge directement cette URL d'origine avec les mêmes en-têtes Referer/Origin sur toutes ses requêtes HTTP : flux, plages `Range` parallèles et reprises après coupure, redirections, playlists M3U8 (maître, variante, init) et chaque segment. Les valeurs sont normalisées avant envoi (Origin réduit à `schéma://hôte[:port]`, schéma `https://` ajouté si absent, préfixe copié et guillemets retirés). Il vérifie la taille (`Content-Length`) ; le serveur ne relaie pas le contenu ;
 - `sourceMode` (envoi de fichier distribué) : `"relay"` (le worker récupère le flux du navigateur via `sourceUrl`) ;
 - `keyHex` : la clé AES du contenu, en hexadécimal (32 caractères) ;
 - `keyUri` : `/key/<id>?k=<jeton>` (référence de clé écrite dans la playlist) ;
