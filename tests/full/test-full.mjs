@@ -56,6 +56,8 @@ import {
   MAX_SOURCE_BYTES,
   SOURCE_DOWNLOAD_TIMEOUT_MS,
   SOURCE_IDLE_TIMEOUT_MS,
+  rangeChunkPlan,
+  resolveRangeConnections,
 } from "../../lib/worker-runner.js";
 
 const ROOT = process.cwd();
@@ -5009,6 +5011,22 @@ try {
     if (!ok) remoteAuthStats.missingHeaders += 1;
   };
   const remoteVideoBytes = fs.readFileSync(samplePath);
+  const remoteBigPath = path.join(FULL_DIR, "sample-big-range.mp4");
+  const remoteBigFf = spawnSync(
+    FFMPEG,
+    [
+      "-y", "-v", "error",
+      "-f", "lavfi", "-i", "testsrc2=size=1280x720:rate=24:duration=8",
+      "-c:v", "libx264", "-preset", "ultrafast", "-crf", "20", "-pix_fmt", "yuv420p",
+      "-movflags", "+faststart", remoteBigPath,
+    ],
+    { encoding: "utf8" }
+  );
+  const remoteBigBytes = fs.existsSync(remoteBigPath) ? fs.readFileSync(remoteBigPath) : Buffer.alloc(0);
+  check(
+    remoteBigFf.status === 0 && remoteBigBytes.length > 700 * 1024,
+    "Vidéo de test « gros lien » (plusieurs morceaux Range) générée"
+  );
   const remoteMoovEndPath = path.join(FULL_DIR, "sample-moov-end.mp4");
   const remoteMoovEndFf = spawnSync(
     FFMPEG,
@@ -5035,6 +5053,10 @@ try {
     rangesFastMaxActive: 0,
     rangesFastRangeRequests: 0,
     rangesFastCompleted: 0,
+    rangesBigActive: 0,
+    rangesBigMaxActive: 0,
+    rangesBigRangeRequests: 0,
+    rangesBigCompleted: 0,
     rangesMoovActive: 0,
     rangesMoovMaxActive: 0,
     rangesMoovRangeRequests: 0,
@@ -5166,6 +5188,42 @@ try {
         "Content-Disposition": 'attachment; filename="ranges-fast.mp4"',
       });
       return res.end(remoteVideoBytes);
+    }
+    if (remotePath === "/ranges-big.mp4") {
+      if (!remoteHeadersOk) return sendRemoteText(403, "forbidden");
+      const range = parseByteRange(req.headers.range, remoteBigBytes.length);
+      if (range) {
+        remoteStats.rangesBigRangeRequests += 1;
+        remoteStats.rangesBigActive += 1;
+        remoteStats.rangesBigMaxActive = Math.max(
+          remoteStats.rangesBigMaxActive,
+          remoteStats.rangesBigActive
+        );
+        res.on("close", () => {
+          remoteStats.rangesBigActive -= 1;
+        });
+        const slice = remoteBigBytes.subarray(range.start, range.end + 1);
+        streamSlowBody(req, res, slice, {
+          chunks: Math.max(4, Math.ceil(slice.length / 65536)),
+          delayMs: 120,
+          status: 206,
+          headers: {
+            "Accept-Ranges": "bytes",
+            "Content-Range": `bytes ${range.start}-${range.end}/${remoteBigBytes.length}`,
+          },
+          onComplete: () => {
+            remoteStats.rangesBigCompleted += 1;
+          },
+        });
+        return;
+      }
+      res.writeHead(200, {
+        "Content-Type": "video/mp4",
+        "Content-Length": remoteBigBytes.length,
+        "Accept-Ranges": "bytes",
+        "Content-Disposition": 'attachment; filename="ranges-big.mp4"',
+      });
+      return res.end(remoteBigBytes);
     }
     if (remotePath === "/ranges-moov-end.mp4") {
       if (!remoteHeadersOk) return sendRemoteText(403, "forbidden");
@@ -5868,6 +5926,25 @@ try {
     "Espace disque serveur : taille réelle de la source contrôlée avant la conversion"
   );
   check(
+    resolveRangeConnections({}, 0) === 4 &&
+      resolveRangeConnections({}, undefined) === 4 &&
+      resolveRangeConnections({ WORKER_RANGE_CONNECTIONS: "0" }, 0) === 4 &&
+      resolveRangeConnections({ WORKER_RANGE_CONNECTIONS: "6" }, 0) === 6 &&
+      resolveRangeConnections({}, 6) === 6 &&
+      resolveRangeConnections({ WORKER_RANGE_CONNECTIONS: "99" }, 2) === 8 &&
+      (() => {
+        const plan = rangeChunkPlan(6655390374, 4);
+        return (
+          plan.chunks.length > 700 &&
+          plan.chunks[0].size <= 8 * 1024 * 1024 &&
+          plan.windowBytes <= 64 * 1024 * 1024 &&
+          plan.chunks.reduce((sum, chunk) => sum + chunk.size, 0) === 6655390374 &&
+          plan.chunks[plan.chunks.length - 1].end === 6655390374 - 1
+        );
+      })(),
+    "Gros lien distant : 4 connexions Range par défaut (0 du Dashboard = 4), morceaux de 8 Mo au plus et avance disque bornée à 64 Mo"
+  );
+  check(
     SOURCE_DOWNLOAD_TIMEOUT_MS === 2 * 60 * 60 * 1000 &&
       SOURCE_IDLE_TIMEOUT_MS === 10 * 60 * 1000 &&
       /WORKER_SOURCE_TIMEOUT_MS/.test(runnerJs) &&
@@ -5905,6 +5982,7 @@ try {
     check(
       argText.includes("-filter_threads 2") &&
         argText.includes("-threads 2 -i /tmp/source.mp4") &&
+        argText.includes("-vf scale=w='min(1920,iw)':h='min(1920,ih)'") &&
         argText.includes("-x264-params rc-lookahead=10:sync-lookahead=0") &&
         /hlsEncodeArgs\(/.test(uploadJs) &&
         /hlsEncodeArgs\(/.test(runnerJs) &&
@@ -5949,6 +6027,22 @@ try {
         ffmpegThreadCount() <= 4 &&
         memArgs.join(" ").includes("-x264-params rc-lookahead=10:sync-lookahead=0"),
       "Charge mémoire simulée : encodage HLS 4K avec les arguments réels du worker (threads et lookahead bornés) réussi"
+    );
+    // Source 4K : le filtre de sortie réellement passé à FFmpeg ramène bien la
+    // vidéo à 1920 px au plus (une image PNG de contrôle suffit à lire la taille).
+    const scaleArg = sampleArgs[sampleArgs.indexOf("-vf") + 1];
+    const scalePng = path.join(memDir, "scale-check.png");
+    const scaleRun = spawnSync(
+      FFMPEG,
+      ["-y", "-hide_banner", "-loglevel", "error", "-i", src4k, "-vf", scaleArg, "-frames:v", "1", scalePng],
+      { encoding: "utf8", timeout: 30_000 }
+    );
+    const scalePngBytes = fs.existsSync(scalePng) ? fs.readFileSync(scalePng) : Buffer.alloc(0);
+    const scaleWidth = scalePngBytes.length > 24 ? scalePngBytes.readUInt32BE(16) : 0;
+    const scaleHeight = scalePngBytes.length > 24 ? scalePngBytes.readUInt32BE(20) : 0;
+    check(
+      scaleRun.status === 0 && scaleWidth === 1920 && scaleHeight === 1080,
+      `Source 4K HEVC/H.264 : sortie HLS ramenée à 1080p par le vrai filtre FFmpeg (${scaleWidth}×${scaleHeight}), au lieu d'encoder du 4K très lent`
     );
   }
 
@@ -7082,8 +7176,7 @@ try {
         Number(data.downloadReceived) > 0 &&
         Number(data.downloadReceived) < remoteVideoBytes.length &&
         remoteStats.rangesFastRangeRequests >= 4 &&
-        remoteStats.rangesFastMaxActive >= 2 &&
-        remoteStats.rangesFastCompleted < 4
+        remoteStats.rangesFastMaxActive >= 2
       ) {
         sawRangesFastMidDownload = {
           received: data.downloadReceived,
@@ -7101,13 +7194,77 @@ try {
   check(
     rangesFastJob.status === "done" &&
       rangesFastJob.segmentsTotal >= 1 &&
-      remoteStats.rangesFastRangeRequests >= 4 &&
+      remoteStats.rangesFastRangeRequests >= 5 &&
       remoteStats.rangesFastMaxActive >= 2,
-    "Lien avec Accept-Ranges : téléchargé par plages parallèles (4 requêtes Range simultanées), conversion terminée"
+    "Lien avec Accept-Ranges : téléchargé en morceaux ordonnés par plusieurs connexions Range, conversion terminée"
   );
   check(
     sawRangesFastMidDownload !== null,
-    "Plages parallèles : FFmpeg démarre sur la plage 0 avant la fin des autres plages"
+    "Morceaux ordonnés : FFmpeg démarre sur le premier morceau avant la fin du téléchargement"
+  );
+
+  // 7n-3a. Gros lien distant : morceaux de petite taille téléchargés en
+  // parallèle, FFmpeg démarre avant la fin du fichier, aucun morceau oublié.
+  console.log("7n-3a. Worker : gros lien distant en morceaux ordonnés");
+  const rangesBigId = crypto.randomUUID();
+  remoteRes = await admin5n.request("POST", "/upload-url", {
+    json: {
+      id: rangesBigId,
+      seg: 2,
+      url: `${remoteBase}/ranges-big.mp4`,
+      referer: remoteRequiredReferer,
+      origin: remoteRequiredOrigin,
+    },
+  });
+  check(
+    remoteRes.status === 202 && remoteRes.data?.jobId === rangesBigId,
+    "Gros lien compatible Range : accepté en 202"
+  );
+  let sawBigMidDownload = null;
+  await waitFor(
+    async () => {
+      const jobRes = await admin5n.request("GET", `/api/jobs/${rangesBigId}`);
+      const data = jobRes.data;
+      if (
+        data &&
+        data.stage === "converting" &&
+        Number(data.downloadReceived) > 0 &&
+        Number(data.downloadReceived) < remoteBigBytes.length &&
+        remoteStats.rangesBigMaxActive >= 2
+      ) {
+        sawBigMidDownload = {
+          received: data.downloadReceived,
+          requests: remoteStats.rangesBigRangeRequests,
+          maxActive: remoteStats.rangesBigMaxActive,
+        };
+        return true;
+      }
+      return false;
+    },
+    15000,
+    "gros lien : FFmpeg démarre avant la fin du téléchargement"
+  ).catch(() => null);
+  const rangesBigJob = await waitJob(admin5n, rangesBigId, 60000);
+  check(
+    rangesBigJob.status === "done" &&
+      rangesBigJob.segmentsTotal >= 1 &&
+      remoteStats.rangesBigRangeRequests >= 8 &&
+      remoteStats.rangesBigMaxActive >= 2 &&
+      remoteStats.rangesBigCompleted >= 8,
+    `Gros lien distant : découpé en morceaux ordonnés (${remoteStats.rangesBigRangeRequests} requêtes Range, ${remoteStats.rangesBigMaxActive} connexions simultanées), conversion terminée`
+  );
+  check(
+    sawBigMidDownload !== null,
+    "Gros lien distant : FFmpeg démarre dès les premiers morceaux, sans attendre tout le fichier"
+  );
+  await waitFor(
+    async () => !fs.existsSync(path.join(DIR5_WORKER, "outputs", rangesBigId)),
+    10_000,
+    "nettoyage des morceaux du gros lien sur le worker"
+  ).catch(() => false);
+  check(
+    !fs.existsSync(path.join(DIR5_WORKER, "outputs", rangesBigId)),
+    "Gros lien distant : morceaux source supprimés après lecture sur le worker"
   );
 
   const rangesMoovId = crypto.randomUUID();
