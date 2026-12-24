@@ -1,5 +1,13 @@
 # Journal des modifications
 
+## Audit complet : source conservée, ETA d'envoi et documentation
+
+- **Source conservée sur le worker** : en cas de perte de bail, d'arrêt du worker ou de jeton refusé, le worker effaçait la vidéo conservée (`source`) alors que le serveur gardait `sourceRetained` pointant sur lui ; le job remis en file échouait ensuite avec « vidéo conservée introuvable ». Le worker garde maintenant la source référencée par le serveur lors de ces arrêts (elle est toujours supprimée après un envoi réussi).
+- **Source orpheline après finalisation** : une fois tous les segments envoyés à TikTok, la source conservée n'est plus nécessaire. Si la finalisation échoue, le worker la supprime et le serveur efface `sourceRetained`, au lieu de laisser la vidéo sur le disque du worker indéfiniment (y compris quand un essai précédent l'avait conservée).
+- **ETA de la file d'envoi** : le temps restant de l'envoi relayé est calculé depuis le début réel de l'envoi (`uploadStartedAt`) et non depuis la création dans la file, ce qui faussait l'estimation pour les fichiers au-delà du premier.
+- **Documentation** : `WORKERS.md` corrigé (le message de journal réel est `reprise depuis la vidéo conservée sur le worker`).
+- **Vérification** : `node tests/full/test-full.mjs` → `FULL_TESTS_OK (929 vérifications)`, aucun test désactivé ou ignoré. Point non couvert par un test dédié : la perte de bail en plein traitement d'une source conservée (corrigée dans `lib/worker-runner.js`).
+
 ## Liens : Referer et Origin vérifiés sur toutes les requêtes et normalisés
 
 - **Constat** : dans le code, Referer et Origin étaient déjà transmis par la sonde du Dashboard, par le worker (sonde, flux, plages `Range` parallèles, reprise après coupure, redirections, playlists M3U8 maître/variante/init et segments) et conservés dans `job.json` pour **Reprendre**. Le défaut réel était l'absence de normalisation : la valeur était envoyée telle quelle. Un Origin copié avec un slash final ou un chemin (`https://site.com/` ou `https://site.com/page/`), un Referer sans `https://`, ou une valeur collée depuis les DevTools (`Referer: https://...`, guillemets) ne correspondait pas à ce qu'attend le site, qui répondait donc `403` malgré le champ rempli.
