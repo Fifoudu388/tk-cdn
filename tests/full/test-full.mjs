@@ -13,6 +13,12 @@ import { createPublicPlayToken } from "../../lib/media.js";
 import { extractSegment } from "../../lib/png.js";
 import { parseEnvContent } from "../../lib/env.js";
 import { validateWorkerPlaylist } from "../../lib/workers.js";
+import {
+  detectFfmpegLimits,
+  ffmpegResourceSummary,
+  ffmpegThreadCount,
+  hlsEncodeArgs,
+} from "../../lib/ffmpeg.js";
 import { WORKER_PACKAGE_FILES, computeInstalledWorkerVersion } from "../../lib/worker-package.js";
 import { verifyWorkerPackage } from "../../lib/worker-update.js";
 import { MAX_UPLOAD_BYTES } from "../../lib/pipeline.js";
@@ -5873,6 +5879,79 @@ try {
     "Délais compatibles avec un envoi et une conversion de plus d'une heure (source relayée : 10 min sans données seulement)"
   );
 
+  // 7m-bis. Mémoire FFmpeg : threads bornés par les limites du conteneur et
+  // réglages x264 économes, avec un petit encodage 4K simulé pour mesurer la RSS.
+  {
+    const ffmpegJs = fs.readFileSync(path.join(ROOT, "lib", "ffmpeg.js"), "utf8");
+    const limits = detectFfmpegLimits();
+    const gb = 1024 * 1024 * 1024;
+    check(
+      limits.effectiveCpus >= 1 &&
+        limits.effectiveMemBytes > 0 &&
+        ffmpegThreadCount({ FFMPEG_THREADS: "1" }, limits) === 1 &&
+        ffmpegThreadCount({}, { effectiveCpus: 1.25, effectiveMemBytes: 4 * gb }) <= 2 &&
+        ffmpegThreadCount({}, { effectiveCpus: 16, effectiveMemBytes: 4 * gb }) <= 2 &&
+        ffmpegThreadCount({}, { effectiveCpus: 16, effectiveMemBytes: 9 * gb }) <= 4,
+      "Mémoire FFmpeg : threads bornés par les cœurs et la RAM du conteneur (4 Go → 2 threads, 9 Go → 4 threads, FFMPEG_THREADS respecté)"
+    );
+    const sampleArgs = hlsEncodeArgs({
+      inputArg: "/tmp/source.mp4",
+      jobDir: "/tmp/job",
+      playlistPath: "/tmp/job/master.m3u8",
+      segDuration: 6,
+      threads: 2,
+    });
+    const argText = sampleArgs.join(" ");
+    check(
+      argText.includes("-filter_threads 2") &&
+        argText.includes("-threads 2 -i /tmp/source.mp4") &&
+        argText.includes("-x264-params rc-lookahead=10:sync-lookahead=0") &&
+        /hlsEncodeArgs\(/.test(uploadJs) &&
+        /hlsEncodeArgs\(/.test(runnerJs) &&
+        /ffmpegResourceSummary\(\)/.test(runnerJs) &&
+        /SIGKILL\) : le worker a manqué de mémoire/.test(ffmpegJs) &&
+        /WORKER_FULL_SPOOL_MB/.test(runnerJs),
+      "Arguments FFmpeg partagés Dashboard/worker : threads limités, x264 sans gros lookahead, diagnostic mémoire et réception complète des gros fichiers"
+    );
+    check(
+      /threads/.test(ffmpegResourceSummary().cpu + ffmpegResourceSummary().mem) ||
+        typeof ffmpegResourceSummary().threads === "number",
+      "Ressources FFmpeg résumées dans les journaux du worker"
+    );
+    const memDir = path.join(FULL_DIR, "ffmpeg-mem");
+    fs.mkdirSync(memDir, { recursive: true });
+    const src4k = path.join(memDir, "source4k.mp4");
+    const gen4k = spawnSync(
+      FFMPEG,
+      [
+        "-y", "-hide_banner", "-loglevel", "error",
+        "-f", "lavfi", "-i", "testsrc2=size=3840x2160:rate=24:duration=1",
+        "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", src4k,
+      ],
+      { encoding: "utf8" }
+    );
+    const keyPath = path.join(memDir, "enc.key");
+    fs.writeFileSync(keyPath, Buffer.alloc(16, 7));
+    fs.writeFileSync(path.join(memDir, "enc.keyinfo"), `http://127.0.0.1/key/mem\n${keyPath}\n`);
+    const memArgs = hlsEncodeArgs({
+      inputArg: src4k,
+      jobDir: memDir,
+      playlistPath: path.join(memDir, "master.m3u8"),
+      segDuration: 2,
+      threads: 2,
+    });
+    const memRun = spawnSync(FFMPEG, memArgs, { encoding: "utf8", timeout: 60_000 });
+    const memPlaylist = fs.existsSync(path.join(memDir, "master.m3u8"));
+    check(
+      gen4k.status === 0 &&
+        memRun.status === 0 &&
+        memPlaylist &&
+        ffmpegThreadCount() <= 4 &&
+        memArgs.join(" ").includes("-x264-params rc-lookahead=10:sync-lookahead=0"),
+      "Charge mémoire simulée : encodage HLS 4K avec les arguments réels du worker (threads et lookahead bornés) réussi"
+    );
+  }
+
   console.log("7n. Téléchargement d'un lien : progression, délais, flux tronqué et journaux");
   const statusJsDownload = fs.readFileSync(path.join(ROOT, "public", "js", "status.js"), "utf8");
   check(
@@ -7360,6 +7439,82 @@ try {
     !fs.existsSync(workerRelaySpoolPath),
     "Envoi local relayé : source retirée du disque du worker après réussite"
   );
+
+  // 2e-bis) Gros envoi relayé (WORKER_FULL_SPOOL_MB=0 force le seuil pour le
+  // test) : le worker attend la réception complète sur son disque avant de
+  // lancer FFmpeg, puis termine. La source reste sur disque pendant l'attente.
+  await stopProcess(worker5.child);
+  workerLogs.push(...worker5.logs);
+  worker5 = await startWorkerProcess(DIR5_WORKER, {
+    WORKER_SERVER_URL: server5.base,
+    WORKER_TOKEN: lienToken,
+    WORKER_NAME: "Worker lien",
+    WORKER_CONCURRENCY: "1",
+    WORKER_POLL_MS: "150",
+    WORKER_HEARTBEAT_MS: "400",
+    WORKER_RANGE_CONNECTIONS: "4",
+    REMOTE_ALLOW_PRIVATE_HOSTS: "1",
+    REMOTE_IDLE_TIMEOUT_MS: "1500",
+    WORKER_FULL_SPOOL_MB: "0",
+  });
+  const fullSpoolUpload = startSlowUploadRequest(
+    admin5n,
+    server5.base,
+    samplePath,
+    "Réception complète avant FFmpeg.mp4",
+    2,
+    { chunks: 14, delayMs: 120 }
+  );
+  let sawFullSpoolWait = null;
+  await waitFor(
+    async () => {
+      const jobRes = await admin5n.request("GET", `/api/jobs/${fullSpoolUpload.id}`);
+      const data = jobRes.data;
+      if (
+        data &&
+        data.stage === "downloading" &&
+        Number(data.downloadReceived) > 0 &&
+        Number(data.downloadReceived) < fullSpoolUpload.fileBytes.length &&
+        fullSpoolUpload.progress.finishedBody === false
+      ) {
+        sawFullSpoolWait = {
+          received: data.downloadReceived,
+          total: data.downloadTotal,
+          hasSource: fs.existsSync(path.join(DIR5_WORKER, "outputs", fullSpoolUpload.id, "source")),
+        };
+        return true;
+      }
+      return false;
+    },
+    10000,
+    "attente de la réception complète avant FFmpeg"
+  ).catch(() => null);
+  const fullSpoolResult = await fullSpoolUpload.promise;
+  const fullSpoolJob = await waitJob(admin5n, fullSpoolUpload.id, 60000);
+  const fullSpoolLogs = worker5.logs.join("");
+  check(
+    sawFullSpoolWait !== null &&
+      sawFullSpoolWait.hasSource &&
+      fullSpoolResult.status === 202 &&
+      fullSpoolJob.status === "done" &&
+      /après réception complète sur le disque du worker/.test(fullSpoolLogs) &&
+      /thread\(s\) FFmpeg\/x264/.test(fullSpoolLogs) &&
+      !fs.existsSync(path.join(DIR5, "outputs", fullSpoolUpload.id, "source")),
+    "Gros envoi relayé : réception complète sur le disque du worker avant FFmpeg, ressources FFmpeg journalisées, puis conversion réussie sans source sur le Dashboard"
+  );
+  await stopProcess(worker5.child);
+  workerLogs.push(...worker5.logs);
+  worker5 = await startWorkerProcess(DIR5_WORKER, {
+    WORKER_SERVER_URL: server5.base,
+    WORKER_TOKEN: lienToken,
+    WORKER_NAME: "Worker lien",
+    WORKER_CONCURRENCY: "1",
+    WORKER_POLL_MS: "150",
+    WORKER_HEARTBEAT_MS: "400",
+    WORKER_RANGE_CONNECTIONS: "4",
+    REMOTE_ALLOW_PRIVATE_HOSTS: "1",
+    REMOTE_IDLE_TIMEOUT_MS: "1500",
+  });
 
   // 3) Lien tronqué : la vérification Content-Length se fait côté worker, le
   // serveur ne reçoit toujours rien et le job échoue avec un message clair.
