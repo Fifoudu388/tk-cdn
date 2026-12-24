@@ -359,8 +359,9 @@
             <p class="eyebrow">Médias <span>·</span> Espace personnel</p>
             <h1>Ton espace, <em>bien rangé</em>.</h1>
             <p class="lead">
-              Range tes vidéos dans des dossiers, retrouve-les par recherche et ouvre leur fiche :
-              couverture, description et lecture au même endroit.
+              Parcours tes dossiers comme dans un explorateur : clique pour sélectionner,
+              double-clique ou utilise « Ouvrir » pour entrer, et glisse un média sur un dossier
+              pour le déplacer.
             </p>
           </div>
 
@@ -375,67 +376,73 @@
             <div class="media-workspace-stats" id="mediaWorkspaceStats"></div>
           </div>
 
-          <nav id="mediaBreadcrumb" class="media-breadcrumb" aria-label="Chemin du dossier" hidden></nav>
-          <div id="mediaFolderShareNotice" class="media-share-notice" hidden></div>
-
-          <div class="media-toolbar">
-            <label class="media-search">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7" /><path d="m20 20-3.5-3.5" /></svg>
-              <input id="mediaSearch" type="search" placeholder="Rechercher un média, un dossier…" autocomplete="off" aria-label="Rechercher un média" />
-            </label>
-            <div class="media-toolbar-actions">
-              <button type="button" id="mediaNewFolder" class="btn primary btn-sm">
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14M5 12h14" /></svg>
-                <span>Nouveau dossier</span>
+          <div class="media-explorer" id="mediaExplorer">
+            <div class="media-explorer-nav">
+              <button type="button" id="mediaUp" class="media-nav-btn" title="Dossier parent" aria-label="Dossier parent" disabled>
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5m0 0-6 6m6-6 6 6" /></svg>
               </button>
-              <label class="media-sort">
-                <span class="media-sort-label">Trier</span>
-                <select id="mediaSort" aria-label="Trier les médias">
-                  <option value="recent">Plus récents</option>
-                  <option value="oldest">Plus anciens</option>
-                  <option value="name-asc">Nom A → Z</option>
-                  <option value="name-desc">Nom Z → A</option>
-                  <option value="size-desc">Taille</option>
-                  <option value="duration-desc">Durée</option>
-                </select>
+              <nav id="mediaBreadcrumb" class="media-breadcrumb" aria-label="Chemin du dossier"></nav>
+            </div>
+
+            <div id="mediaFolderShareNotice" class="media-share-notice" hidden></div>
+
+            <div class="media-toolbar">
+              <label class="media-search">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7" /><path d="m20 20-3.5-3.5" /></svg>
+                <input id="mediaSearch" type="search" placeholder="Filtrer dans ce dossier…" autocomplete="off" aria-label="Filtrer les éléments du dossier" />
               </label>
-              <div class="media-view-toggle" role="group" aria-label="Mode d'affichage">
-                <button type="button" id="mediaViewList" class="media-view-btn is-active" title="Vue liste" aria-label="Vue liste" aria-pressed="true">
-                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 6h12M8 12h12M8 18h12M4 6h.01M4 12h.01M4 18h.01" /></svg>
+              <div class="media-toolbar-actions">
+                <button type="button" id="mediaNewFolder" class="btn primary btn-sm">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14M5 12h14" /></svg>
+                  <span>Nouveau dossier</span>
                 </button>
-                <button type="button" id="mediaViewGrid" class="media-view-btn" title="Vue grille" aria-label="Vue grille" aria-pressed="false">
-                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="4" width="7" height="7" rx="1.5" /><rect x="13" y="4" width="7" height="7" rx="1.5" /><rect x="4" y="13" width="7" height="7" rx="1.5" /><rect x="13" y="13" width="7" height="7" rx="1.5" /></svg>
+                <label class="media-sort">
+                  <span class="media-sort-label">Trier</span>
+                  <select id="mediaSort" aria-label="Trier les éléments">
+                    <option value="recent">Plus récents</option>
+                    <option value="oldest">Plus anciens</option>
+                    <option value="name-asc">Nom A → Z</option>
+                    <option value="name-desc">Nom Z → A</option>
+                    <option value="size-desc">Taille</option>
+                    <option value="duration-desc">Durée</option>
+                  </select>
+                </label>
+                <div class="media-view-toggle" role="group" aria-label="Mode d'affichage">
+                  <button type="button" id="mediaViewList" class="media-view-btn is-active" title="Vue liste" aria-label="Vue liste" aria-pressed="true">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 6h12M8 12h12M8 18h12M4 6h.01M4 12h.01M4 18h.01" /></svg>
+                  </button>
+                  <button type="button" id="mediaViewGrid" class="media-view-btn" title="Vue grille" aria-label="Vue grille" aria-pressed="false">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="4" width="7" height="7" rx="1.5" /><rect x="13" y="4" width="7" height="7" rx="1.5" /><rect x="4" y="13" width="7" height="7" rx="1.5" /><rect x="13" y="13" width="7" height="7" rx="1.5" /></svg>
+                  </button>
+                </div>
+                <button type="button" id="mediaRefresh" class="btn ghost icon-btn" title="Actualiser" aria-label="Actualiser les médias">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2.3 5.7M20 5v6h-6" /></svg>
                 </button>
               </div>
-              <button type="button" id="mediaRefresh" class="btn ghost icon-btn" title="Actualiser" aria-label="Actualiser les médias">
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2.3 5.7M20 5v6h-6" /></svg>
-              </button>
             </div>
-          </div>
 
-          <div id="mediaMessage" class="callout error" hidden></div>
+            <div id="mediaMessage" class="callout error" hidden></div>
+            <div id="mediaSelBar" class="media-selbar" hidden></div>
 
-          <section id="mediaFoldersSection" class="media-section" hidden>
-            <div class="media-section-head">
-              <h2 id="mediaFoldersTitle">Dossiers</h2>
-              <span class="muted" id="mediaFoldersCount"></span>
+            <div class="media-explorer-window">
+              <div id="mediaListHead" class="media-list-head" aria-hidden="true">
+                <span class="media-col-main">Nom</span>
+                <span class="media-col media-col-type">Type</span>
+                <span class="media-col media-col-size">Taille</span>
+                <span class="media-col media-col-date">Date</span>
+                <span class="media-col media-col-folder">Dossier</span>
+                <span class="media-col-actions"></span>
+              </div>
+              <div id="mediaList" class="media-list" data-view="list" role="list"></div>
+              <div id="mediaEmpty" class="media-empty" hidden></div>
+              <div id="mediaSkeleton" class="media-skeleton" hidden>
+                <div class="media-skeleton-card"></div>
+                <div class="media-skeleton-card"></div>
+                <div class="media-skeleton-card"></div>
+                <div class="media-skeleton-card"></div>
+              </div>
             </div>
-            <div id="mediaFolderGrid" class="media-folder-grid"></div>
-          </section>
 
-          <section id="mediaListSection" class="media-section">
-            <div class="media-section-head">
-              <h2 id="mediaListTitle">Tous les médias</h2>
-              <span class="muted" id="mediaListCount"></span>
-            </div>
-            <div id="mediaList" class="media-list"></div>
-            <div id="mediaEmpty" class="media-empty" hidden></div>
-          </section>
-
-          <div id="mediaSkeleton" class="media-skeleton" hidden>
-            <div class="media-skeleton-card"></div>
-            <div class="media-skeleton-card"></div>
-            <div class="media-skeleton-card"></div>
           </div>
         </div>
 

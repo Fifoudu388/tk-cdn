@@ -1551,6 +1551,29 @@ try {
   // Le dossier supplémentaire admin est supprimé pour garder un état final propre.
   res = await admin1.request("DELETE", `/api/media/folders/${adminExtraFolder.id}`);
   check(res.status === 200 && res.data.removedFolders === 1, "Suppression d'un dossier vide");
+  eq(
+    (await admin1.request("PATCH", `/api/media/${idA}`, { json: { folderId: bobFolder.id } })).status,
+    404,
+    "Explorateur : déplacement refusé vers le dossier d'un autre utilisateur (404)"
+  );
+  eq(
+    (await admin1.request("PATCH", `/api/media/${idA}`, { json: { folderId: "00000000-0000-4000-8000-000000000000" } })).status,
+    404,
+    "Explorateur : déplacement refusé vers un dossier inexistant (404)"
+  );
+  res = await admin1.request("PATCH", `/api/media/${idA}`, { json: { folderId: null } });
+  const movedRoot = (await admin1.request("GET", "/api/media")).data.items.find((item) => item.id === idA);
+  eq(res.status, 200, "Explorateur : déplacement d'un média vers « Sans dossier »");
+  check(
+    movedRoot?.folderId === null && Array.isArray(movedRoot?.folderPath) && movedRoot.folderPath.length === 0,
+    "Explorateur : média sans dossier listé à la racine (folderId et folderPath vides)"
+  );
+  res = await admin1.request("PATCH", `/api/media/${idA}`, { json: { folderId: placesFolder.id } });
+  const movedBack = (await admin1.request("GET", "/api/media")).data.items.find((item) => item.id === idA);
+  check(
+    res.status === 200 && movedBack?.folderId === placesFolder.id && movedBack?.folderPath?.map((folder) => folder.name).join(" › ") === "Film › Placés",
+    "Explorateur : retour du média dans Film › Placés avec son chemin complet"
+  );
 
   console.log("3b. Partage public d'un dossier : lien, lecture, retrait et révocation");
   const recordFolderShareToken = (url) => {
@@ -9302,6 +9325,188 @@ console.log(JSON.stringify({
             mediaList.innerHTML.includes("Film du ciel") &&
             mediaPaints.paints === mediaPaintsAfterRefresh,
           "Médias : mise à jour silencieuse identique ne repeint pas la liste (pas de clignotement)"
+        );
+
+        // Explorateur Médias : navigation par dossiers, sélection, filtre local.
+        const explorerPayload = {
+          folders: [
+            { id: "f1", name: "Films", parentId: null, createdAt: 1700000000000 },
+            { id: "f2", name: "Action", parentId: "f1", createdAt: 1700000100000 },
+            { id: "f3", name: "Série", parentId: null, createdAt: 1700000200000 },
+          ],
+          items: [
+            {
+              id: "m1",
+              name: "Racine vidéo",
+              status: "done",
+              origin: "local",
+              createdAt: 1700000300000,
+              folderId: null,
+              folderPath: [],
+              size: 1048576,
+              playerUrl: "/player/m1",
+              segmentsTotal: 2,
+            },
+            {
+              id: "m2",
+              name: "Film rangé",
+              status: "done",
+              origin: "local",
+              createdAt: 1700000400000,
+              folderId: "f1",
+              folderPath: [{ id: "f1", name: "Films" }],
+              size: 2097152,
+              playerUrl: "/player/m2",
+              segmentsTotal: 4,
+            },
+            {
+              id: "m3",
+              name: "Sous-action",
+              status: "done",
+              origin: "local",
+              createdAt: 1700000500000,
+              folderId: "f2",
+              folderPath: [
+                { id: "f1", name: "Films" },
+                { id: "f2", name: "Action" },
+              ],
+              size: 3145728,
+              playerUrl: "/player/m3",
+              segmentsTotal: 6,
+            },
+            {
+              id: "m4",
+              name: "À la corbeille",
+              status: "done",
+              origin: "local",
+              createdAt: 1700000600000,
+              folderId: null,
+              folderPath: [],
+              trashedAt: 1700000700000,
+              segmentsTotal: 1,
+            },
+          ],
+          user: { username: "Rafael", role: "admin" },
+          dropboxConfigured: false,
+          libraryUpdatedAt: 1,
+        };
+        const explorerCtx = makeDashboardContext({ "/api/media?light=1": explorerPayload });
+        vm.runInNewContext(mediaUi, explorerCtx.sandbox);
+        const explorerPanel = explorerCtx.elements.get("panel-media");
+        const explorerBrowser = explorerCtx.elements.get("mediaBrowser");
+        const explorerDetail = explorerCtx.elements.get("mediaDetail");
+        const explorerList = explorerCtx.elements.get("mediaList");
+        const explorerHead = explorerCtx.elements.get("mediaListHead");
+        const explorerCrumb = explorerCtx.elements.get("mediaBreadcrumb");
+        const explorerUp = explorerCtx.elements.get("mediaUp");
+        const explorerSelBar = explorerCtx.elements.get("mediaSelBar");
+        const explorerSearch = explorerCtx.elements.get("mediaSearch");
+        explorerPanel.contains = () => true;
+        const clickExplorerAction = (dataset) => {
+          const actionEl = { dataset, closest: () => null };
+          explorerPanel.dispatch("click", {
+            target: { closest: (sel) => (sel === "[data-action]" ? actionEl : null) },
+          });
+        };
+        explorerCtx.sandbox.window.TkMedia.init();
+        await flush();
+        check(
+          explorerCrumb.innerHTML.includes("Mon espace") &&
+            explorerUp.disabled === true &&
+            explorerHead.hidden === false &&
+            explorerSelBar.hidden === false &&
+            explorerSelBar.innerHTML.includes("Sélectionne un élément") &&
+            explorerList.innerHTML.includes("Films") &&
+            explorerList.innerHTML.includes("Série") &&
+            explorerList.innerHTML.includes("Racine vidéo") &&
+            explorerList.innerHTML.includes("Corbeille") &&
+            !explorerList.innerHTML.includes("Film rangé") &&
+            !explorerList.innerHTML.includes("Sous-action") &&
+            !explorerList.innerHTML.includes("À la corbeille"),
+          "Médias : explorateur à la racine — dossiers, médias sans dossier et corbeille seulement, pas les médias des sous-dossiers"
+        );
+        clickExplorerAction({ action: "select-entry", entryKind: "folder", entryId: "f1" });
+        check(
+          explorerSelBar.hidden === false &&
+            explorerSelBar.innerHTML.includes("Films") &&
+            explorerSelBar.innerHTML.includes("Ouvrir") &&
+            explorerSelBar.innerHTML.includes("Renommer") &&
+            explorerSelBar.innerHTML.includes("Partager") &&
+            explorerSelBar.innerHTML.includes("Supprimer"),
+          "Médias : sélection d'un dossier — barre d'actions (ouvrir, renommer, partager, supprimer)"
+        );
+        clickExplorerAction({ action: "open-folder", folderId: "f1" });
+        check(
+          explorerList.innerHTML.includes("Action") &&
+            explorerList.innerHTML.includes("Film rangé") &&
+            !explorerList.innerHTML.includes("Racine vidéo") &&
+            !explorerList.innerHTML.includes("Série") &&
+            explorerCrumb.innerHTML.includes("Mon espace") &&
+            explorerCrumb.innerHTML.includes("Films") &&
+            explorerUp.disabled === false &&
+            explorerSelBar.hidden === false &&
+            explorerSelBar.innerHTML.includes("Sélectionne un élément"),
+          "Médias : ouverture d'un dossier — contenu du seul niveau courant, fil d'Ariane cliquable et bouton parent actif"
+        );
+        explorerSearch.value = "Action";
+        explorerSearch.dispatch("input");
+        check(
+          explorerList.innerHTML.includes("Action") && !explorerList.innerHTML.includes("Film rangé"),
+          "Médias : filtre limité au dossier courant (sous-dossier trouvé, média hors filtre masqué)"
+        );
+        clickExplorerAction({ action: "clear-search" });
+        const explorerEntry = { dataset: { entryKind: "item", entryId: "m2" } };
+        explorerList.dispatch("dblclick", {
+          target: { closest: (sel) => (sel === ".media-entry" ? explorerEntry : null) },
+        });
+        await flush();
+        check(
+          explorerDetail.hidden === false &&
+            explorerBrowser.hidden === true &&
+            explorerDetail.innerHTML.includes("Film rangé") &&
+            explorerDetail.innerHTML.includes("Fiche média"),
+          "Médias : double-clic sur un média — ouverture de la fiche"
+        );
+        clickExplorerAction({ action: "go-root" });
+        check(
+          explorerDetail.hidden === true &&
+            explorerBrowser.hidden === false &&
+            explorerList.innerHTML.includes("Films") &&
+            explorerList.innerHTML.includes("Racine vidéo") &&
+            explorerUp.disabled === true,
+          "Médias : retour à la racine depuis la fiche — liste et fil d'Ariane restaurés"
+        );
+        clickExplorerAction({ action: "open-folder", folderId: "f1" });
+        clickExplorerAction({ action: "open-folder", folderId: "f2" });
+        check(
+          explorerCrumb.innerHTML.includes("Action") &&
+            explorerList.innerHTML.includes("Sous-action") &&
+            !explorerList.innerHTML.includes("Film rangé"),
+          "Médias : navigation dans un sous-dossier — fil d'Ariane complet et contenu du niveau"
+        );
+        explorerUp.dispatch("click");
+        check(
+          explorerCrumb.innerHTML.includes("Films") &&
+            !explorerCrumb.innerHTML.includes("Action") &&
+            explorerList.innerHTML.includes("Film rangé"),
+          "Médias : bouton dossier parent — remonte au dossier précédent"
+        );
+        const dashboardCssText = fs.readFileSync(path.join(ROOT, "public", "style.css"), "utf8");
+        check(
+          /id="mediaUp"/.test(dashboardIndexUi) &&
+            /id="mediaSelBar"/.test(dashboardIndexUi) &&
+            /id="mediaListHead"[\s\S]*?Nom[\s\S]*?Type[\s\S]*?Taille[\s\S]*?Date[\s\S]*?Dossier/.test(dashboardIndexUi) &&
+            /draggable="\$\{isTrash \? "false" : "true"\}"/.test(mediaUi) &&
+            /data-drop-folder/.test(mediaUi) &&
+            /addEventListener\("dblclick"/.test(mediaUi) &&
+            /moveItemToFolder/.test(mediaUi) &&
+            /select-entry/.test(mediaUi) &&
+            /refreshSelectionUi/.test(mediaUi) &&
+            /\.media-list-head,\s*\.media-row\s*\{\s*grid-template-columns/.test(dashboardCssText) &&
+            /\.media-row\.is-selected/.test(dashboardCssText) &&
+            /\.media-entry\.is-dragging/.test(dashboardCssText) &&
+            /\.media-selbar-actions/.test(dashboardCssText),
+          "Médias : explorateur — colonnes (nom, type, taille, date, dossier), sélection, double-clic et glisser-déposer câblés dans HTML, JS et CSS"
         );
       }
     } finally {

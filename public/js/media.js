@@ -21,17 +21,12 @@
   const breadcrumbEl = $("mediaBreadcrumb");
   const folderShareNotice = $("mediaFolderShareNotice");
 
-  const foldersSection = $("mediaFoldersSection");
-  const foldersTitle = $("mediaFoldersTitle");
-  const foldersCount = $("mediaFoldersCount");
-  const folderGrid = $("mediaFolderGrid");
-
-  const listSection = $("mediaListSection");
-  const listTitle = $("mediaListTitle");
-  const listCount = $("mediaListCount");
+  const upBtn = $("mediaUp");
+  const listHead = $("mediaListHead");
   const listEl = $("mediaList");
   const emptyEl = $("mediaEmpty");
   const skeletonEl = $("mediaSkeleton");
+  const selBar = $("mediaSelBar");
 
   const menuEl = $("mediaMenu");
 
@@ -106,6 +101,7 @@
     dropboxConfigured: false,
     dropboxBackupIntervalMinutes: 30,
     currentFolderId: null, // null = racine, "unfiled", "trash" ou id de dossier
+    selection: null, // { kind: "folder" | "item" | "special", id }
     openItemId: null,
     playingItemId: null,
     detailTab: "info",
@@ -246,6 +242,8 @@
       '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2.5" /><path d="M7 4v16M17 4v16M3 9h4M3 15h4M17 9h4M17 15h4" /></svg>',
     chevron:
       '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 6 6 6-6 6" /></svg>',
+    close:
+      '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18" /></svg>',
     external:
       '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 5h5v5M19 5l-8 8M11 5H6a1 1 0 0 0-1 1v12a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-5" /></svg>',
   };
@@ -333,9 +331,10 @@
 
   function showSkeleton() {
     skeletonEl.hidden = false;
-    foldersSection.hidden = true;
-    listSection.hidden = true;
+    listHead.hidden = true;
+    listEl.hidden = true;
     emptyEl.hidden = true;
+    selBar.hidden = true;
   }
 
   function hashText(value) {
@@ -453,7 +452,7 @@
         showMessage(`Mise à jour impossible : ${err.message}. Nouvelle tentative automatique…`, "warning");
       } else {
         skeletonEl.hidden = true;
-        listSection.hidden = false;
+        listEl.hidden = false;
         showMessage(`Impossible de charger les médias : ${err.message}. Nouvelle tentative automatique…`);
       }
       state.libraryWaiting = true;
@@ -536,56 +535,120 @@
     renderBrowser({ instant });
   }
 
-  function currentScopeLabel() {
-    if (state.currentFolderId === "trash") return "Corbeille";
-    if (state.currentFolderId === "unfiled") return "Sans dossier";
-    if (state.currentFolderId) return folderById(state.currentFolderId)?.name || "Dossier";
-    return "Tous les médias";
+  function isRealFolderId(id) {
+    return Boolean(id) && id !== "unfiled" && id !== "trash";
   }
 
-  function folderCardHtml(folder) {
-    const subCount = state.folders.filter((entry) => entry.parentId === folder.id).length;
-    const count = countFolderItems(folder.id);
+  function explorerScope() {
+    const id = state.currentFolderId;
+    return {
+      isRoot: !id,
+      isFolder: isRealFolderId(id),
+      isTrash: id === "trash",
+      isUnfiled: id === "unfiled",
+    };
+  }
+
+  function parentFolderOf(folderId) {
+    if (!isRealFolderId(folderId)) return null;
+    return folderById(folderId)?.parentId || null;
+  }
+
+  function folderTotalSize(folderId) {
+    const ids = descendantFolderIds(folderId);
+    return state.items.reduce((total, item) => {
+      if (item.trashedAt || !item.folderId || !ids.has(item.folderId)) return total;
+      return total + (Number.isFinite(item.size) && item.size > 0 ? item.size : 0);
+    }, 0);
+  }
+
+  function canRenameItem(item) {
+    return Boolean(item) && !item.trashedAt && (item.origin === "local" || state.userRole === "admin");
+  }
+
+  function isSelected(kind, id) {
+    return Boolean(state.selection) && state.selection.kind === kind && state.selection.id === id;
+  }
+
+  // ---------- Rendu du navigateur (listes et grille) ----------
+
+  function folderRowHtml(folder) {
+    const selected = isSelected("folder", folder.id);
     const shared = Boolean(folder.shared && folder.publicFolderUrl);
+    const count = countFolderItems(folder.id);
+    const subCount = state.folders.filter((entry) => entry.parentId === folder.id).length;
+    const sizeLabel = formatSize(folderTotalSize(folder.id)) || "—";
+    const dateLabel = folder.createdAt ? formatDate(folder.createdAt) : "—";
+    const parentLabel = folderPathLabel(folder.parentId) || "Mon espace";
     return `
-      <article class="media-folder-card${shared ? " is-shared" : ""}" data-folder-id="${escapeHtml(folder.id)}">
-        <button type="button" class="media-folder-open" data-action="open-folder" data-folder-id="${escapeHtml(folder.id)}" aria-label="Ouvrir le dossier ${escapeHtml(folder.name)}">
+      <article class="media-row media-entry is-folder${selected ? " is-selected" : ""}" role="listitem" data-entry-kind="folder" data-entry-id="${escapeHtml(folder.id)}" data-folder-id="${escapeHtml(folder.id)}" data-drop-folder="${escapeHtml(folder.id)}">
+        <button type="button" class="media-row-main" data-action="select-entry" data-entry-kind="folder" data-entry-id="${escapeHtml(folder.id)}" aria-pressed="${selected}">
           <span class="media-folder-icon" aria-hidden="true">${ICON.folder}</span>
-          <span class="media-folder-body">
-            <span class="media-folder-name">${escapeHtml(folder.name)}${shared ? '<span class="media-shared-pill" title="Dossier partagé publiquement">Partagé</span>' : ""}</span>
-            <span class="media-folder-meta">${plural(count, "média")}${subCount > 0 ? ` · ${plural(subCount, "sous-dossier")}` : ""}</span>
+          <span class="media-row-text">
+            <span class="media-row-name">
+              <span class="media-row-name-text">${escapeHtml(folder.name)}</span>
+              ${shared ? '<span class="media-shared-pill" title="Dossier partagé publiquement">Partagé</span>' : ""}
+            </span>
+            <span class="media-row-sub media-row-meta-mobile">${plural(count, "média")}${subCount > 0 ? ` · ${plural(subCount, "sous-dossier")}` : ""}</span>
           </span>
         </button>
-        <button type="button" class="media-kebab media-folder-share-btn${shared ? " is-shared" : ""}" data-action="folder-share" data-folder-id="${escapeHtml(folder.id)}" aria-label="${shared ? "Gérer le partage public du dossier" : "Partager le dossier"} ${escapeHtml(folder.name)}" title="${shared ? "Gérer le partage public" : "Partager ce dossier"}">${ICON.share}</button>
-        <button type="button" class="media-kebab" data-action="folder-menu" data-folder-id="${escapeHtml(folder.id)}" aria-label="Actions du dossier ${escapeHtml(folder.name)}" title="Actions du dossier">${ICON.more}</button>
+        <span class="media-col media-col-type">Dossier</span>
+        <span class="media-col media-col-size media-cell-muted">${escapeHtml(sizeLabel)}</span>
+        <span class="media-col media-col-date media-cell-muted">${escapeHtml(dateLabel)}</span>
+        <span class="media-col media-col-folder media-cell-muted">${escapeHtml(parentLabel)}</span>
+        <span class="media-row-actions">
+          <button type="button" class="media-kebab media-open-btn" data-action="open-folder" data-folder-id="${escapeHtml(folder.id)}" title="Ouvrir le dossier" aria-label="Ouvrir le dossier ${escapeHtml(folder.name)}">${ICON.chevron}</button>
+          <button type="button" class="media-kebab" data-action="folder-menu" data-folder-id="${escapeHtml(folder.id)}" aria-label="Actions du dossier ${escapeHtml(folder.name)}" title="Actions du dossier">${ICON.more}</button>
+        </span>
       </article>`;
   }
 
-  function pseudoCardHtml(kind, label, meta, icon) {
+  function trashRowHtml(count) {
+    const selected = isSelected("special", "trash");
     return `
-      <article class="media-folder-card is-pseudo" data-folder-id="${kind}">
-        <button type="button" class="media-folder-open" data-action="open-folder" data-folder-id="${kind}">
-          <span class="media-folder-icon" aria-hidden="true">${icon}</span>
-          <span class="media-folder-body">
-            <span class="media-folder-name">${escapeHtml(label)}</span>
-            <span class="media-folder-meta">${escapeHtml(meta)}</span>
+      <article class="media-row media-entry is-folder is-special${selected ? " is-selected" : ""}" role="listitem" data-entry-kind="special" data-entry-id="trash">
+        <button type="button" class="media-row-main" data-action="select-entry" data-entry-kind="special" data-entry-id="trash" aria-pressed="${selected}">
+          <span class="media-folder-icon media-trash-icon" aria-hidden="true">${ICON.trash}</span>
+          <span class="media-row-text">
+            <span class="media-row-name"><span class="media-row-name-text">Corbeille</span></span>
+            <span class="media-row-sub media-row-meta-mobile">${plural(count, "média")}</span>
           </span>
         </button>
+        <span class="media-col media-col-type">Dossier</span>
+        <span class="media-col media-col-size media-cell-muted">—</span>
+        <span class="media-col media-col-date media-cell-muted">—</span>
+        <span class="media-col media-col-folder media-cell-muted">Mon espace</span>
+        <span class="media-row-actions">
+          <button type="button" class="media-kebab media-open-btn" data-action="open-folder" data-folder-id="trash" title="Ouvrir la corbeille" aria-label="Ouvrir la corbeille">${ICON.chevron}</button>
+        </span>
       </article>`;
   }
 
   function rowHtml(item) {
     const isTrash = Boolean(item.trashedAt);
+    const selected = isSelected("item", item.id);
     const segCount = segmentCount(item);
+    const playable = Boolean(item.playerUrl) && item.status === "done";
     const pathLabel = isTrash
-      ? `Dans la corbeille · ${formatDate(item.trashedAt)}`
+      ? "Corbeille"
       : item.folderPath?.length
         ? item.folderPath.map((folder) => folder.name).join(" › ")
         : "Sans dossier";
-    const playable = Boolean(item.playerUrl) && item.status === "done";
+    const typeLabel = item.origin === "library" ? "Archive" : "Vidéo";
+    const sizeLabel = formatSize(item.size) || "—";
+    const dateLabel = item.createdAt ? formatDate(item.createdAt) : "—";
+    const mobileMeta = [
+      typeLabel,
+      qualityLabel(item),
+      item.size ? formatSize(item.size) : null,
+      item.createdAt ? formatDate(item.createdAt) : null,
+      segCount > 0 ? plural(segCount, "segment") : null,
+    ]
+      .filter(Boolean)
+      .join(" · ");
     return `
-      <article class="media-row${isTrash ? " is-trashed" : ""}" data-id="${escapeHtml(item.id)}">
-        <button type="button" class="media-row-open" data-action="${isTrash ? "none" : "open-item"}" ${isTrash ? 'tabindex="-1" aria-disabled="true"' : ""}>
+      <article class="media-row media-entry${isTrash ? " is-trashed" : ""}${selected ? " is-selected" : ""}" role="listitem" data-entry-kind="item" data-entry-id="${escapeHtml(item.id)}" data-id="${escapeHtml(item.id)}" draggable="${isTrash ? "false" : "true"}">
+        <button type="button" class="media-row-main" data-action="select-entry" data-entry-kind="item" data-entry-id="${escapeHtml(item.id)}" aria-pressed="${selected}">
           <span class="media-thumb">
             ${
               item.coverUrl
@@ -595,22 +658,23 @@
             ${playable && !isTrash ? `<span class="media-thumb-play" aria-hidden="true">${ICON.play}</span>` : ""}
           </span>
           <span class="media-row-text">
-            <span class="media-row-name">${escapeHtml(item.name)}</span>
-            <span class="media-row-sub">${escapeHtml(pathLabel)}</span>
+            <span class="media-row-name">
+              <span class="media-row-name-text">${escapeHtml(item.name)}</span>
+              ${statusPill(item)}
+            </span>
+            <span class="media-row-sub media-row-meta-mobile">${escapeHtml(mobileMeta)}</span>
           </span>
         </button>
-        <span class="media-row-badges">
-          ${statusPill(item)}
-          <span class="media-pill">${escapeHtml(qualityLabel(item))}</span>
-          ${segCount > 0 ? `<span class="media-pill">${plural(segCount, "segment")}</span>` : ""}
-          ${item.duration ? `<span class="media-pill media-pill-duration">${escapeHtml(formatDuration(item.duration))}</span>` : ""}
-        </span>
+        <span class="media-col media-col-type">${escapeHtml(typeLabel)} <small>${escapeHtml(qualityLabel(item))}</small></span>
+        <span class="media-col media-col-size media-cell-muted">${escapeHtml(sizeLabel)}</span>
+        <span class="media-col media-col-date media-cell-muted">${escapeHtml(dateLabel)}</span>
+        <span class="media-col media-col-folder media-cell-muted">${escapeHtml(pathLabel)}</span>
         <span class="media-row-actions">
           ${
             isTrash
               ? `<button type="button" class="btn ghost btn-sm media-restore-btn" data-action="restore-item">${ICON.restore}<span>Restaurer</span></button>`
               : playable
-                ? `<button type="button" class="media-icon-btn media-share-btn" data-action="share-item" title="Copier le lien public de lecture" aria-label="Copier le lien public de lecture">${ICON.share}</button>`
+                ? `<button type="button" class="media-kebab media-share-btn" data-action="share-item" title="Copier le lien public de lecture" aria-label="Copier le lien public de lecture">${ICON.share}</button>`
                 : ""
           }
           <button type="button" class="media-kebab" data-action="item-menu" aria-label="Actions pour ${escapeHtml(item.name)}" title="Actions">${ICON.more}</button>
@@ -618,12 +682,51 @@
       </article>`;
   }
 
+  function folderCardHtml(folder) {
+    const selected = isSelected("folder", folder.id);
+    const subCount = state.folders.filter((entry) => entry.parentId === folder.id).length;
+    const count = countFolderItems(folder.id);
+    const shared = Boolean(folder.shared && folder.publicFolderUrl);
+    return `
+      <article class="media-folder-card media-entry${selected ? " is-selected" : ""}" role="listitem" data-entry-kind="folder" data-entry-id="${escapeHtml(folder.id)}" data-folder-id="${escapeHtml(folder.id)}" data-drop-folder="${escapeHtml(folder.id)}">
+        <button type="button" class="media-folder-open" data-action="select-entry" data-entry-kind="folder" data-entry-id="${escapeHtml(folder.id)}" aria-pressed="${selected}">
+          <span class="media-folder-icon" aria-hidden="true">${ICON.folder}</span>
+          <span class="media-folder-body">
+            <span class="media-folder-name">${escapeHtml(folder.name)}${shared ? '<span class="media-shared-pill" title="Dossier partagé publiquement">Partagé</span>' : ""}</span>
+            <span class="media-folder-meta">${plural(count, "média")}${subCount > 0 ? ` · ${plural(subCount, "sous-dossier")}` : ""}</span>
+          </span>
+        </button>
+        <span class="media-folder-card-actions">
+          <button type="button" class="media-kebab media-open-btn" data-action="open-folder" data-folder-id="${escapeHtml(folder.id)}" title="Ouvrir le dossier" aria-label="Ouvrir le dossier ${escapeHtml(folder.name)}">${ICON.chevron}</button>
+          <button type="button" class="media-kebab" data-action="folder-menu" data-folder-id="${escapeHtml(folder.id)}" aria-label="Actions du dossier ${escapeHtml(folder.name)}" title="Actions du dossier">${ICON.more}</button>
+        </span>
+      </article>`;
+  }
+
+  function trashCardHtml(count) {
+    const selected = isSelected("special", "trash");
+    return `
+      <article class="media-folder-card media-entry is-pseudo${selected ? " is-selected" : ""}" role="listitem" data-entry-kind="special" data-entry-id="trash">
+        <button type="button" class="media-folder-open" data-action="select-entry" data-entry-kind="special" data-entry-id="trash" aria-pressed="${selected}">
+          <span class="media-folder-icon" aria-hidden="true">${ICON.trash}</span>
+          <span class="media-folder-body">
+            <span class="media-folder-name">Corbeille</span>
+            <span class="media-folder-meta">${plural(count, "média")}</span>
+          </span>
+        </button>
+        <span class="media-folder-card-actions">
+          <button type="button" class="media-kebab media-open-btn" data-action="open-folder" data-folder-id="trash" title="Ouvrir la corbeille" aria-label="Ouvrir la corbeille">${ICON.chevron}</button>
+        </span>
+      </article>`;
+  }
+
   function gridCardHtml(item) {
     const isTrash = Boolean(item.trashedAt);
+    const selected = isSelected("item", item.id);
     const segCount = segmentCount(item);
     const playable = Boolean(item.playerUrl) && item.status === "done";
     return `
-      <article class="media-card${isTrash ? " is-trashed" : ""}" data-id="${escapeHtml(item.id)}">
+      <article class="media-card media-entry${isTrash ? " is-trashed" : ""}${selected ? " is-selected" : ""}" role="listitem" data-entry-kind="item" data-entry-id="${escapeHtml(item.id)}" data-id="${escapeHtml(item.id)}" draggable="${isTrash ? "false" : "true"}">
         <div class="media-card-cover">
           ${
             item.coverUrl
@@ -634,12 +737,13 @@
           <button type="button" class="media-kebab media-card-kebab" data-action="item-menu" aria-label="Actions pour ${escapeHtml(item.name)}" title="Actions">${ICON.more}</button>
           ${playable && !isTrash ? `<span class="media-card-play" aria-hidden="true">${ICON.play}</span>` : ""}
         </div>
-        <button type="button" class="media-card-body" data-action="${isTrash ? "none" : "open-item"}" ${isTrash ? 'tabindex="-1" aria-disabled="true"' : ""}>
+        <button type="button" class="media-card-body" data-action="select-entry" data-entry-kind="item" data-entry-id="${escapeHtml(item.id)}" aria-pressed="${selected}">
           <span class="media-card-name">${escapeHtml(item.name)}</span>
           <span class="media-card-meta">
             <span class="media-pill">${escapeHtml(qualityLabel(item))}</span>
             ${segCount > 0 ? `<span class="media-pill">${plural(segCount, "segment")}</span>` : ""}
             ${item.duration ? `<span class="media-pill">${escapeHtml(formatDuration(item.duration))}</span>` : ""}
+            ${item.size ? `<span class="media-pill">${escapeHtml(formatSize(item.size))}</span>` : ""}
           </span>
         </button>
         ${
@@ -651,39 +755,45 @@
   }
 
   function renderBreadcrumb() {
-    if (!state.currentFolderId) {
-      breadcrumbEl.hidden = true;
-      breadcrumbEl.innerHTML = "";
-      return;
-    }
-    breadcrumbEl.hidden = false;
-    const parts = [
-      '<button type="button" class="media-crumb" data-action="go-root">Mon espace</button>',
-    ];
-    if (state.currentFolderId === "unfiled") {
-      parts.push(`<span class="media-crumb-sep" aria-hidden="true">›</span><span class="media-crumb-current">Sans dossier</span>`);
-    } else if (state.currentFolderId === "trash") {
-      parts.push(`<span class="media-crumb-sep" aria-hidden="true">›</span><span class="media-crumb-current">Corbeille</span>`);
+    const id = state.currentFolderId;
+    const sep = '<span class="media-crumb-sep" aria-hidden="true">›</span>';
+    const parts = [];
+    if (!id) {
+      parts.push('<span class="media-crumb-current">Mon espace</span>');
     } else {
+      parts.push(
+        '<button type="button" class="media-crumb" data-action="go-root" data-drop-folder="__root__" title="Revenir à tous les dossiers">Mon espace</button>'
+      );
+    }
+    if (id === "unfiled") {
+      parts.push(`${sep}<span class="media-crumb-current">Sans dossier</span>`);
+    } else if (id === "trash") {
+      parts.push(`${sep}<span class="media-crumb-current">Corbeille</span>`);
+    } else if (id) {
       const chain = [];
       const seen = new Set();
-      let current = folderById(state.currentFolderId);
+      let current = folderById(id);
       while (current && !seen.has(current.id)) {
         seen.add(current.id);
         chain.unshift(current);
         current = current.parentId ? folderById(current.parentId) : null;
       }
       for (const folder of chain) {
-        const isLast = folder.id === state.currentFolderId;
+        const isLast = folder.id === id;
         parts.push(
-          `<span class="media-crumb-sep" aria-hidden="true">›</span>` +
-            (isLast
+          `${sep}${
+            isLast
               ? `<span class="media-crumb-current">${escapeHtml(folder.name)}</span>`
-              : `<button type="button" class="media-crumb" data-action="go-folder" data-folder-id="${escapeHtml(folder.id)}">${escapeHtml(folder.name)}</button>`)
+              : `<button type="button" class="media-crumb" data-action="go-folder" data-folder-id="${escapeHtml(folder.id)}" data-drop-folder="${escapeHtml(folder.id)}">${escapeHtml(folder.name)}</button>`
+          }`
         );
       }
     }
+    breadcrumbEl.hidden = false;
     breadcrumbEl.innerHTML = parts.join("");
+    const canGoUp = Boolean(id);
+    upBtn.disabled = !canGoUp;
+    upBtn.setAttribute("aria-disabled", String(!canGoUp));
   }
 
   function renderFolderShareNotice(isFolder) {
@@ -706,135 +816,173 @@
       </span>`;
   }
 
+  function sortFolderEntries(entries) {
+    const byName = (a, b) =>
+      String(a.folder.name || "").localeCompare(String(b.folder.name || ""), "fr", {
+        sensitivity: "base",
+        numeric: true,
+      });
+    const sorted = [...entries];
+    switch (state.sort) {
+      case "oldest":
+        sorted.sort((a, b) => (a.folder.createdAt || 0) - (b.folder.createdAt || 0));
+        break;
+      case "name-desc":
+        sorted.sort((a, b) => byName(b, a));
+        break;
+      case "recent":
+        sorted.sort((a, b) => (b.folder.createdAt || 0) - (a.folder.createdAt || 0));
+        break;
+      case "name-asc":
+      case "size-desc":
+      case "duration-desc":
+      default:
+        sorted.sort(byName);
+        break;
+    }
+    return sorted;
+  }
+
+  function entryMatchesQuery(entry, query) {
+    if (!query) return true;
+    if (entry.kind === "folder") return normalize(entry.folder.name).includes(query);
+    if (entry.kind === "item") {
+      const item = entry.item;
+      const haystack = [
+        item.name,
+        item.description,
+        qualityLabel(item),
+        ...(item.folderPath || []).map((folder) => folder.name),
+      ]
+        .map(normalize)
+        .join(" ");
+      return haystack.includes(query);
+    }
+    if (entry.kind === "special") return normalize("Corbeille").includes(query);
+    return true;
+  }
+
+  // Un seul niveau à la fois, comme un explorateur : dossiers du dossier
+  // courant, puis médias rangés ici (ou sans dossier à la racine), puis la
+  // corbeille à la racine.
+  function buildEntries(query) {
+    const { isRoot, isTrash, isUnfiled } = explorerScope();
+    let folderEntries = [];
+    let items = [];
+    let trashEntry = null;
+    if (isTrash) {
+      items = state.items.filter((item) => item.trashedAt);
+    } else if (isUnfiled) {
+      items = state.items.filter((item) => !item.trashedAt && !item.folderId);
+    } else {
+      const parentId = isRoot ? null : state.currentFolderId;
+      folderEntries = state.folders
+        .filter((folder) => (folder.parentId || null) === parentId)
+        .map((folder) => ({ kind: "folder", id: folder.id, folder }));
+      items = state.items.filter(
+        (item) => !item.trashedAt && (item.folderId || null) === parentId
+      );
+      if (isRoot) {
+        const trashCount = state.items.filter((item) => item.trashedAt).length;
+        if (trashCount > 0) trashEntry = { kind: "special", id: "trash", count: trashCount };
+      }
+    }
+    const entries = [
+      ...sortFolderEntries(folderEntries),
+      ...sortItems(items).map((item) => ({ kind: "item", id: item.id, item })),
+    ];
+    if (trashEntry) entries.push(trashEntry);
+    return entries.filter((entry) => entryMatchesQuery(entry, query));
+  }
+
   function renderBrowser({ instant = false } = {}) {
     browser.hidden = false;
     detail.hidden = true;
     skeletonEl.hidden = true;
-    listSection.hidden = false;
+    listEl.hidden = false;
     updateToolbar();
     updateWorkspace();
     renderBreadcrumb();
 
+    const scope = explorerScope();
     const query = normalize(state.search);
-    const isRoot = !state.currentFolderId;
-    const isFolder = Boolean(state.currentFolderId) && !["unfiled", "trash"].includes(state.currentFolderId);
-    const isTrash = state.currentFolderId === "trash";
-    const isUnfiled = state.currentFolderId === "unfiled";
-    renderFolderShareNotice(isFolder);
+    const entries = buildEntries(query);
 
-    // Dossiers visibles selon la vue et la recherche.
-    let foldersToShow = [];
-    if (isRoot) {
-      const candidates = query
-        ? state.folders
-        : state.folders.filter((folder) => !folder.parentId);
-      foldersToShow = sortedFolders(
-        query ? candidates.filter((folder) => normalize(folder.name).includes(query)) : candidates
-      );
-    } else if (isFolder) {
-      const children = state.folders.filter((folder) => folder.parentId === state.currentFolderId);
-      foldersToShow = sortedFolders(
-        query ? children.filter((folder) => normalize(folder.name).includes(query)) : children
-      );
-    }
-
-    const cards = foldersToShow.map(folderCardHtml);
-    const activeItems = state.items.filter((item) => !item.trashedAt);
-    if (isRoot) {
-      const unfiledCount = activeItems.filter((item) => !item.folderId).length;
-      const trashCount = state.items.filter((item) => item.trashedAt).length;
-      if (unfiledCount > 0 && (!query || normalize("Sans dossier").includes(query))) {
-        cards.push(pseudoCardHtml("unfiled", "Sans dossier", plural(unfiledCount, "média"), ICON.inbox));
-      }
-      if (trashCount > 0 && (!query || normalize("Corbeille").includes(query))) {
-        cards.push(pseudoCardHtml("trash", "Corbeille", plural(trashCount, "média"), ICON.trash));
+    // La sélection disparaît si l'élément n'est plus dans la liste affichée
+    // (déplacé, supprimé, filtré ou dossier quitté).
+    if (state.selection) {
+      const key = `${state.selection.kind}:${state.selection.id}`;
+      if (!entries.some((entry) => `${entry.kind}:${entry.id}` === key)) {
+        state.selection = null;
       }
     }
 
-    foldersSection.hidden = cards.length === 0;
-    foldersTitle.textContent = isRoot ? (query ? "Dossiers trouvés" : "Dossiers") : "Sous-dossiers";
-    foldersCount.textContent = cards.length > 0 ? plural(foldersToShow.length, "dossier") : "";
-    if (isRoot && cards.length === 0) {
-      folderGrid.innerHTML = "";
-    } else {
-      folderGrid.innerHTML = cards.join("");
-    }
-
-    // Médias visibles.
-    let items = state.items;
-    if (isTrash) {
-      items = items.filter((item) => item.trashedAt);
-    } else if (isUnfiled) {
-      items = items.filter((item) => !item.trashedAt && !item.folderId);
-    } else if (isFolder) {
-      items = items.filter((item) => !item.trashedAt && item.folderId === state.currentFolderId);
-    } else {
-      items = items.filter((item) => !item.trashedAt);
-    }
-    if (query) {
-      items = items.filter((item) => {
-        const haystack = [
-          item.name,
-          item.description,
-          qualityLabel(item),
-          ...(item.folderPath || []).map((folder) => folder.name),
-        ]
-          .map(normalize)
-          .join(" ");
-        return haystack.includes(query);
-      });
-    }
-
-    const sorted = sortItems(items);
-    const titleBase = isTrash
-      ? "Corbeille"
-      : isUnfiled
-        ? "Sans dossier"
-        : isFolder
-          ? folderById(state.currentFolderId)?.name || "Dossier"
-          : "Tous les médias";
-    listTitle.textContent = query ? `Résultats${isRoot ? "" : ` · ${titleBase}`}` : titleBase;
-    listCount.textContent = sorted.length > 0 ? plural(sorted.length, "média") : "";
-
+    renderFolderShareNotice(scope.isFolder);
+    const isListView = state.view === "list";
+    listHead.hidden = !isListView || entries.length === 0;
     listEl.dataset.view = state.view;
-    paintList(
-      sorted.map((item) => (state.view === "grid" ? gridCardHtml(item) : rowHtml(item))),
-      { instant }
-    );
-    if (sorted.length > 0) {
+    newFolderBtn.hidden = scope.isTrash || scope.isUnfiled;
+    newFolderBtn.disabled = scope.isTrash || scope.isUnfiled;
+
+    const dropFolder = scope.isTrash || scope.isUnfiled
+      ? null
+      : scope.isRoot
+        ? "__root__"
+        : state.currentFolderId;
+    for (const zone of [listEl, emptyEl]) {
+      if (dropFolder) zone.dataset.dropFolder = dropFolder;
+      else delete zone.dataset.dropFolder;
+      zone.classList.toggle("is-drop-zone", Boolean(dropFolder));
+    }
+
+    const rows = entries.map((entry) => {
+      if (entry.kind === "folder") {
+        return state.view === "grid" ? folderCardHtml(entry.folder) : folderRowHtml(entry.folder);
+      }
+      if (entry.kind === "special") {
+        return state.view === "grid" ? trashCardHtml(entry.count) : trashRowHtml(entry.count);
+      }
+      return state.view === "grid" ? gridCardHtml(entry.item) : rowHtml(entry.item);
+    });
+    paintList(rows, { instant });
+
+    if (entries.length === 0) {
+      renderEmpty({ ...scope, query });
+    } else {
       emptyEl.hidden = true;
       emptyEl.innerHTML = "";
-    } else {
-      renderEmpty({ isRoot, isFolder, isTrash, isUnfiled, query });
     }
+    renderSelectionBar();
   }
 
   function renderEmpty({ isRoot, isFolder, isTrash, isUnfiled, query }) {
-    let title = "Aucun média pour le moment";
-    let text = "Envoie une vidéo depuis l'onglet Convertir : elle apparaîtra ici, prête à ranger.";
-    let action = '<a class="btn primary btn-sm" href="#convert">Convertir une vidéo</a>';
+    let title = "Ton espace est vide";
+    let text = "Envoie une vidéo depuis l'onglet Convertir ou crée un dossier pour ranger tes médias.";
+    let action =
+      '<a class="btn primary btn-sm" href="#convert">Convertir une vidéo</a>' +
+      '<button type="button" class="btn ghost btn-sm" data-action="new-folder">Nouveau dossier</button>';
     if (query) {
-      title = "Aucun résultat";
-      text = `Aucun média ne correspond à « ${state.search.trim()} ».`;
-      action = '<button type="button" class="btn ghost btn-sm" data-action="clear-search">Effacer la recherche</button>';
+      title = "Aucun résultat dans ce dossier";
+      text = `Aucun élément ne correspond à « ${state.search.trim()} ».`;
+      action = '<button type="button" class="btn ghost btn-sm" data-action="clear-search">Effacer le filtre</button>';
     } else if (isTrash) {
-      title = "Corbeille vide";
-      text = "Les médias mis à la corbeille apparaîtront ici.";
+      title = "La corbeille est vide";
+      text = "Les médias supprimés depuis la liste apparaîtront ici, prêts à être restaurés.";
       action = "";
     } else if (isFolder) {
       title = "Ce dossier est vide";
-      text = "Ouvre le menu « … » d'un média puis « Déplacer vers… » pour le ranger ici.";
-      action = '<button type="button" class="btn ghost btn-sm" data-action="go-root">Voir tous les médias</button>';
+      text = "Dépose un média ici ou utilise « Déplacer vers… » depuis la liste pour le ranger dans ce dossier.";
+      action = '<button type="button" class="btn ghost btn-sm" data-action="go-root">Retour à Mon espace</button>';
     } else if (isUnfiled) {
       title = "Aucun média sans dossier";
       text = "Tous tes médias sont rangés dans un dossier.";
-      action = '<button type="button" class="btn ghost btn-sm" data-action="go-root">Voir tous les médias</button>';
+      action = '<button type="button" class="btn ghost btn-sm" data-action="go-root">Retour à Mon espace</button>';
     } else if (!isRoot) {
       title = "Aucun média";
     }
     emptyEl.hidden = false;
     emptyEl.innerHTML = `
-      <span class="media-empty-icon" aria-hidden="true">${ICON.film}</span>
+      <span class="media-empty-icon" aria-hidden="true">${isTrash ? ICON.trash : isRoot ? ICON.folderOpen : ICON.film}</span>
       <p class="media-empty-title">${escapeHtml(title)}</p>
       <p class="muted">${escapeHtml(text)}</p>
       ${action ? `<div class="media-empty-action">${action}</div>` : ""}
@@ -870,6 +1018,172 @@
         break;
     }
     return sorted;
+  }
+
+  // ---------- Sélection et barre d'actions ----------
+
+  function resolveSelection() {
+    const selection = state.selection;
+    if (!selection) return null;
+    if (selection.kind === "folder") {
+      const folder = folderById(selection.id);
+      return folder ? { kind: "folder", id: folder.id, folder } : null;
+    }
+    if (selection.kind === "item") {
+      const item = itemById(selection.id);
+      return item ? { kind: "item", id: item.id, item } : null;
+    }
+    if (selection.kind === "special" && selection.id === "trash") {
+      return { kind: "special", id: "trash" };
+    }
+    return null;
+  }
+
+  function renderSelectionBar() {
+    const selection = resolveSelection();
+    if (!selection) {
+      selBar.hidden = false;
+      selBar.classList.remove("is-active");
+      selBar.innerHTML = `
+        <span class="media-selbar-hint">
+          ${ICON.info}
+          <span>Sélectionne un élément pour le renommer, le déplacer ou le supprimer. Double-clique pour l'ouvrir, ou glisse un média sur un dossier pour le ranger.</span>
+        </span>`;
+      return;
+    }
+    selBar.hidden = false;
+    selBar.classList.add("is-active");
+    const closeBtn = `<button type="button" class="media-kebab media-selbar-close" data-action="clear-selection" title="Fermer la sélection" aria-label="Annuler la sélection">${ICON.close}</button>`;
+
+    if (selection.kind === "folder") {
+      const folder = selection.folder;
+      const shared = Boolean(folder.shared && folder.publicFolderUrl);
+      selBar.innerHTML = `
+        <span class="media-selbar-info">
+          <span class="media-selbar-icon" aria-hidden="true">${ICON.folder}</span>
+          <span class="media-selbar-text">
+            <strong>${escapeHtml(folder.name)}</strong>
+            <small>Dossier · ${plural(countFolderItems(folder.id), "média")}</small>
+          </span>
+        </span>
+        <span class="media-selbar-actions">
+          <button type="button" class="btn primary btn-sm" data-action="open-folder" data-folder-id="${escapeHtml(folder.id)}">${ICON.folderOpen}<span>Ouvrir</span></button>
+          <button type="button" class="btn ghost btn-sm" data-action="sel-rename-folder">${ICON.pencil}<span>Renommer</span></button>
+          <button type="button" class="btn ghost btn-sm" data-action="folder-share" data-folder-id="${escapeHtml(folder.id)}">${ICON.share}<span>${shared ? "Partage" : "Partager"}</span></button>
+          <button type="button" class="btn ghost btn-sm is-danger-text" data-action="sel-delete-folder">${ICON.trash}<span>Supprimer</span></button>
+          ${closeBtn}
+        </span>`;
+      return;
+    }
+
+    if (selection.kind === "special") {
+      selBar.innerHTML = `
+        <span class="media-selbar-info">
+          <span class="media-selbar-icon" aria-hidden="true">${ICON.trash}</span>
+          <span class="media-selbar-text">
+            <strong>Corbeille</strong>
+            <small>${plural(state.items.filter((item) => item.trashedAt).length, "média")}</small>
+          </span>
+        </span>
+        <span class="media-selbar-actions">
+          <button type="button" class="btn primary btn-sm" data-action="open-folder" data-folder-id="trash">${ICON.folderOpen}<span>Ouvrir</span></button>
+          ${closeBtn}
+        </span>`;
+      return;
+    }
+
+    const item = selection.item;
+    const cover = item.coverUrl
+      ? `<img src="${escapeHtml(item.coverUrl)}" alt="" />`
+      : ICON.film;
+    const meta = [
+      qualityLabel(item),
+      formatSize(item.size),
+      item.createdAt ? formatDate(item.createdAt) : null,
+    ]
+      .filter(Boolean)
+      .join(" · ");
+    if (item.trashedAt) {
+      selBar.innerHTML = `
+        <span class="media-selbar-info">
+          <span class="media-selbar-icon media-selbar-thumb" aria-hidden="true">${cover}</span>
+          <span class="media-selbar-text">
+            <strong>${escapeHtml(item.name)}</strong>
+            <small>Dans la corbeille · ${escapeHtml(formatDate(item.trashedAt))}</small>
+          </span>
+        </span>
+        <span class="media-selbar-actions">
+          <button type="button" class="btn secondary btn-sm" data-action="sel-restore-item">${ICON.restore}<span>Restaurer</span></button>
+          <button type="button" class="btn ghost btn-sm is-danger-text" data-action="sel-delete-item" ${item.status === "processing" ? "disabled" : ""}>${ICON.trash}<span>Supprimer définitivement</span></button>
+          ${closeBtn}
+        </span>`;
+      return;
+    }
+
+    const playable = Boolean(item.playerUrl) && item.status === "done";
+    selBar.innerHTML = `
+      <span class="media-selbar-info">
+        <span class="media-selbar-icon media-selbar-thumb" aria-hidden="true">${cover}</span>
+        <span class="media-selbar-text">
+          <strong>${escapeHtml(item.name)}</strong>
+          <small>${escapeHtml(meta || "Média")}</small>
+        </span>
+      </span>
+      <span class="media-selbar-actions">
+        <button type="button" class="btn primary btn-sm" data-action="sel-open-item"><span>Ouvrir la fiche</span></button>
+        ${playable ? `<button type="button" class="btn secondary btn-sm" data-action="sel-play-item">${ICON.play}<span>Lire</span></button>` : ""}
+        ${canRenameItem(item) ? `<button type="button" class="btn ghost btn-sm" data-action="sel-rename-item">${ICON.pencil}<span>Renommer</span></button>` : ""}
+        <button type="button" class="btn ghost btn-sm" data-action="sel-move-item">${ICON.move}<span>Déplacer</span></button>
+        <button type="button" class="btn ghost btn-sm is-danger-text" data-action="sel-delete-item" ${item.status === "processing" ? 'disabled title="Conversion en cours : attends la fin avant de supprimer"' : ""}>${ICON.trash}<span>Supprimer</span></button>
+        ${closeBtn}
+      </span>`;
+  }
+
+  function refreshSelectionUi() {
+    if (listEl.querySelectorAll) {
+      for (const entry of listEl.querySelectorAll(".media-entry")) {
+        const selected = isSelected(entry.dataset.entryKind, entry.dataset.entryId);
+        entry.classList.toggle("is-selected", selected);
+        const button = entry.querySelector?.(".media-row-main, .media-card-body, .media-folder-open");
+        if (button) button.setAttribute("aria-pressed", String(selected));
+      }
+    }
+    renderSelectionBar();
+  }
+
+  function clearSelection() {
+    if (!state.selection) return;
+    state.selection = null;
+    refreshSelectionUi();
+  }
+
+  async function moveItemToFolder(item, folderId) {
+    if (!item || item.trashedAt) return false;
+    const target = folderId || null;
+    const current = item.folderId || null;
+    if (current === target) return false;
+    try {
+      const response = await fetch(`/api/media/${encodeURIComponent(item.id)}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ folderId: target }),
+      });
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(payload.error || `Erreur HTTP ${response.status}`);
+      state.selection = null;
+      await load({ silent: true });
+      const destination = target ? folderById(target) : null;
+      toast(
+        destination
+          ? `« ${item.name} » déplacé dans « ${destination.name} ».`
+          : `« ${item.name} » déplacé vers « Sans dossier ».`,
+        "ok"
+      );
+      return true;
+    } catch (err) {
+      toast(`Déplacement impossible : ${err.message}`, "error");
+      return false;
+    }
   }
 
   // ---------- Fiche média ----------
@@ -1122,18 +1436,37 @@
     state.currentFolderId = null;
     state.openItemId = null;
     state.playingItemId = null;
+    state.selection = null;
     state.search = "";
     searchInput.value = "";
     render();
+    window.scrollTo({ top: 0, behavior: "auto" });
   }
 
   function navigateFolder(folderId) {
+    if (!folderId) {
+      navigateRoot();
+      return;
+    }
     state.currentFolderId = folderId;
     state.openItemId = null;
     state.playingItemId = null;
+    state.selection = null;
     state.search = "";
     searchInput.value = "";
     render();
+    window.scrollTo({ top: 0, behavior: "auto" });
+  }
+
+  function goUp() {
+    if (!state.currentFolderId) return;
+    if (!isRealFolderId(state.currentFolderId)) {
+      navigateRoot();
+      return;
+    }
+    const parentId = folderById(state.currentFolderId)?.parentId || null;
+    if (parentId) navigateFolder(parentId);
+    else navigateRoot();
   }
 
   async function ensureSegments(item) {
@@ -1544,7 +1877,17 @@
   });
 
   document.addEventListener("keydown", (event) => {
-    if (event.key === "Escape") closeMenu();
+    if (event.key !== "Escape") return;
+    closeMenu();
+    const dialogOpen = [
+      nameDialog,
+      moveDialog,
+      deleteFolderDialog,
+      deleteItemDialog,
+      coverDialog,
+      folderShareDialog,
+    ].some((dialog) => dialog?.open);
+    if (!dialogOpen && state.selection && !state.openItemId) clearSelection();
   });
 
   window.addEventListener("resize", closeMenu);
@@ -1664,7 +2007,7 @@
         onClick: () => copyM3u8(item),
       });
     }
-    if (!item.trashedAt && item.origin === "local") {
+    if (canRenameItem(item)) {
       entries.push({
         label: "Renommer",
         icon: ICON.pencil,
@@ -2267,6 +2610,78 @@
       actionEl.closest("[data-folder-id]")?.dataset.folderId ||
       null;
 
+    if (action === "select-entry") {
+      const kind = actionEl.dataset.entryKind;
+      const entryId = actionEl.dataset.entryId;
+      if (!entryId || !["folder", "item", "special"].includes(kind)) return;
+      state.selection = { kind, id: entryId };
+      refreshSelectionUi();
+      return;
+    }
+    if (action === "clear-selection") {
+      clearSelection();
+      return;
+    }
+    if (action === "new-folder") {
+      startNewFolder();
+      return;
+    }
+    const selection = resolveSelection();
+    if (action === "sel-rename-folder") {
+      const folder = selection?.kind === "folder" ? selection.folder : folderById(folderId);
+      if (!folder) return;
+      openNameDialog({
+        mode: "folder-rename",
+        folderId: folder.id,
+        title: "Renommer le dossier",
+        label: "Nom du dossier",
+        value: folder.name,
+        submitLabel: "Enregistrer",
+      });
+      return;
+    }
+    if (action === "sel-delete-folder") {
+      const folder = selection?.kind === "folder" ? selection.folder : folderById(folderId);
+      if (folder) openDeleteFolderDialog(folder);
+      return;
+    }
+    if (action === "sel-open-item") {
+      if (selection?.kind === "item") openDetail(selection.item.id);
+      return;
+    }
+    if (action === "sel-play-item") {
+      if (selection?.kind === "item") playItem(selection.item);
+      return;
+    }
+    if (action === "sel-rename-item") {
+      const item = selection?.kind === "item" ? selection.item : null;
+      if (!item || !canRenameItem(item)) return;
+      openNameDialog({
+        mode: "item-rename",
+        itemId: item.id,
+        title: "Renommer le média",
+        label: "Titre",
+        value: item.name,
+        submitLabel: "Enregistrer",
+      });
+      return;
+    }
+    if (action === "sel-move-item") {
+      if (selection?.kind === "item") openMoveDialog(selection.item);
+      return;
+    }
+    if (action === "sel-delete-item") {
+      if (selection?.kind === "item") openDeleteItemDialog(selection.item);
+      return;
+    }
+    if (action === "sel-restore-item") {
+      if (selection?.kind === "item") {
+        state.selection = null;
+        restoreItem(selection.item);
+      }
+      return;
+    }
+
     if (action === "go-root" || action === "clear-search") {
       if (action === "clear-search") {
         state.search = "";
@@ -2382,12 +2797,8 @@
     render();
   });
 
-  newFolderBtn.addEventListener("click", () => {
-    const inFolder =
-      state.currentFolderId &&
-      !["unfiled", "trash"].includes(state.currentFolderId)
-        ? state.currentFolderId
-        : null;
+  function startNewFolder() {
+    const inFolder = isRealFolderId(state.currentFolderId) ? state.currentFolderId : null;
     openNameDialog({
       mode: "folder-create",
       parentId: inFolder,
@@ -2396,6 +2807,107 @@
       placeholder: inFolder ? `Dans « ${folderById(inFolder)?.name || ""} »` : "Ex. Film, Série, Projets…",
       submitLabel: "Créer le dossier",
     });
+  }
+
+  newFolderBtn.addEventListener("click", startNewFolder);
+  upBtn.addEventListener("click", goUp);
+
+  // Double-clic dans la liste (ou la grille) : ouvre le dossier ou la fiche.
+  listEl.addEventListener("dblclick", (event) => {
+    const entry = event.target?.closest?.(".media-entry");
+    if (!entry) return;
+    const kind = entry.dataset.entryKind;
+    const entryId = entry.dataset.entryId;
+    if (kind === "folder") {
+      if (entryId) navigateFolder(entryId);
+      return;
+    }
+    if (kind === "special") {
+      navigateFolder("trash");
+      return;
+    }
+    if (kind === "item") {
+      const item = itemById(entryId);
+      if (item && !item.trashedAt) openDetail(item.id);
+    }
+  });
+
+  // Glisser-déposer : un média se dépose sur un dossier, dans le fil
+  // d'Ariane (dossier parent) ou dans la zone de la liste courante.
+  let draggedItemId = null;
+  let draggedEl = null;
+  let dropTargetEl = null;
+
+  function clearDropTarget() {
+    if (dropTargetEl) dropTargetEl.classList.remove("is-drop-target");
+    dropTargetEl = null;
+  }
+
+  function dropTargetFrom(target) {
+    return target?.closest?.("[data-drop-folder]") || null;
+  }
+
+  panel.addEventListener("dragstart", (event) => {
+    const entry = event.target?.closest?.(".media-entry[data-entry-kind='item']");
+    const item = entry ? itemById(entry.dataset.entryId) : null;
+    if (!entry || !item || item.trashedAt) {
+      event.preventDefault?.();
+      return;
+    }
+    draggedItemId = item.id;
+    draggedEl = entry;
+    entry.classList.add("is-dragging");
+    if (event.dataTransfer) {
+      event.dataTransfer.effectAllowed = "move";
+      event.dataTransfer.setData("text/plain", item.id);
+      try {
+        event.dataTransfer.setData("application/x-tkcdn-media", item.id);
+      } catch {
+        // type personnalisé refusé par certains navigateurs
+      }
+    }
+  });
+
+  panel.addEventListener("dragend", () => {
+    if (draggedEl) draggedEl.classList.remove("is-dragging");
+    draggedEl = null;
+    draggedItemId = null;
+    clearDropTarget();
+  });
+
+  panel.addEventListener("dragover", (event) => {
+    if (!draggedItemId) return;
+    const target = dropTargetFrom(event.target);
+    if (!target) return;
+    event.preventDefault();
+    if (event.dataTransfer) event.dataTransfer.dropEffect = "move";
+    if (dropTargetEl !== target) {
+      clearDropTarget();
+      dropTargetEl = target;
+      dropTargetEl.classList.add("is-drop-target");
+    }
+  });
+
+  panel.addEventListener("dragleave", (event) => {
+    if (!dropTargetEl) return;
+    if (event.target === dropTargetEl && !dropTargetEl.contains?.(event.relatedTarget)) {
+      clearDropTarget();
+    }
+  });
+
+  panel.addEventListener("drop", (event) => {
+    if (!draggedItemId) return;
+    const target = dropTargetFrom(event.target);
+    if (!target) return;
+    event.preventDefault();
+    const itemId = draggedItemId;
+    const rawFolder = target.dataset.dropFolder;
+    const folderId = rawFolder === "__root__" ? null : rawFolder || null;
+    if (draggedEl) draggedEl.classList.remove("is-dragging");
+    draggedEl = null;
+    draggedItemId = null;
+    clearDropTarget();
+    moveItemToFolder(itemById(itemId), folderId);
   });
 
   function setView(view) {
