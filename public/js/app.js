@@ -921,6 +921,7 @@ function renderJob(job) {
     }
     const total = job.segmentsTotal || job.segmentsEstimated;
     if (total) parts.push(`segments ${job.segmentsGenerated ?? 0}/${total}`);
+    else if (Number(job.segmentsGenerated) > 0) parts.push(`segments ${job.segmentsGenerated}`);
     if (Number.isFinite(job.etaSeconds)) parts.push(`reste ~${formatDuration(job.etaSeconds) || "0 s"}`);
     progressDetail.textContent = parts.join(" · ");
     if (percent != null) setProgress(percent);

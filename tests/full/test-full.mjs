@@ -14,10 +14,14 @@ import { extractSegment } from "../../lib/png.js";
 import { parseEnvContent } from "../../lib/env.js";
 import { validateWorkerPlaylist } from "../../lib/workers.js";
 import {
+  LOW_CPU_MAX_OUTPUT_EDGE,
+  MAX_OUTPUT_EDGE,
   detectFfmpegLimits,
   ffmpegResourceSummary,
   ffmpegThreadCount,
   hlsEncodeArgs,
+  hlsEncodeProfile,
+  mp4DurationStateFromHeader,
 } from "../../lib/ffmpeg.js";
 import { WORKER_PACKAGE_FILES, computeInstalledWorkerVersion } from "../../lib/worker-package.js";
 import { verifyWorkerPackage } from "../../lib/worker-update.js";
@@ -5027,6 +5031,41 @@ try {
     remoteBigFf.status === 0 && remoteBigBytes.length > 700 * 1024,
     "Vidéo de test « gros lien » (plusieurs morceaux Range) générée"
   );
+  // MP4 fragmenté à moov vide (duration 0, sans mehd) : sur un flux, FFmpeg
+  // n'annonce que la durée du premier fragment (2 s pour 20 s de vidéo), comme
+  // la source 4K de 1 h 50 qui annonçait 10,43 s.
+  const remoteFragPath = path.join(FULL_DIR, "sample-fragmented.mp4");
+  const remoteFragFf = spawnSync(
+    FFMPEG,
+    [
+      "-y", "-v", "error",
+      "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=24:duration=20",
+      "-c:v", "libx264", "-preset", "ultrafast", "-crf", "20", "-g", "48", "-pix_fmt", "yuv420p",
+      "-movflags", "frag_keyframe+empty_moov+default_base_moof",
+      remoteFragPath,
+    ],
+    { encoding: "utf8" }
+  );
+  const remoteFragBytes = fs.existsSync(remoteFragPath)
+    ? fs.readFileSync(remoteFragPath)
+    : Buffer.alloc(0);
+  const fragPipeProbe = Buffer.from(
+    spawnSync(FFMPEG, ["-hide_banner", "-nostdin", "-i", "pipe:0", "-t", "1", "-f", "null", "-"], {
+      input: remoteFragBytes,
+      encoding: "utf8",
+      timeout: 30_000,
+    }).stderr || ""
+  ).toString("utf8");
+  const fragPipeDuration = /Duration:\s*00:00:0(\d\.\d+)/.exec(fragPipeProbe);
+  check(
+    remoteFragFf.status === 0 &&
+      remoteFragBytes.length > 100 * 1024 &&
+      mp4DurationStateFromHeader(remoteFragBytes) === "unknown" &&
+      mp4DurationStateFromHeader(remoteVideoBytes) === "known" &&
+      fragPipeDuration != null &&
+      Number(fragPipeDuration[1]) < 5,
+    "En-tête MP4 fragmenté sans durée totale détecté (FFmpeg sur pipe n'annonce que le premier fragment) et MP4 faststart reconnu comme fiable"
+  );
   const remoteMoovEndPath = path.join(FULL_DIR, "sample-moov-end.mp4");
   const remoteMoovEndFf = spawnSync(
     FFMPEG,
@@ -5057,6 +5096,8 @@ try {
     rangesBigMaxActive: 0,
     rangesBigRangeRequests: 0,
     rangesBigCompleted: 0,
+    fragRangeRequests: 0,
+    fragCompleted: 0,
     rangesMoovActive: 0,
     rangesMoovMaxActive: 0,
     rangesMoovRangeRequests: 0,
@@ -5224,6 +5265,34 @@ try {
         "Content-Disposition": 'attachment; filename="ranges-big.mp4"',
       });
       return res.end(remoteBigBytes);
+    }
+    if (remotePath === "/fragmented-slow.mp4") {
+      if (!remoteHeadersOk) return sendRemoteText(403, "forbidden");
+      const range = parseByteRange(req.headers.range, remoteFragBytes.length);
+      if (range) {
+        remoteStats.fragRangeRequests += 1;
+        const slice = remoteFragBytes.subarray(range.start, range.end + 1);
+        streamSlowBody(req, res, slice, {
+          chunks: Math.max(8, Math.ceil(slice.length / 32768)),
+          delayMs: 150,
+          status: 206,
+          headers: {
+            "Accept-Ranges": "bytes",
+            "Content-Range": `bytes ${range.start}-${range.end}/${remoteFragBytes.length}`,
+          },
+          onComplete: () => {
+            remoteStats.fragCompleted += 1;
+          },
+        });
+        return;
+      }
+      res.writeHead(200, {
+        "Content-Type": "video/mp4",
+        "Content-Length": remoteFragBytes.length,
+        "Accept-Ranges": "bytes",
+        "Content-Disposition": 'attachment; filename="fragmented-slow.mp4"',
+      });
+      return res.end(remoteFragBytes);
     }
     if (remotePath === "/ranges-moov-end.mp4") {
       if (!remoteHeadersOk) return sendRemoteText(403, "forbidden");
@@ -5977,6 +6046,7 @@ try {
       playlistPath: "/tmp/job/master.m3u8",
       segDuration: 6,
       threads: 2,
+      limits: { effectiveCpus: 2, effectiveMemBytes: 4 * gb },
     });
     const argText = sampleArgs.join(" ");
     check(
@@ -6043,6 +6113,47 @@ try {
     check(
       scaleRun.status === 0 && scaleWidth === 1920 && scaleHeight === 1080,
       `Source 4K HEVC/H.264 : sortie HLS ramenée à 1080p par le vrai filtre FFmpeg (${scaleWidth}×${scaleHeight}), au lieu d'encoder du 4K très lent`
+    );
+    // Profil adapté aux faibles cœurs : 1,25 cœur → superfast 720p (un seul
+    // passage swscale avec format=yuv420p), 2 cœurs → superfast 1080p,
+    // serveur puissant → veryfast 1080p.
+    const lowLimits = { effectiveCpus: 1.25, effectiveMemBytes: 4 * gb };
+    const midLimits = { effectiveCpus: 2, effectiveMemBytes: 4 * gb };
+    const highLimits = { effectiveCpus: 8, effectiveMemBytes: 9 * gb };
+    const lowProfile = hlsEncodeProfile({}, lowLimits);
+    const midProfile = hlsEncodeProfile({}, midLimits);
+    const highProfile = hlsEncodeProfile({}, highLimits);
+    const lowArgs = hlsEncodeArgs({
+      inputArg: "/tmp/source.mp4",
+      jobDir: "/tmp/job",
+      playlistPath: "/tmp/job/master.m3u8",
+      segDuration: 6,
+      limits: lowLimits,
+    });
+    const lowArgText = lowArgs.join(" ");
+    const lowScaleArg = lowArgs[lowArgs.indexOf("-vf") + 1];
+    const lowPng = path.join(memDir, "scale-low.png");
+    const lowRun = spawnSync(
+      FFMPEG,
+      ["-y", "-hide_banner", "-loglevel", "error", "-i", src4k, "-vf", lowScaleArg, "-frames:v", "1", lowPng],
+      { encoding: "utf8", timeout: 30_000 }
+    );
+    const lowPngBytes = fs.existsSync(lowPng) ? fs.readFileSync(lowPng) : Buffer.alloc(0);
+    const lowWidth = lowPngBytes.length > 24 ? lowPngBytes.readUInt32BE(16) : 0;
+    const lowHeight = lowPngBytes.length > 24 ? lowPngBytes.readUInt32BE(20) : 0;
+    check(
+      lowProfile.preset === "superfast" &&
+        lowProfile.maxEdge === LOW_CPU_MAX_OUTPUT_EDGE &&
+        midProfile.maxEdge === MAX_OUTPUT_EDGE &&
+        midProfile.preset === "superfast" &&
+        highProfile.preset === "veryfast" &&
+        lowArgText.includes("-preset superfast") &&
+        lowArgText.includes("-vf scale=w='min(1280,iw)'") &&
+        argText.includes(",format=yuv420p") &&
+        lowRun.status === 0 &&
+        lowWidth === 1280 &&
+        lowHeight === 720,
+      `Encodage adapté aux faibles cœurs : 1,25 cœur → superfast 720p (${lowWidth}×${lowHeight} vérifié), 2 cœurs → superfast 1080p, serveur puissant → veryfast, conversion 10 bits → 8 bits en un seul passage`
     );
   }
 
@@ -6113,6 +6224,36 @@ try {
         negative.downloadPercent === 0 &&
         negative.downloadSpeed === null,
       "Progression du lien : jamais de vitesse ni de temps restant négatifs (date future ou octets négatifs)"
+    );
+    const fragmented = computeProgress(
+      {
+        status: "converting",
+        stage: "converting",
+        createdAt: now - 740_000,
+        convertStartedAt: now - 700_000,
+        downloadStartedAt: now - 740_000,
+        downloadReceived: 2_070_000_000,
+        downloadTotal: 6_655_390_374,
+        segmentsTotal: 0,
+        segmentsGenerated: 17,
+        segmentsUploaded: 17,
+        segments: Array.from({ length: 17 }, (_, index) => ({ segment: `seg_${index}.ts` })),
+        convertOutTime: 170,
+        convertSpeed: 0.2,
+        convertDuration: null,
+        segDuration: 10,
+      },
+      now
+    );
+    check(
+      fragmented.percent > 10 &&
+        fragmented.percent < 50 &&
+        fragmented.segmentsTotal === null &&
+        fragmented.segmentsEstimated === null &&
+        fragmented.segmentsGenerated === 17 &&
+        Number.isFinite(fragmented.etaSeconds) &&
+        fragmented.etaSeconds > 60,
+      "MP4 fragmenté sans durée d'en-tête lu en flux : pourcentage d'après les octets de la source, pas de faux total 17 / 17 ni de temps restant à 0 s"
     );
   }
   // Statut public assaini : états, étapes, pourcentage et temps estimé.
@@ -7265,6 +7406,75 @@ try {
   check(
     !fs.existsSync(path.join(DIR5_WORKER, "outputs", rangesBigId)),
     "Gros lien distant : morceaux source supprimés après lecture sur le worker"
+  );
+
+  // 7n-3a-bis. MP4 fragmenté (moov vide, sans durée d'en-tête) : progression
+  // d'après les octets de la source, pas de faux total ni de temps restant à
+  // 0 s, durée finale exacte lue dans la playlist.
+  console.log("7n-3a-bis. Worker : MP4 fragmenté sans durée d'en-tête, progression d'après les octets");
+  const fragmentedId = crypto.randomUUID();
+  remoteRes = await admin5n.request("POST", "/upload-url", {
+    json: {
+      id: fragmentedId,
+      seg: 2,
+      url: `${remoteBase}/fragmented-slow.mp4`,
+      referer: remoteRequiredReferer,
+      origin: remoteRequiredOrigin,
+    },
+  });
+  check(
+    remoteRes.status === 202 && remoteRes.data?.jobId === fragmentedId,
+    "MP4 fragmenté sans durée d'en-tête : accepté en 202"
+  );
+  let sawFragmentedProgress = null;
+  await waitFor(
+    async () => {
+      const jobRes = await admin5n.request("GET", `/api/jobs/${fragmentedId}`);
+      const data = jobRes.data;
+      if (
+        data &&
+        data.stage === "converting" &&
+        Number(data.downloadReceived) > 0 &&
+        Number(data.downloadReceived) < remoteFragBytes.length &&
+        data.duration == null &&
+        Number(data.segmentsGenerated) >= 1 &&
+        Number(data.segmentsUploaded) >= 1
+      ) {
+        sawFragmentedProgress = {
+          percent: data.percent,
+          etaSeconds: data.etaSeconds,
+          segmentsTotal: data.segmentsTotal,
+          segmentsEstimated: data.segmentsEstimated,
+          segmentsGenerated: data.segmentsGenerated,
+        };
+        return true;
+      }
+      return false;
+    },
+    20_000,
+    "progression d'un MP4 fragmenté pendant la conversion"
+  ).catch(() => null);
+  const fragmentedJob = await waitJob(admin5n, fragmentedId, 60_000);
+  const fragmentedLogs = worker5.logs.join("");
+  check(
+    fragmentedJob.status === "done" &&
+      fragmentedJob.segmentsTotal >= 2 &&
+      Math.abs(Number(fragmentedJob.duration) - 20) < 1.5 &&
+      remoteStats.fragRangeRequests >= 4 &&
+      remoteStats.fragCompleted >= 4 &&
+      /durée totale absente de l'en-tête \(MP4 fragmenté\)/.test(fragmentedLogs),
+    "MP4 fragmenté lu en flux : durée du premier fragment ignorée par le worker, durée finale exacte (20 s) et conversion terminée"
+  );
+  check(
+    sawFragmentedProgress !== null &&
+      sawFragmentedProgress.percent > 10 &&
+      sawFragmentedProgress.percent < 50 &&
+      sawFragmentedProgress.segmentsTotal == null &&
+      sawFragmentedProgress.segmentsEstimated == null &&
+      sawFragmentedProgress.segmentsGenerated >= 1 &&
+      Number.isFinite(sawFragmentedProgress.etaSeconds) &&
+      sawFragmentedProgress.etaSeconds > 0,
+    `MP4 fragmenté en cours : pourcentage d'après les octets (${sawFragmentedProgress?.percent ?? "?"} %), aucun faux total ${sawFragmentedProgress?.segmentsGenerated ?? "?"} / ${sawFragmentedProgress?.segmentsGenerated ?? "?"}, temps restant réel (${sawFragmentedProgress?.etaSeconds ?? "?"} s)`
   );
 
   const rangesMoovId = crypto.randomUUID();
