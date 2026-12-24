@@ -4912,6 +4912,35 @@ try {
     fs.copyFileSync(path.join(remoteHlsDir, name), path.join(remoteHlsVariantDir, name));
   }
   const remoteHlsMaster = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000000\nlow/index.m3u8\n";
+  // Variante HLS en segments MPEG-TS (.ts), comme les sites de streaming : le
+  // binaire ffmpeg-static Linux plantait en SIGSEGV sur ce type d'entrée.
+  const remoteHlsTsDir = path.join(FULL_DIR, "remote-hls-ts");
+  const remoteHlsTsLowDir = path.join(remoteHlsTsDir, "low");
+  fs.rmSync(remoteHlsTsDir, { recursive: true, force: true });
+  fs.mkdirSync(remoteHlsTsLowDir, { recursive: true });
+  const remoteHlsTsFf = spawnSync(
+    FFMPEG,
+    [
+      "-y", "-v", "error",
+      "-i", samplePath,
+      "-c", "copy",
+      "-hls_time", "1",
+      "-hls_playlist_type", "vod",
+      "-hls_segment_filename", path.join(remoteHlsTsLowDir, "seg_%03d.ts"),
+      path.join(remoteHlsTsLowDir, "index.m3u8"),
+    ],
+    {
+      encoding: "utf8",
+      env: { ...process.env, GCONV_PATH: path.dirname(FFMPEG) },
+    }
+  );
+  check(
+    remoteHlsTsFf.status === 0 &&
+      fs.existsSync(path.join(remoteHlsTsLowDir, "index.m3u8")) &&
+      fs.readdirSync(remoteHlsTsLowDir).some((name) => name.endsWith(".ts")),
+    "Playlist HLS MPEG-TS (.ts) de test générée par FFmpeg"
+  );
+  const remoteHlsTsMaster = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000000\nlow/index.m3u8\n";
   const remoteAuthLog = [];
   const remoteAuthStats = { missingHeaders: 0 };
   const logRemoteAuth = (kind, req, ok) => {
@@ -5480,6 +5509,32 @@ try {
       logRemoteAuth("origin-only", req, ok);
       if (!ok) return sendRemoteText(403, "forbidden");
       return sendAuthVideo(remoteVideoBytes, "origin-video.mp4");
+    }
+    if (remotePath === "/auth/hls-ts/master.m3u8" || remotePath.startsWith("/auth/hls-ts/")) {
+      const ok = remoteHeadersOk;
+      logRemoteAuth("hls-ts", req, ok);
+      if (!ok) return sendRemoteText(403, "forbidden");
+      if (remotePath === "/auth/hls-ts/master.m3u8") {
+        const bytes = Buffer.from(remoteHlsTsMaster);
+        res.writeHead(200, {
+          "Content-Type": "application/vnd.apple.mpegurl",
+          "Content-Length": bytes.length,
+        });
+        return res.end(bytes);
+      }
+      const rel = remotePath.slice("/auth/hls-ts/".length);
+      const authTsFile = path.join(remoteHlsTsLowDir, path.basename(rel));
+      if (!fs.existsSync(authTsFile)) return sendRemoteText(404, "not found");
+      const bytes = fs.readFileSync(authTsFile);
+      res.writeHead(200, {
+        "Content-Type": rel.endsWith(".m3u8")
+          ? "application/vnd.apple.mpegurl"
+          : rel.endsWith(".ts")
+            ? "video/mp2t"
+            : "video/mp4",
+        "Content-Length": bytes.length,
+      });
+      return res.end(bytes);
     }
     if (remotePath === "/auth/hls/master.m3u8" || remotePath.startsWith("/auth/hls/")) {
       const ok = remoteHeadersOk;
@@ -7044,6 +7099,41 @@ try {
       ) &&
       remoteAuthStats.missingHeaders === 0,
     "Worker + M3U8 (maître, variante, init, segments) : Referer et Origin présents à chaque requête HTTP"
+  );
+
+  // HLS en segments MPEG-TS : reproduit le cas master.m3u8 → variante → .ts qui
+  // provoquait « FFmpeg a été arrêté (SIGSEGV) » avec le binaire ffmpeg-static.
+  remoteAuthLog.length = 0;
+  remoteAuthStats.missingHeaders = 0;
+  const workerTsHlsId = crypto.randomUUID();
+  remoteRes = await admin5n.request("POST", "/upload-url", {
+    json: {
+      id: workerTsHlsId,
+      seg: 2,
+      url: `${remoteBase}/auth/hls-ts/master.m3u8`,
+      referer: remoteRequiredReferer,
+      origin: remoteRequiredOrigin,
+    },
+  });
+  const workerTsHlsJob = await waitJob(admin5n, workerTsHlsId, 60_000);
+  const workerTsHlsEntries = remoteAuthLog.filter((entry) => entry.kind === "hls-ts");
+  const workerTsHlsPaths = workerTsHlsEntries.map((entry) => entry.path);
+  check(
+    remoteRes.status === 202 &&
+      workerTsHlsJob.status === "done" &&
+      workerTsHlsJob.segmentsTotal >= 1 &&
+      workerTsHlsPaths.includes("/auth/hls-ts/master.m3u8") &&
+      workerTsHlsPaths.includes("/auth/hls-ts/low/index.m3u8") &&
+      workerTsHlsPaths.some((p) => /^\/auth\/hls-ts\/low\/seg_\d+\.ts$/.test(p)) &&
+      workerTsHlsEntries.every(
+        (entry) =>
+          entry.referer === remoteRequiredReferer &&
+          entry.origin === remoteRequiredOrigin &&
+          entry.ok
+      ) &&
+      remoteAuthStats.missingHeaders === 0 &&
+      !/FFmpeg a été arrêté \(SIGSEGV\)/.test(worker5.logs.join("")),
+    "HLS MPEG-TS (.ts) maître → variante → segments : converti par le worker sans SIGSEGV, Referer et Origin sur chaque requête"
   );
 
   const workerAuthRedirectId = crypto.randomUUID();
