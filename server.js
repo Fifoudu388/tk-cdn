@@ -614,13 +614,16 @@ app.post("/api/workers/jobs/:id/complete", express.json({ limit: "2mb" }), async
     );
     const rawDuration = Number(body.duration);
     const duration = Number.isFinite(rawDuration) && rawDuration > 0 ? rawDuration : null;
+    const rawSourceBytes = Number(body.sourceBytes);
+    const sourceBytes =
+      Number.isFinite(rawSourceBytes) && rawSourceBytes > 0 ? Math.round(rawSourceBytes) : null;
     // Verrou de finalisation posé de façon synchrone : une requête /fail ou
     // /progress concurrente est refusée (409) et le bail n'expire plus.
     updateJob(id, { completing: true });
     try {
       await fsp.writeFile(tmpPath, playlist, { encoding: "utf8", mode: 0o600 });
       await fsp.rename(tmpPath, playlistPath);
-      await finalizeWorkerJob(job, { duration });
+      await finalizeWorkerJob(job, { duration, sourceBytes });
       res.setHeader("Cache-Control", "no-store");
       res.json({ ok: true, id, status: "done" });
     } catch (err) {
@@ -1532,6 +1535,21 @@ function jobFailureDiagnostic(job, resume) {
   return diagnostic;
 }
 
+// Taille de la source pour Médias : la taille connue au départ reste
+// prioritaire ; pour un job terminé dont la taille était inconnue (playlist
+// HLS, lien sans Content-Length), on reprend la somme des octets réellement
+// reçus de la source. Aucune mesure : null (la colonne Taille reste « — »).
+function mediaSourceSize(job) {
+  if (Number.isFinite(job?.size)) return job.size;
+  if (job?.status !== "done") return null;
+  for (const raw of [job?.downloadReceived, job?.downloadTotal]) {
+    if (raw == null || raw === "") continue;
+    const value = Number(raw);
+    if (Number.isFinite(value) && value > 0) return Math.round(value);
+  }
+  return null;
+}
+
 function contentFromJob(job, libraryByJob = new Map(), { includeSegments = true, queueInfo = null } = {}) {
   const segments = Array.isArray(job.segments) ? job.segments : [];
   const libraryImages = libraryByJob.get(job.id) || [];
@@ -1609,7 +1627,7 @@ function contentFromJob(job, libraryByJob = new Map(), { includeSegments = true,
     name: job.name || `Vidéo ${job.id.slice(0, 8)}`,
     createdAt: job.createdAt || null,
     duration: Number.isFinite(job.duration) ? job.duration : null,
-    size: Number.isFinite(job.size) ? job.size : null,
+    size: mediaSourceSize(job),
     quality:
       typeof job.quality === "string" && job.quality
         ? job.quality

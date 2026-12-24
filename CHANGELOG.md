@@ -1,5 +1,13 @@
 # Journal des modifications
 
+## Taille des sources HLS (playlist M3U8) affichée dans Médias
+
+- **Problème** : un média converti depuis une playlist HLS n'a pas de taille annoncée (`job.size` restait `null`) ; la colonne Taille de Médias affichait « — ».
+- **Correctif** : à la fin d'un job dont la taille de source était inconnue au départ, la taille totale de la source est enregistrée dans `job.size` à partir de la somme des octets réellement reçus de la source, déjà comptée par le worker (`downloadReceived`, « Source téléchargée » dans Status). Le worker envoie cette mesure dans `POST /api/workers/jobs/:id/complete` (`sourceBytes`, `lib/worker-runner.js`) ; le serveur la reprend aussi depuis `downloadReceived` / `downloadTotal` pour les jobs exécutés en direct ou par le worker intégré (flux compté, `lib/pipeline.js`). `job.json` est mis à jour et `/api/media` renvoie cette taille (`contentFromJob` dans `server.js`), donc la colonne Taille de Médias l'affiche une fois le média prêt, ainsi que la fiche et la vue grille.
+- **Ne rien inventer** : un job dont la taille était déjà connue (lien direct avec Content-Length, fichier envoyé) garde exactement sa taille d'origine. Sans aucune mesure réelle, `size` reste `null` et la colonne reste « — ». Pour les jobs déjà terminés avant ce correctif, la taille est reprise de `downloadReceived` / `downloadTotal` enregistrés dans `job.json` s'ils existent, sinon la colonne reste « — ».
+- **Autres onglets** : aucun changement de code dans Status, Convertir, Contenus, Bibliothèque, Workers ou Stockage.
+- **Tests** : `node tests/full/test-full.mjs` passe avec `FULL_TESTS_OK (971 vérifications)`. Nouveaux cas : playlist HLS sans taille (direct) → `job.size` et taille du média dans `/api/media` égales à la somme réelle des segments, persistée dans `job.json` ; worker + HLS fMP4 et worker + HLS MPEG-TS → taille enregistrée à la fin et reportée dans Médias ; lien direct à taille connue → taille d'origine inchangée.
+
 ## Onglet Médias : explorateur de fichiers simple et rangé
 
 - **Navigation par dossier** : le fil d'Ariane est toujours visible et cliquable (`Mon espace › Dossier › Sous-dossier`), avec un bouton « dossier parent » (désactivé à la racine). La liste n'affiche plus tous les médias mélangés : un seul niveau à la fois — dossiers du dossier courant, médias rangés ici (ou sans dossier à la racine), et la **Corbeille** à la racine. Un dossier s'ouvre par son chevron `›`, par un double-clic, ou par « Ouvrir » dans la barre d'actions.

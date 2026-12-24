@@ -5024,6 +5024,17 @@ try {
     "Playlist HLS MPEG-TS (.ts) de test générée par FFmpeg"
   );
   const remoteHlsTsMaster = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000000\nlow/index.m3u8\n";
+  const remoteMediaBytesIn = (dir) =>
+    fs
+      .readdirSync(dir)
+      .filter((name) => /\.(mp4|m4s|ts)$/.test(name))
+      .reduce((sum, name) => sum + fs.statSync(path.join(dir, name)).size, 0);
+  const remoteHlsMediaBytes = remoteMediaBytesIn(remoteHlsDir);
+  const remoteHlsTsMediaBytes = remoteMediaBytesIn(remoteHlsTsLowDir);
+  check(
+    remoteHlsMediaBytes > 0 && remoteHlsTsMediaBytes > 0,
+    "Playlists HLS de test : octets réels des segments connus pour vérifier la taille enregistrée"
+  );
   const remoteAuthLog = [];
   const remoteAuthStats = { missingHeaders: 0 };
   const logRemoteAuth = (kind, req, ok) => {
@@ -5873,9 +5884,24 @@ try {
     "Playlist M3U8 acceptée avec Referer et Origin (HTTP 202)"
   );
   const remoteHlsJob = await waitJob(admin1, remoteHlsId);
+  const directHlsMediaRes = await admin1.request("GET", "/api/media?light=1");
+  const directHlsMediaItem = (directHlsMediaRes.data?.items || []).find(
+    (item) => item.id === remoteHlsId
+  );
   check(
-    remoteHlsJob.status === "done" && remoteHlsJob.segmentsTotal >= 1,
-    "Playlist M3U8 téléchargée puis convertie comme un envoi habituel"
+    remoteHlsJob.status === "done" &&
+      remoteHlsJob.segmentsTotal >= 1 &&
+      remoteHlsJob.size === remoteHlsMediaBytes &&
+      directHlsMediaItem?.size === remoteHlsMediaBytes,
+    `Playlist M3U8 sans taille annoncée : taille totale de la source enregistrée (${remoteHlsJob.size} octets) et reportée sur le média dans Médias`
+  );
+  const directHlsDisk = JSON.parse(
+    fs.readFileSync(path.join(DIR1, "outputs", remoteHlsId, "job.json"), "utf8")
+  );
+  check(
+    directHlsDisk.size === remoteHlsMediaBytes &&
+      remoteVideoJob.size === remoteVideoBytes.length,
+    "Taille de la source HLS persistée dans job.json ; lien direct dont la taille connue garde exactement sa taille d'origine"
   );
 
   // Referer et Origin : normalisation des valeurs recopiées puis vérification
@@ -7600,6 +7626,15 @@ try {
   const workerAuthHlsJob = await waitJob(admin5n, workerAuthHlsId, 60_000);
   const workerAuthHlsEntries = remoteAuthLog.filter((entry) => entry.kind === "hls");
   const workerAuthHlsPaths = workerAuthHlsEntries.map((entry) => entry.path);
+  const workerAuthHlsMediaRes = await admin5n.request("GET", "/api/media?light=1");
+  const workerAuthHlsMediaItem = (workerAuthHlsMediaRes.data?.items || []).find(
+    (item) => item.id === workerAuthHlsId
+  );
+  check(
+    workerAuthHlsJob.size === remoteHlsMediaBytes &&
+      workerAuthHlsMediaItem?.size === remoteHlsMediaBytes,
+    `Worker + M3U8 (taille inconnue au départ) : taille totale de la source enregistrée à la fin (${workerAuthHlsJob.size} octets) et affichée dans Médias`
+  );
   check(
     remoteRes.status === 202 &&
       workerAuthHlsJob.status === "done" &&
@@ -7635,6 +7670,15 @@ try {
   const workerTsHlsJob = await waitJob(admin5n, workerTsHlsId, 60_000);
   const workerTsHlsEntries = remoteAuthLog.filter((entry) => entry.kind === "hls-ts");
   const workerTsHlsPaths = workerTsHlsEntries.map((entry) => entry.path);
+  const workerTsHlsMediaRes = await admin5n.request("GET", "/api/media?light=1");
+  const workerTsHlsMediaItem = (workerTsHlsMediaRes.data?.items || []).find(
+    (item) => item.id === workerTsHlsId
+  );
+  check(
+    workerTsHlsJob.size === remoteHlsTsMediaBytes &&
+      workerTsHlsMediaItem?.size === remoteHlsTsMediaBytes,
+    `Worker + HLS MPEG-TS (taille inconnue au départ) : taille totale de la source enregistrée (${workerTsHlsJob.size} octets) et reportée dans Médias`
+  );
   check(
     remoteRes.status === 202 &&
       workerTsHlsJob.status === "done" &&
