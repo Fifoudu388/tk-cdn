@@ -2826,16 +2826,19 @@ try {
     "Envoi relay terminé en 202 une fois le flux transmis au worker"
   );
 
+  // Worker perdu après avoir reçu toute la vidéo : le job reste en attente
+  // du même worker (source conservée) au lieu d'échouer ou de basculer sur le
+  // serveur. Il repart automatiquement dès que le worker revient.
   await waitFor(
     async () => {
       const response = await admin5.request("GET", `/api/jobs/${id5relay}`);
-      if (response.data?.status !== "error") return false;
-      // La mise en échec met à jour la mémoire puis écrit job.json : attendre
-      // les deux pour éviter une lecture disque juste avant l'écriture.
+      if (response.data?.status !== "queued") return false;
       try {
         const disk = JSON.parse(fs.readFileSync(path.join(DIR5, "outputs", id5relay, "job.json"), "utf8"));
         return(
-          disk.status === "error" &&
+          disk.status === "queued" &&
+          disk.waitingForWorker === true &&
+          disk.sourceRetained?.workerId === workerId &&
           disk.leaseId === null &&
           disk.workerId === null
         );
@@ -2844,20 +2847,57 @@ try {
       }
     },
     10_000,
-    "échec propre après expiration du bail"
+    "attente du worker après expiration du bail"
   );
   const jobDiskRetry = JSON.parse(fs.readFileSync(path.join(DIR5, "outputs", id5relay, "job.json"), "utf8"));
+  const jobWait = await admin5.request("GET", `/api/jobs/${id5relay}`);
   check(
-    jobDiskRetry.status === "error" &&
-      /pas conservée|renvoie-la/i.test(jobDiskRetry.error || "") &&
-      jobDiskRetry.leaseId === null && jobDiskRetry.workerId === null,
-    "Bail expiré sur un envoi en flux : job en échec clair (source non conservée), verrou et worker libérés"
+    jobDiskRetry.status === "queued" &&
+      jobDiskRetry.waitingForWorker === true &&
+      jobDiskRetry.sourceRetained?.workerId === workerId &&
+      jobDiskRetry.leaseId === null &&
+      jobDiskRetry.workerId === null &&
+      !jobDiskRetry.error,
+    "Bail expiré avant la fin : job en attente du worker avec source conservée, verrou libéré"
+  );
+  check(
+    jobWait.data?.active === true &&
+      jobWait.data?.stageLabel === "En attente d'un worker" &&
+      /conservée sur le worker/i.test(jobWait.data?.stageHint || "") &&
+      !/serveur.*(télécharge|récupère)/i.test(`${jobWait.data?.stageLabel || ""} ${jobWait.data?.stageHint || ""}`) &&
+      /sourceRetained|worker/i.test(JSON.stringify(jobWait.data)),
+    "Status : attente claire du worker (source conservée), aucun message de téléchargement par le serveur"
+  );
+  check(
+    !fs.existsSync(path.join(DIR5, "outputs", id5relay, "source")),
+    "Worker perdu : aucune source téléchargée ni stockée sur le Dashboard"
+  );
+  const relayWaitToken =
+    new URL(jobWait.data?.publicStatusUrl || "/status.html", server5.base).searchParams.get("t") || "";
+  const relayWaitPublicRes = await fetch(
+    `${server5.base}/api/public/status/${id5relay}?t=${encodeURIComponent(relayWaitToken)}`
+  );
+  const relayWaitPublic = await relayWaitPublicRes.json().catch(() => ({}));
+  check(
+    relayWaitPublicRes.status === 200 &&
+      relayWaitPublic.status === "queued" &&
+      relayWaitPublic.stage === "queued" &&
+      relayWaitPublic.stageLabel === "En attente d'un worker" &&
+      relayWaitPublic.percent === 0 &&
+      relayWaitPublic.etaSeconds === null &&
+      !/serveur/i.test(JSON.stringify(relayWaitPublic)),
+    "Statut public : attente du worker (0 %, sans faux pourcentage ni message de téléchargement par le serveur)"
   );
   workerRes = await workerApi(workerToken, `/api/workers/jobs/${id5relay}/progress`, {
     body: { leaseId, convertOutTime: 5 },
   });
-  eq(workerRes.status, 409, "Ancien bail refusé après l'échec du job (409)");
+  eq(workerRes.status, 409, "Ancien bail refusé après le retour en attente du job (409)");
 
+  // La source complète est restée sur le disque du worker qui revient : le même
+  // worker la reprend et termine sans nouvel envoi du navigateur.
+  const id5relaySourceDir = path.join(DIR5_WORKER, "outputs", id5relay);
+  fs.mkdirSync(id5relaySourceDir, { recursive: true, mode: 0o700 });
+  fs.copyFileSync(samplePath, path.join(id5relaySourceDir, "source"));
   worker5 = await startWorkerProcess(DIR5_WORKER, {
     WORKER_SERVER_URL: server5.base,
     WORKER_TOKEN: workerToken,
@@ -2874,6 +2914,14 @@ try {
     },
     10_000,
     "connexion du worker externe"
+  );
+  const relayResumed = await waitJob(admin5, id5relay, 60_000);
+  check(
+    relayResumed.status === "done" &&
+      relayResumed.workerName === "Worker test" &&
+      relayResumed.segmentsTotal >= 1 &&
+      /reprise depuis la vidéo conservée/.test(worker5.logs.join("")),
+    "Worker de retour : le job repart automatiquement depuis la source conservée sur son disque"
   );
   // Le worker réel récupère la vidéo en direct pendant que le navigateur
   // l'envoie (relais en flux) puis la convertit.

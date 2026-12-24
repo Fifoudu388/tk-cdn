@@ -617,11 +617,11 @@ Pour un test contrôlé, utilise `WORKER_LEASE_SECONDS=5` ou `10` sur le Dashboa
 2. Pendant la conversion, arrête le worker (bouton Stop/Arrêt du service Railway, ou `Ctrl+C` en local). Le worker affiche `[worker] arrêt (SIGTERM).` ou `[worker] arrêt (SIGINT).` et ne signale pas d'échec au serveur.
 3. Dans **Status**, le job porte encore le nom de l'ancien worker pendant l'attente. Dans les **Logs** du Dashboard, après expiration du bail (plus environ 1 seconde), tu vois :
    ```text
-   [workers <id>] remis en file (essai 1/3) : Le worker « <nom> » ne répond plus (délai de 180 s dépassé).
+   [workers <id>] en attente du worker : Le worker « <nom> » ne répond plus (délai de 180 s dépassé).
    ```
-4. Le job réapparaît **En attente d'un worker** (si aucun autre worker n'est disponible), **ou** il est immédiatement pris par un autre worker externe, ou par le worker local si `WORKER_LOCAL=1`.
-5. Quand un worker reprend le job, **Status** affiche le nom du nouveau worker et le pourcentage repart ; la vidéo se termine normalement. Les anciens segments TikTok du job sont nettoyés avant le nouvel essai.
-6. Si le nombre maximal d'essais est atteint, le job passe en **Échec** avec un message clair ; il reste « Reprendre » dans **Contenus**.
+4. Le job réapparaît **En attente d'un worker** avec le message « La vidéo est conservée sur le worker « <nom> » : elle reprendra automatiquement à son retour. » (0 %, aucun message de téléchargement par le serveur). Un job réservé à un worker externe n'est jamais repris par le worker local du Dashboard, même si `WORKER_LOCAL=1`.
+5. Quand le worker revient, il réclame automatiquement le job et reprend la source conservée sur son disque (`reprise depuis la vidéo conservée sur le worker`). **Status** affiche le pourcentage ; la vidéo se termine normalement. Si le fichier conservé a disparu, le worker le signale et le job passe en échec avec « La vidéo conservée sur le worker est introuvable ou incomplète : renvoie la vidéo pour recommencer. »
+6. Si `WORKER_MAX_ATTEMPTS` est atteint pour une autre raison (échecs signalés par le worker), le job passe en **Échec** avec un message clair ; il reste « Reprendre » dans **Contenus**. La perte d'un worker (bail expiré, redémarrage) ne consomme pas d'essai.
 
 > L'interface **Workers** peut continuer à afficher l'ancien worker **En ligne** jusqu'à l'expiration du bail (fenêtre de détection `min(bail, max(3 s, 2 × heartbeat + 5 s))`, soit 125 s avec les valeurs par défaut). Le job, lui, est remis en file dès l'expiration du bail.
 
@@ -649,11 +649,13 @@ Si Dropbox est configuré :
 
 1. Le worker ne répond plus aux heartbeats.
 2. Son bail sur le job en cours expire après `WORKER_LEASE_SECONDS` (180 s par défaut). Le serveur vérifie les baux environ une fois par seconde au plus.
-3. Le Dashboard libère le bail et remet le job en file (**En attente d'un worker**) tant que des essais restent et que la source est présente :
-   - essais utilisés : `attempts` est incrémenté à chaque claim ; le job est remis en file si `attempts < WORKER_MAX_ATTEMPTS` (3 par défaut) ;
+3. Le Dashboard libère le bail et remet le job en file (**En attente d'un worker**) ; la perte du worker ne consomme pas d'essai :
+   - essais utilisés : `attempts` est incrémenté à chaque claim et décrémenté quand le worker est perdu ; les échecs signalés par le worker comptent, le job est remis en file si `attempts < WORKER_MAX_ATTEMPTS` (3 par défaut) ;
    - anciens segments TikTok du job : marqués à nettoyer, supprimés avant le prochain essai (uniquement les images préfixées par `<id>-seg_`) ;
-   - **un lien distribué reste en file** avec son URL dans `job.json`, prêt pour un autre worker ; un envoi de fichier relayé dont la source a été reçue en entier et conservée sur le disque du worker (`sourceRetained`) reste en file pour **le même worker** (lui seul a le fichier), qui la réutilise dès qu'il redémarre ; un envoi relayé non conservé peut être renvoyé avec **Reprendre** si le worker a encore sa source, sinon il faut renvoyer la vidéo (message clair dans Status).
-4. **Reprise automatique** : dès qu'un worker est disponible (un autre worker, le même qui redémarre, ou le worker local si `WORKER_LOCAL=1`), il réclame le job automatiquement. Le worker redémarre et se reconnecte tout seul ; il n'y a rien à cliquer.
+   - **un lien distribué reste en file** avec son URL dans `job.json`, prêt pour le prochain worker ;
+   - **un envoi de fichier relayé dont la vidéo a été entièrement reçue par le worker** (`uploadComplete`) est conservé pour **le même worker** (`sourceRetained`), même si le worker n'a pas eu le temps de le signaler : le job attend son retour (`waitingForWorker: true`) et il repart automatiquement dès qu'il se reconnecte ; le Dashboard ne télécharge ni ne stocke jamais la source ;
+   - un envoi relayé interrompu avant la fin de la réception n'est pas conservé : il faut renvoyer la vidéo (message clair dans Status).
+4. **Reprise automatique** : dès que le worker concerné revient, il réclame le job automatiquement. Un job marqué `externalOnly` (créé pendant qu'un worker externe était en ligne ou déjà pris par un worker externe) n'est jamais repris par le worker local du Dashboard. Le worker redémarre et se reconnecte tout seul ; il n'y a rien à cliquer.
 5. **Échecs définitifs** : si `WORKER_MAX_ATTEMPTS` est atteint, ou si la vidéo source a disparu, le job passe en **Échec** (`error`) avec un message clair. Exemples de messages :
    - `Le worker « <nom> » ne répond plus (délai de 180 s dépassé). Échec après 3 essai(s) du worker.`
    - `Le worker « <nom> » ne répond plus (délai de 180 s dépassé). La vidéo source est introuvable sur le serveur.`
