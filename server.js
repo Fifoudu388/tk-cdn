@@ -104,6 +104,7 @@ import {
   PUBLIC_ERROR_MESSAGE,
 } from "./lib/public-status.js";
 import { buildStorageReport, cleanupStorage } from "./lib/storage.js";
+import { sendTelegramTest } from "./lib/telegram.js";
 import {
   formatRemoteBytes,
   formatRemoteDuration,
@@ -1069,6 +1070,7 @@ app.get("/api/config", (req, res) => {
   res.setHeader("Cache-Control", "no-store");
   res.json({
     tiktokConfigured: config.tiktokConfigured,
+    telegramConfigured: config.telegramConfigured,
     dropboxConfigured: config.dropboxConfigured,
     dropboxBackupIntervalMinutes: config.dropboxBackupIntervalMinutes,
     registrationEnabled: config.registrationEnabled,
@@ -2548,6 +2550,29 @@ app.post("/api/contents/:id/resume", requireTiktok, async (req, res) => {
   } catch (err) {
     console.error(`[resume ${id}]`, err.message);
     res.status(err.statusCode || 500).json({ error: err.userMessage || err.message });
+  }
+});
+
+// Envoie un message de test Telegram (réservé à l'administrateur). Le jeton
+// du bot n'est jamais renvoyé ni journalisé.
+app.post("/api/settings/test-telegram", async (req, res) => {
+  res.setHeader("Cache-Control", "no-store");
+  if (!isAdminUser(req.user)) {
+    return res.status(403).json({ error: "Le test Telegram est réservé à l'administrateur." });
+  }
+  if (!config.telegramConfigured) {
+    return res.status(503).json({
+      error:
+        "Telegram n'est pas configuré sur le serveur : ajoute TELEGRAM_BOT_TOKEN et TELEGRAM_CHAT_ID dans les variables d'environnement, puis redémarre le serveur.",
+    });
+  }
+  try {
+    const result = await sendTelegramTest();
+    if (!result.ok) return res.status(502).json({ error: result.error });
+    res.json({ ok: true });
+  } catch {
+    console.error("[telegram test] envoi impossible.");
+    res.status(502).json({ error: "Envoi du message de test Telegram impossible." });
   }
 });
 

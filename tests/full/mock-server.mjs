@@ -12,6 +12,7 @@ const hits = { materialList: 0, imageUpload: 0, imageCreate: 0, imageDelete: 0 }
 const config = {
   tiktokUploadFail: false,
   tiktokListFail: false,
+  tiktokSessionExpired: false,
   tiktokDeleteFail: false,
   dropboxFail: false,
   dropboxListFail: false,
@@ -138,6 +139,7 @@ const server = http.createServer(async (req, res) => {
       Object.assign(config, {
         tiktokUploadFail: false,
         tiktokListFail: false,
+        tiktokSessionExpired: false,
         tiktokDeleteFail: false,
         dropboxFail: false,
         dropboxListFail: false,
@@ -147,6 +149,9 @@ const server = http.createServer(async (req, res) => {
     }
 
     // ----- TikTok Business (simulation) -----
+    if (pathname.startsWith("/tiktok/api/") && config.tiktokSessionExpired) {
+      return json(res, 401, { code: 11001, msg: "Session expirée (simulation)" });
+    }
     if (pathname === "/tiktok/api/v3/bm/material/image/upload/" && req.method === "POST") {
       hits.imageUpload++;
       if (config.tiktokUploadFail) {

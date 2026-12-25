@@ -599,6 +599,25 @@
           </p>
         </section>
 
+        <section class="card workers-dropbox" aria-labelledby="workersTelegramTitle">
+          <div class="card-head">
+            <div>
+              <h2 id="workersTelegramTitle">Notifications Telegram</h2>
+              <p class="muted">
+                Le serveur envoie un message Telegram quand une vidéo est prête, quand un
+                traitement échoue, quand le cookie TikTok expire ou quand un worker disparaît.
+                Ajoute <code>TELEGRAM_BOT_TOKEN</code> et <code>TELEGRAM_CHAT_ID</code> dans les
+                variables d'environnement pour les activer.
+              </p>
+            </div>
+            <div class="workers-dropbox-actions">
+              <button type="button" id="workersTelegramTest" class="btn secondary btn-sm" title="Envoyer un message de test sur Telegram">Envoyer un test</button>
+            </div>
+          </div>
+          <p id="workersTelegramMessage" class="callout" hidden></p>
+          <p class="hint">Réservé à l'administrateur. Sans configuration Telegram, un message explique quelles variables ajouter.</p>
+        </section>
+
         <section class="card workers-create">
           <div class="card-head">
             <div>

@@ -79,6 +79,9 @@ const DIR8 = path.join(FULL_DIR, "run8");
 const DIR9 = path.join(FULL_DIR, "run9");
 const DIR10 = path.join(FULL_DIR, "run10");
 const DIR12 = path.join(FULL_DIR, "run12");
+const TELEGRAM_PORT = 4699;
+const TELEGRAM_BASE = `http://127.0.0.1:${TELEGRAM_PORT}`;
+const TG_TOKEN = "123456:TEST-telegram-token-0123456789";
 const DIR5_WORKER = path.join(FULL_DIR, "worker5");
 const DIR7_WORKER = path.join(FULL_DIR, "worker7");
 const DIR8_WORKER = path.join(FULL_DIR, "worker8");
@@ -171,6 +174,38 @@ function startMock() {
   child.stdout.on("data", (d) => logs.push(d.toString()));
   child.stderr.on("data", (d) => logs.push(d.toString()));
   return { child, logs };
+}
+
+// Mock local de l'API Bot Telegram : reçoit les messages envoyés par le serveur
+// et les enregistre pour les tests (aucun réseau réel, aucun vrai bot).
+let telegramMock = null;
+const telegramDeliveries = [];
+let telegramFailMode = false;
+async function startTelegramMock() {
+  const http = await import("node:http");
+  telegramMock = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const raw = Buffer.concat(chunks).toString("utf8");
+    let body = null;
+    try {
+      body = JSON.parse(raw);
+    } catch {
+      body = null;
+    }
+    telegramDeliveries.push({ method: req.method, url: req.url, body, raw });
+    if (telegramFailMode) {
+      res.writeHead(500, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: false, description: "Panne Telegram simulée" }));
+      return;
+    }
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ ok: true, result: { message_id: telegramDeliveries.length } }));
+  });
+  await new Promise((resolve) => telegramMock.listen(TELEGRAM_PORT, "127.0.0.1", resolve));
+}
+async function waitForTelegram(predicate, message, timeoutMs = 10_000) {
+  return waitFor(async () => telegramDeliveries.find(predicate) || null, timeoutMs, message);
 }
 
 async function startServer(dir, port, extraEnv = {}) {
@@ -722,6 +757,7 @@ let serverLogs = [];
 try {
   await waitFor(async () => (await mockState())?.images, 10_000, "démarrage du mock");
   console.log("Mock TikTok + Dropbox prêt (simulation locale, aucun compte réel).");
+  await startTelegramMock();
 
   fs.rmSync(FULL_DIR, { recursive: true, force: true });
   fs.mkdirSync(FULL_DIR, { recursive: true });
@@ -2664,6 +2700,11 @@ try {
     WORKER_MAX_ATTEMPTS: "2",
     WORKER_TOKEN: ENV_WORKER_TOKEN,
     WORKER_RANGE_CONNECTIONS: "6",
+    TELEGRAM_BOT_TOKEN: TG_TOKEN,
+    TELEGRAM_CHAT_ID: "-100555000:9",
+    TELEGRAM_API_BASE: TELEGRAM_BASE,
+    TELEGRAM_MIN_INTERVAL_MS: "5",
+    TELEGRAM_MAX_MESSAGES_PER_MINUTE: "100",
   });
   createUserInDir(DIR5, BOB_USER, BOB_PASS);
   const admin5 = makeClient(server5.base);
@@ -10525,6 +10566,365 @@ console.log(JSON.stringify({
     }
   }
 
+  console.log("7v. Notifications Telegram : test admin, vidéo prête, erreur, cookie TikTok, anti-doublon, rafales et bot absent");
+  {
+    const id5bNotif = telegramDeliveries.filter(
+      (d) => d.body?.chat_id === "-100555000" && /Échec/.test(d.body?.text || "") && /Reprise worker\.mp4/.test(d.body?.text || "")
+    );
+    check(
+      id5bNotif.length === 1 && id5bNotif[0].body.message_thread_id === 9,
+      "Worker : échec non temporaire notifié une seule fois sur Telegram (sujet du chat demandé)"
+    );
+    const lost5 = telegramDeliveries.filter(
+      (d) => d.body?.chat_id === "-100555000" && /Worker perdu/.test(d.body?.text || "") && /Worker test/.test(d.body?.text || "")
+    );
+    const lostIds5 = lost5
+      .map((d) => (/ID : ([0-9a-f-]+)/.exec(d.body.text || "") || [])[1])
+      .filter(Boolean);
+    check(
+      lost5.length >= 1 &&
+        lostIds5.length === lost5.length &&
+        new Set(lostIds5).size === lostIds5.length &&
+        /ID :/.test(lost5[0].body.text),
+      "Worker perdu (bail dépassé) notifié sur Telegram avec anti-doublon par job"
+    );
+
+    const DIR19 = path.join(FULL_DIR, "run19");
+    fs.mkdirSync(DIR19, { recursive: true });
+    const server19 = await startServer(DIR19, 3329, {
+      TELEGRAM_BOT_TOKEN: TG_TOKEN,
+      TELEGRAM_CHAT_ID: "-1001234567890:42",
+      TELEGRAM_API_BASE: TELEGRAM_BASE,
+      TELEGRAM_MIN_INTERVAL_MS: "5",
+      TELEGRAM_MAX_MESSAGES_PER_MINUTE: "100",
+    });
+    try {
+      createUserInDir(DIR19, BOB_USER, BOB_PASS);
+      const admin19 = makeClient(server19.base);
+      const bob19 = makeClient(server19.base);
+      const anon19 = makeClient(server19.base);
+      eq((await admin19.login(ADMIN_USER, ADMIN_PASS)).status, 200, "Connexion admin sur le serveur 19 (Telegram)");
+      eq((await bob19.login(BOB_USER, BOB_PASS)).status, 200, "Connexion de bob sur le serveur 19 (Telegram)");
+      const CHAT19 = "-1001234567890";
+      const forChat19 = () => telegramDeliveries.filter((d) => d.body?.chat_id === CHAT19);
+
+      const cfg19 = await admin19.request("GET", "/api/config");
+      check(
+        cfg19.status === 200 && cfg19.data?.telegramConfigured === true && !JSON.stringify(cfg19.data).includes(TG_TOKEN),
+        "GET /api/config signale Telegram configuré sans jamais exposer le jeton"
+      );
+
+      eq((await anon19.request("POST", "/api/settings/test-telegram")).status, 401, "POST /api/settings/test-telegram sans session refusé (401)");
+      eq((await bob19.request("POST", "/api/settings/test-telegram")).status, 403, "POST /api/settings/test-telegram refusé à un compte non-admin (403)");
+
+      let res19 = await admin19.request("POST", "/api/settings/test-telegram");
+      check(res19.status === 200 && res19.data?.ok === true, "POST /api/settings/test-telegram envoie un message de test (admin)");
+      const testMsg = await waitForTelegram(
+        (d) => d.body?.chat_id === CHAT19 && /Test tk-cdn/.test(d.body?.text || ""),
+        "message de test Telegram"
+      );
+      check(
+        testMsg.body.message_thread_id === 42 && testMsg.method === "POST" && /\/bot123456:TEST-telegram-token-0123456789\/sendMessage$/.test(testMsg.url),
+        "Message Telegram envoyé à l'API Bot avec le chat, le sujet (topic) et le jeton du bot"
+      );
+
+      // Panne Telegram : réponse d'erreur claire, le serveur reste disponible.
+      telegramFailMode = true;
+      res19 = await admin19.request("POST", "/api/settings/test-telegram");
+      check(
+        res19.status === 502 && /Envoi Telegram impossible/.test(res19.data?.error || "") && !JSON.stringify(res19.data).includes(TG_TOKEN),
+        "Échec d'envoi Telegram : réponse 502 claire, jeton absent de la réponse"
+      );
+      telegramFailMode = false;
+      eq((await admin19.request("GET", "/api/config")).status, 200, "Après un échec Telegram, le serveur répond toujours normalement");
+
+      // Vidéo prête : un seul message pour ce média.
+      const readyMedia = await uploadMedia(admin19, server19.base, samplePath, "Telegram prête.mp4", 2);
+      const readyMsg = await waitForTelegram(
+        (d) => d.body?.chat_id === CHAT19 && /Vidéo prête/.test(d.body?.text || "") && (d.body?.text || "").includes(readyMedia.id),
+        "notification vidéo prête Telegram"
+      );
+      check(
+        readyMsg.body.text.includes("Telegram prête.mp4") && /Durée :/.test(readyMsg.body.text),
+        "Vidéo prête : message Telegram avec le nom du média, la durée et l'identifiant"
+      );
+      await sleep(200);
+      eq(
+        forChat19().filter((d) => /Vidéo prête/.test(d.body?.text || "") && (d.body?.text || "").includes(readyMedia.id)).length,
+        1,
+        "Vidéo prête : un seul message Telegram pour ce média (anti-doublon)"
+      );
+
+      // Job en échec : un seul message pour ce job.
+      const badId = crypto.randomUUID();
+      const badForm = new FormData();
+      badForm.append("seg", "2");
+      badForm.append("video", new Blob([Buffer.from("ceci n'est pas une vidéo")], { type: "video/mp4" }), "Telegram échec.mp4");
+      const badRes = await fetch(`${server19.base}/upload?id=${encodeURIComponent(badId)}&seg=2`, {
+        method: "POST",
+        headers: { cookie: admin19.cookie },
+        body: badForm,
+      });
+      check(badRes.status === 202, "Vidéo invalide acceptée puis traitée (202)");
+      const badJob = await waitJob(admin19, badId);
+      eq(badJob?.status, "error", "Vidéo invalide : job en échec");
+      const errMsg = await waitForTelegram(
+        (d) => d.body?.chat_id === CHAT19 && /Échec/.test(d.body?.text || "") && (d.body?.text || "").includes(badId),
+        "notification d'échec Telegram"
+      );
+      check(
+        errMsg.body.text.includes("Telegram échec.mp4") && /ID :/.test(errMsg.body.text),
+        "Job en échec : message Telegram avec le nom du média, la raison et l'identifiant"
+      );
+      await sleep(200);
+      eq(
+        forChat19().filter((d) => /Échec/.test(d.body?.text || "") && (d.body?.text || "").includes(badId)).length,
+        1,
+        "Job en échec : un seul message Telegram pour ce job (anti-doublon)"
+      );
+
+      // Cookie TikTok expiré : une seule alerte malgré deux échecs, puis retour à la normale.
+      await mockConfig({ tiktokSessionExpired: true });
+      const libFail1 = await admin19.request("DELETE", "/api/library", { json: { ids: ["999999999"] } });
+      const libFail2 = await admin19.request("DELETE", "/api/library", { json: { ids: ["999999999"] } });
+      check(libFail1.status === 502 && libFail2.status === 502, "Bibliothèque TikTok en erreur de session : deux réponses 502");
+      const tkMsg = await waitForTelegram(
+        (d) => d.body?.chat_id === CHAT19 && /Cookie TikTok expiré/.test(d.body?.text || ""),
+        "alerte cookie TikTok Telegram"
+      );
+      check(/TIKTOK_COOKIE/.test(tkMsg.body.text), "Cookie TikTok expiré : message Telegram clair avec TIKTOK_COOKIE");
+      await sleep(250);
+      eq(
+        forChat19().filter((d) => /Cookie TikTok expiré/.test(d.body?.text || "")).length,
+        1,
+        "Cookie TikTok expiré : une seule alerte malgré deux échecs successifs"
+      );
+      await mockConfig({ tiktokSessionExpired: false });
+      const libOk = await admin19.request("DELETE", "/api/library", { json: { ids: ["999999999"] } });
+      const tkOkMsg = await waitForTelegram(
+        (d) => d.body?.chat_id === CHAT19 && /TikTok répond de nouveau/.test(d.body?.text || ""),
+        "retour à la normale TikTok Telegram"
+      );
+      check(
+        libOk.status !== 502 && /valide/.test(tkOkMsg.body.text),
+        "Cookie TikTok rétabli : notification de retour à la normale"
+      );
+      await admin19.request("DELETE", "/api/library", { json: { ids: ["999999999"] } });
+      await sleep(200);
+      eq(
+        forChat19().filter((d) => /TikTok répond de nouveau/.test(d.body?.text || "")).length,
+        1,
+        "Retour TikTok : un seul message de rétablissement"
+      );
+
+      // Bot non configuré : rien n'est envoyé, le serveur répond proprement.
+      const adminNoTg = makeClient(server1.base);
+      eq((await adminNoTg.login(ADMIN_USER, ADMIN_PASS)).status, 200, "Connexion admin sur le serveur 1 sans Telegram");
+      const cfgNoTg = await adminNoTg.request("GET", "/api/config");
+      check(cfgNoTg.data?.telegramConfigured === false, "Serveur sans variables Telegram : configuré = false");
+      const noTgTest = await adminNoTg.request("POST", "/api/settings/test-telegram");
+      check(
+        noTgTest.status === 503 && /TELEGRAM_BOT_TOKEN/.test(noTgTest.data?.error || ""),
+        "Bot non configuré : test Telegram refusé proprement (503) sans rien envoyer"
+      );
+
+      // Interface : bouton de test dans l'onglet Workers.
+      const tgUiHtml = fs.readFileSync(path.join(ROOT, "public", "index.html"), "utf8");
+      const tgUiJs = fs.readFileSync(path.join(ROOT, "public", "js", "workers.js"), "utf8");
+      check(
+        /id="workersTelegramTest"/.test(tgUiHtml) && /Envoyer un test/.test(tgUiHtml) && /\/api\/settings\/test-telegram/.test(tgUiJs),
+        "Dashboard : bouton « Envoyer un test » Telegram dans l'onglet Workers"
+      );
+
+      // Module Telegram seul (processus séparé) : anti-doublon, rafales,
+      // options on/off, échec d'envoi sans plantage et jeton jamais journalisé.
+      const telegramModuleUrl = `file://${path.join(ROOT, "lib", "telegram.js")}`;
+      const telegramProbe = (env, body) =>
+        runCommand(
+          process.execPath,
+          ["--input-type=module", "-e", `const tg = await import(${JSON.stringify(telegramModuleUrl)});\n${body}`],
+          { cwd: ROOT, env: { ...process.env, TELEGRAM_API_BASE: TELEGRAM_BASE, ...env }, timeoutMs: 20_000 }
+        );
+      const probeJson = (probeResult) => {
+        const match = /PROBE_JSON=(\{.*\})/.exec(probeResult.output || "");
+        try {
+          return match ? JSON.parse(match[1]) : null;
+        } catch {
+          return null;
+        }
+      };
+
+      const probeBasic = await telegramProbe(
+        {
+          TELEGRAM_BOT_TOKEN: TG_TOKEN,
+          TELEGRAM_CHAT_ID: "42:7",
+          TELEGRAM_MIN_INTERVAL_MS: "0",
+          TELEGRAM_MAX_MESSAGES_PER_MINUTE: "20",
+        },
+        `
+const out = {};
+const readyJob = { id: "u-ready-1", name: "Vidéo unitaire", duration: 75 };
+out.ready1 = tg.notifyJobReady(readyJob);
+out.ready2 = tg.notifyJobReady(readyJob);
+out.err1 = tg.notifyJobError({ id: "u-err-1", name: "Échec unitaire" }, "Panne simulée");
+out.err2 = tg.notifyJobError({ id: "u-err-1", name: "Échec unitaire" }, "Panne simulée");
+out.lost1 = tg.notifyWorkerLost({ id: "u-lost-1", name: "Perdu unitaire", workerName: "Worker A" }, "bail dépassé");
+out.lost2 = tg.notifyWorkerLost({ id: "u-lost-1", name: "Perdu unitaire", workerName: "Worker A" }, "bail dépassé");
+out.tk1 = tg.notifyTikTokSessionError("HTTP 401");
+out.tk2 = tg.notifyTikTokSessionError("HTTP 401");
+await tg.flushTelegram();
+out.tkOk1 = tg.notifyTikTokSuccess();
+out.tkOk2 = tg.notifyTikTokSuccess();
+await tg.flushTelegram();
+out.status = tg.telegramStatus();
+console.log("PROBE_JSON=" + JSON.stringify(out));`
+      );
+      const basic = probeJson(probeBasic);
+      check(
+        probeBasic.status === 0 && basic &&
+          basic.ready1 === true && basic.ready2 === false &&
+          basic.err1 === true && basic.err2 === false &&
+          basic.lost1 === true && basic.lost2 === false &&
+          basic.tk1 === true && basic.tk2 === false &&
+          basic.tkOk1 === true && basic.tkOk2 === false &&
+          basic.status?.configured === true && basic.status?.ready === true,
+        "Module Telegram : anti-doublon prêt / erreur / worker / TikTok et retour à la normale une seule fois"
+      );
+      const unitMsgs = telegramDeliveries.filter((d) => d.body?.chat_id === "42");
+      check(
+        unitMsgs.length === 5 &&
+          unitMsgs.every((d) => d.body.message_thread_id === 7) &&
+          /Vidéo prête : Vidéo unitaire/.test(unitMsgs[0]?.body?.text || "") &&
+          /1 min 15 s/.test(unitMsgs[0]?.body?.text || "") &&
+          /Échec : Échec unitaire/.test(unitMsgs[1]?.body?.text || "") &&
+          /Worker perdu : Worker A/.test(unitMsgs[2]?.body?.text || "") &&
+          /Cookie TikTok expiré/.test(unitMsgs[3]?.body?.text || "") &&
+          /TikTok répond de nouveau/.test(unitMsgs[4]?.body?.text || "") &&
+          !unitMsgs.some((d) => d.raw.includes(TG_TOKEN)),
+        "Module Telegram : cinq messages exactement (prêt, erreur, worker, alerte TikTok, rétablissement), sans le jeton"
+      );
+
+      const probeBurst = await telegramProbe(
+        {
+          TELEGRAM_BOT_TOKEN: TG_TOKEN,
+          TELEGRAM_CHAT_ID: "43",
+          TELEGRAM_MIN_INTERVAL_MS: "0",
+          TELEGRAM_MAX_MESSAGES_PER_MINUTE: "2",
+        },
+        `
+const out = {};
+for (let i = 0; i < 4; i++) out["e" + i] = tg.notifyJobError({ id: "burst-" + i, name: "Rafale " + i }, "Panne " + i);
+await tg.flushTelegram();
+console.log("PROBE_JSON=" + JSON.stringify(out));`
+      );
+      await sleep(100);
+      eq(
+        telegramDeliveries.filter((d) => d.body?.chat_id === "43").length,
+        2,
+        "Module Telegram : rafale de 4 messages limitée à 2 par minute (anti-spam)"
+      );
+      check(probeBurst.status === 0 && probeJson(probeBurst)?.e3 === true, "Module Telegram : la limite de rafale ne bloque jamais l'appelant");
+
+      const probeFail = await telegramProbe(
+        {
+          TELEGRAM_BOT_TOKEN: TG_TOKEN,
+          TELEGRAM_CHAT_ID: "44",
+          TELEGRAM_API_BASE: "http://127.0.0.1:1",
+          TELEGRAM_MIN_INTERVAL_MS: "0",
+          TELEGRAM_MAX_MESSAGES_PER_MINUTE: "10",
+        },
+        `
+const out = {};
+out.first = tg.notifyJobReady({ id: "fail-job-1", name: "Hors ligne" });
+await tg.flushTelegram();
+out.second = tg.notifyJobError({ id: "fail-job-2", name: "Après échec" }, "Toujours là");
+await tg.flushTelegram();
+out.status = tg.telegramStatus();
+console.log("PROBE_JSON=" + JSON.stringify(out));`
+      );
+      const failed = probeJson(probeFail);
+      check(
+        probeFail.status === 0 && failed?.first === true && failed?.second === true &&
+          failed?.status?.configured === true &&
+          /\[telegram\] envoi impossible/.test(probeFail.output || "") &&
+          !probeFail.output.includes(TG_TOKEN) &&
+          !/Unhandled|ERR_UNHANDLED/i.test(probeFail.output || ""),
+        "Module Telegram : échec d'envoi journalisé sans plantage, jeton jamais journalisé"
+      );
+
+      const deliveriesBeforeDisabled = telegramDeliveries.length;
+      const probeDisabled = await telegramProbe(
+        { TELEGRAM_BOT_TOKEN: "", TELEGRAM_CHAT_ID: "" },
+        `
+const out = {};
+out.ready = tg.notifyJobReady({ id: "off-1", name: "Off" });
+out.err = tg.notifyJobError({ id: "off-1" }, "Panne");
+out.lost = tg.notifyWorkerLost({ id: "off-1" }, "bail");
+out.tk = tg.notifyTikTokSessionError("401");
+out.tkOk = tg.notifyTikTokSuccess();
+out.test = await tg.sendTelegramTest();
+await tg.flushTelegram();
+out.status = tg.telegramStatus();
+console.log("PROBE_JSON=" + JSON.stringify(out));`
+      );
+      const disabledProbe = probeJson(probeDisabled);
+      check(
+        probeDisabled.status === 0 && disabledProbe &&
+          disabledProbe.ready === false && disabledProbe.err === false &&
+          disabledProbe.lost === false && disabledProbe.tk === false &&
+          disabledProbe.test?.ok === false && /pas configuré/.test(disabledProbe.test?.error || "") &&
+          disabledProbe.status?.configured === false &&
+          telegramDeliveries.length === deliveriesBeforeDisabled,
+        "Module Telegram : bot non configuré = tout désactivé, aucun message envoyé, aucune erreur"
+      );
+
+      const probeFlags = await telegramProbe(
+        {
+          TELEGRAM_BOT_TOKEN: TG_TOKEN,
+          TELEGRAM_CHAT_ID: "46",
+          TELEGRAM_NOTIFY_READY: "off",
+          TELEGRAM_NOTIFY_ERRORS: "off",
+          TELEGRAM_NOTIFY_TIKTOK: "off",
+          TELEGRAM_NOTIFY_WORKER: "off",
+          TELEGRAM_MIN_INTERVAL_MS: "0",
+        },
+        `
+const out = {};
+out.ready = tg.notifyJobReady({ id: "flag-1", name: "Flag" });
+out.err = tg.notifyJobError({ id: "flag-2" }, "Panne");
+out.lost = tg.notifyWorkerLost({ id: "flag-3" }, "bail");
+out.tk = tg.notifyTikTokSessionError("401");
+out.test = await tg.sendTelegramTest();
+await tg.flushTelegram();
+out.status = tg.telegramStatus();
+console.log("PROBE_JSON=" + JSON.stringify(out));`
+      );
+      const flagsProbe = probeJson(probeFlags);
+      check(
+        probeFlags.status === 0 && flagsProbe &&
+          flagsProbe.ready === false && flagsProbe.err === false &&
+          flagsProbe.lost === false && flagsProbe.tk === false &&
+          flagsProbe.test?.ok === true &&
+          flagsProbe.status?.ready === false && flagsProbe.status?.errors === false &&
+          flagsProbe.status?.tiktok === false && flagsProbe.status?.worker === false,
+        "Module Telegram : TELEGRAM_NOTIFY_*=off coupe chaque alerte mais le test manuel fonctionne"
+      );
+      await sleep(100);
+      const flagMsgs = telegramDeliveries.filter((d) => d.body?.chat_id === "46");
+      check(
+        flagMsgs.length === 1 && /Test tk-cdn/.test(flagMsgs[0]?.body?.text || ""),
+        "Module Telegram : alertes coupées par variable = seul le message de test part"
+      );
+
+      const logs19 = (server19.logs || []).join("");
+      check(!logs19.includes(TG_TOKEN), "Journaux du serveur Telegram : le jeton du bot n'apparaît jamais");
+    } finally {
+      await mockConfig({ tiktokSessionExpired: false }).catch(() => {});
+      telegramFailMode = false;
+      await stopServer(server19);
+    }
+  }
+
   console.log("8. Vérification finale des journaux et du stockage local");
   const allLogs = [...mongooseLogs(mock.logs), ...serverLogs].join("\n");
   check(!allLogs.includes(ADMIN_PASS) && !allLogs.includes(BOB_PASS), "Aucun mot de passe en clair dans les journaux");
@@ -10591,6 +10991,10 @@ console.log(JSON.stringify({
     mock.child.kill("SIGTERM");
   } catch {
     // déjà arrêté
+  }
+  if (telegramMock) {
+    telegramMock.close();
+    telegramMock.closeAllConnections?.();
   }
 }
 

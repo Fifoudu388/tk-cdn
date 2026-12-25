@@ -1,5 +1,19 @@
 # Journal des modifications
 
+## Notifications Telegram (vidéo prête, erreur, cookie TikTok, worker perdu)
+
+- **Nouveau module `lib/telegram.js`** : le serveur envoie un message via l'API Bot Telegram (appel HTTPS avec `fetch`, aucune dépendance ajoutée) dans quatre cas :
+  - **Vidéo prête** quand un job de conversion ou de téléchargement se termine avec succès (nom du média, durée, identifiant).
+  - **Échec** quand un job passe en erreur (nom, raison courte, identifiant).
+  - **Cookie TikTok expiré ou invalide** dès que TikTok refuse la session (`lib/tiktok.js`), avec **une seule alerte par 24 h** tant que le problème reste, puis un message unique « TikTok répond de nouveau correctement » au rétablissement.
+  - **Worker perdu** (bail dépassé dans `lib/workers.js`), avec une seule alerte par job et par heure.
+- **Configuration par variables d'environnement uniquement** : `TELEGRAM_BOT_TOKEN` et `TELEGRAM_CHAT_ID` (ou `-1001234567890:42` pour un sujet de groupe forum). Sans les deux, aucune notification n'est envoyée et rien ne plante. `TELEGRAM_NOTIFY_READY`, `TELEGRAM_NOTIFY_ERRORS`, `TELEGRAM_NOTIFY_TIKTOK` et `TELEGRAM_NOTIFY_WORKER` (`on` par défaut, `off` pour couper) activent ou coupent chaque type d'alerte. Le jeton n'est jamais affiché dans les journaux, l'API ou le Dashboard.
+- **Anti-spam et robustesse** : un seul message prêt et un seul message d'échec par job, un seul worker perdu par job et par heure, un délai minimal entre deux messages (1 s par défaut) et au plus 10 messages par minute. Les envois passent par une petite file en arrière-plan avec un délai maximal de 5 s ; un échec Telegram est seulement journalisé et ne fait jamais échouer un job ni une requête.
+- **Test** : route admin `POST /api/settings/test-telegram` (`401` sans session, `403` non-admin, `503` si Telegram n'est pas configuré, `502` si l'envoi échoue, `200` sinon) et carte **Notifications Telegram** avec le bouton **Envoyer un test** dans l'onglet Workers. `GET /api/config` expose seulement `telegramConfigured` (jamais le jeton).
+- **Worker** : `lib/telegram.js` est ajouté au paquet worker (`lib/worker-package.js`) car `lib/tiktok.js` l'importe ; les notifications restent pilotées par les variables du serveur.
+- **Tests** : `node tests/full/test-full.mjs` passe avec `FULL_TESTS_OK (1010 vérifications)`. Nouveaux cas avec un mock local de l'API Bot Telegram (aucun réseau réel) : message de test admin (chat + sujet + jeton), refus 401/403, panne Telegram (502 puis serveur disponible), vidéo prête et job en échec notifiés une seule fois, cookie TikTok expiré (une seule alerte malgré deux échecs) puis rétablissement unique, worker perdu sur le serveur 5, bot non configuré (503, rien envoyé), module seul (anti-doublon, rafale limitée, options `off`, échec d'envoi sans plantage, jeton absent des journaux et des messages), et présence du bouton de test dans l'onglet Workers.
+- **À vérifier par Rafael** : ajouter `TELEGRAM_BOT_TOKEN` et `TELEGRAM_CHAT_ID` sur Wispbyte, redéployer, puis dans l'onglet **Workers** cliquer sur **Envoyer un test** (le message doit arriver sur Telegram). Ensuite lancer une vidéo (message « Vidéo prête ») et vérifier qu'une seule alerte arrive par événement.
+
 ## Taille des sources HLS (playlist M3U8) affichée dans Médias
 
 - **Problème** : un média converti depuis une playlist HLS n'a pas de taille annoncée (`job.size` restait `null`) ; la colonne Taille de Médias affichait « — ».

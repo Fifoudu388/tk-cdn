@@ -307,6 +307,22 @@ Le bouton **Libérer l'espace** ouvre une confirmation qui liste les éléments 
 - `GET /api/storage` — `401` sans session, `403` pour un compte non-admin, sinon rapport JSON `{ ok, generatedAt, limits: { diskBytes, ramBytes }, disk: { totalBytes, freeBytes, usedBytes } | null, totals: { usedBytes, removableBytes, protectedBytes, files }, groups: [ { id, label, description, bytes, removableBytes, protectedBytes, entries: [ { name, path, purpose, bytes, files, removable, impact, kind } ] } ] }`.
 - `POST /api/storage/cleanup` — mêmes droits (`401`/`403`) ; supprime les éléments supprimables et renvoie `{ ok, freedBytes, removedFiles, removed, skipped, report }` où `report` est le rapport actualisé.
 
+## Notifications Telegram
+
+Le serveur peut envoyer un message Telegram quand une vidéo est prête, quand un traitement échoue, quand le cookie TikTok expire (puis quand TikTok répond de nouveau) et quand un worker disparaît (bail dépassé). Les messages partent directement du serveur vers l'API Bot Telegram (aucune dépendance en plus).
+
+Variables à ajouter sur Wispbyte (ou dans `.env`) :
+
+- `TELEGRAM_BOT_TOKEN` : jeton du bot créé avec @BotFather.
+- `TELEGRAM_CHAT_ID` : identifiant du chat de destination. Pour un sujet (topic) d'un groupe forum : `-1001234567890:42`.
+- `TELEGRAM_NOTIFY_READY`, `TELEGRAM_NOTIFY_ERRORS`, `TELEGRAM_NOTIFY_TIKTOK`, `TELEGRAM_NOTIFY_WORKER` : `on` (défaut) ou `off` pour couper chaque type d'alerte.
+
+Sans `TELEGRAM_BOT_TOKEN` et `TELEGRAM_CHAT_ID`, les notifications sont désactivées et le serveur continue normalement. Le jeton n'est jamais affiché dans les journaux, l'API ni le Dashboard.
+
+Anti-spam : un seul message « vidéo prête » et un seul message « échec » par job, une seule alerte cookie TikTok par 24 h tant que le cookie reste invalide (un message unique de retour à la normale quand TikTok répond de nouveau), une seule alerte « worker perdu » par job et par heure, et au plus 10 messages par minute. Un échec d'envoi Telegram est seulement journalisé (délai maximal 5 s) : il ne fait jamais échouer un job ni une requête.
+
+Test : dans l'onglet **Workers** (admin), la carte **Notifications Telegram** propose **Envoyer un test** (`POST /api/settings/test-telegram`, réservé à l'administrateur) ; sans configuration, un message indique les variables à ajouter.
+
 ## Récupérer une vidéo après la perte du serveur
 
 1. Avant de quitter un serveur (ou régulièrement), ouvrir **Contenus** et cliquer sur **Archive** pour chaque vidéo, ou sélectionner plusieurs vidéos puis **Exporter la sélection**. Si Dropbox est configuré, chaque vidéo prête y est aussi envoyée automatiquement (et le bouton **Envoyer sur Dropbox** permet de renvoyer une archive). Garder les fichiers `.zip` hors du serveur (ordinateur, disque externe, Dropbox).

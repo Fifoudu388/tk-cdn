@@ -13,6 +13,8 @@
   const dropboxBackupBtn = $("workersDropboxBackup");
   const dropboxRestoreBtn = $("workersDropboxRestore");
   const dropboxMessageEl = $("workersDropboxMessage");
+  const telegramTestBtn = $("workersTelegramTest");
+  const telegramMessageEl = $("workersTelegramMessage");
   const dropboxRestoreDialog = $("workerDropboxRestoreDialog");
   const dropboxRestoreCancel = $("workerDropboxRestoreCancel");
   const dropboxRestoreOk = $("workerDropboxRestoreOk");
@@ -101,6 +103,34 @@
     dropboxMessageEl.className = `callout ${kind}`;
     dropboxMessageEl.dataset.kind = kind;
     dropboxMessageEl.hidden = !text;
+  }
+
+  function showTelegramMessage(text, kind = "ok") {
+    if (!telegramMessageEl) return;
+    telegramMessageEl.textContent = text || "";
+    telegramMessageEl.className = `callout ${kind}`;
+    telegramMessageEl.dataset.kind = kind;
+    telegramMessageEl.hidden = !text;
+  }
+
+  async function sendTelegramTestMessage() {
+    if (!telegramTestBtn || telegramTestBtn.disabled) return;
+    telegramTestBtn.disabled = true;
+    telegramTestBtn.textContent = "Envoi…";
+    showTelegramMessage("Envoi du message de test sur Telegram…", "info");
+    try {
+      const response = await fetch("/api/settings/test-telegram", { method: "POST" });
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(payload.error || `Erreur HTTP ${response.status}`);
+      showTelegramMessage("Message de test envoyé sur Telegram. Vérifie le chat Telegram.", "ok");
+      toast("Message de test Telegram envoyé.", "ok");
+    } catch (err) {
+      showTelegramMessage(`Test Telegram impossible : ${err.message}`, "error");
+      toast(`Test Telegram impossible : ${err.message}`, "error");
+    } finally {
+      telegramTestBtn.disabled = false;
+      telegramTestBtn.textContent = "Envoyer un test";
+    }
   }
 
   function formatDateTime(ms) {
@@ -611,6 +641,7 @@
   refreshBtn?.addEventListener("click", () => load().finally(schedule));
   updateAllBtn?.addEventListener("click", () => requestUpdate({ all: true }));
   dropboxBackupBtn?.addEventListener("click", () => sendAllToDropbox());
+  telegramTestBtn?.addEventListener("click", () => sendTelegramTestMessage());
   dropboxRestoreBtn?.addEventListener("click", () => openDropboxRestoreDialog());
   dropboxRestoreCancel?.addEventListener("click", () => dropboxRestoreDialog?.close());
   dropboxRestoreDialog?.addEventListener("click", (event) => {
