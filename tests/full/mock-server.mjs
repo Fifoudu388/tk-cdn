@@ -17,6 +17,8 @@ const config = {
   dropboxFail: false,
   dropboxListFail: false,
   cdnFail: false,
+  // Retarde les réponses de la liste TikTok (simulation d'une bibliothèque lente).
+  tiktokListDelayMs: 0,
 };
 
 function readBody(req) {
@@ -144,6 +146,7 @@ const server = http.createServer(async (req, res) => {
         dropboxFail: false,
         dropboxListFail: false,
         cdnFail: false,
+        tiktokListDelayMs: 0,
       });
       return json(res, 200, { ok: true });
     }
@@ -199,10 +202,13 @@ const server = http.createServer(async (req, res) => {
 
     if (pathname === "/tiktok/api/v3/bm/material/list/" && req.method === "POST") {
       hits.materialList++;
+      const data = JSON.parse((await readBody(req)).toString("utf8") || "{}");
+      if (config.tiktokListDelayMs > 0) {
+        await new Promise((resolve) => setTimeout(resolve, config.tiktokListDelayMs));
+      }
       if (config.tiktokListFail) {
         return json(res, 200, { code: 40002, msg: "Bibliothèque indisponible (simulation)" });
       }
-      const data = JSON.parse((await readBody(req)).toString("utf8") || "{}");
       const page = Math.max(1, Number(data.page) || 1);
       const size = 50;
       const all = materialInfos().reverse();

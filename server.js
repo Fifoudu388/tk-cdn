@@ -1116,6 +1116,12 @@ const segmentLookupAttempts = new Map();
 const segmentLookupResults = new Map();
 const segmentLookupPending = new Map();
 const SEGMENT_LOOKUP_RETRY_MS = 5000;
+// Après une recherche terminée sans retrouver tous les segments (images
+// supprimées, autre compte, scan trop long), on attend avant de relancer un
+// scan complet de la bibliothèque : sans cela, chaque ouverture du player ou
+// chaque tentative relançait un scan de 250 pages et la route répondait 503
+// sans fin (serveur saturé, 502 Cloudflare).
+const SEGMENT_LOOKUP_FAILED_COOLDOWN_MS = 60_000;
 const LOCAL_SEGMENT_RE = /^seg_\d{5}\.ts$/;
 
 // Chemin d'un fichier de segment .ts rangé avec le contenu (archive qui
@@ -1167,6 +1173,16 @@ async function resolveJobSegments(job, { force = false } = {}) {
     return job;
   }
   const now = Date.now();
+  const previousLookup = segmentLookupResults.get(job.id);
+  if (
+    !force &&
+    previousLookup?.at &&
+    now - previousLookup.at < SEGMENT_LOOKUP_FAILED_COOLDOWN_MS
+  ) {
+    // Recherche récente infructueuse : ne relance pas de scan, la route
+    // répond 502 avec la raison au lieu de 503 en boucle.
+    return job;
+  }
   const lastAttempt = segmentLookupAttempts.get(job.id) || 0;
   if (!force && now - lastAttempt < SEGMENT_LOOKUP_RETRY_MS) return job;
   segmentLookupAttempts.set(job.id, now);
@@ -1186,7 +1202,11 @@ async function resolveJobSegments(job, { force = false } = {}) {
   }
   const task = (async () => {
   try {
-    const found = await lookupLibraryImages({ names, fileIds });
+    const found = await lookupLibraryImages({
+      names,
+      fileIds,
+      timeoutMs: config.tiktokScanTimeoutMs,
+    });
     let changed = false;
     let foundWithUri = 0;
     let foundWithoutUri = 0;
@@ -1233,6 +1253,7 @@ async function resolveJobSegments(job, { force = false } = {}) {
       foundWithoutUri,
       missing: missing.filter((segment) => !segment.webUri).length,
       truncated: Boolean(found.truncated),
+      timedOut: Boolean(found.timedOut),
       scannedPages: Number(found.scannedPages) || 0,
       error: null,
     });
@@ -1245,6 +1266,7 @@ async function resolveJobSegments(job, { force = false } = {}) {
       foundWithoutUri: 0,
       missing: missing.length,
       truncated: false,
+      timedOut: false,
       scannedPages: 0,
       error: err.userMessage || err.message || "erreur TikTok",
     });
@@ -1299,6 +1321,8 @@ function missingSegmentIssue(job) {
     reason = "TikTok n'est pas configuré (TIKTOK_ORG_ID, TIKTOK_COOKIE).";
   } else if (diag?.error) {
     reason = `Recherche TikTok impossible (${String(diag.error).slice(0, 90)}).`;
+  } else if (diag?.timedOut) {
+    reason = `Recherche dans la bibliothèque TikTok arrêtée après ${Math.round(config.tiktokScanTimeoutMs / 1000)} s (trop lente) : ${diag.foundWithUri} image(s) trouvée(s) sur ${diag.requested}.`;
   } else if (diag && diag.foundWithUri === 0 && diag.foundWithoutUri > 0) {
     reason = `${diag.foundWithoutUri} image(s) trouvée(s) dans la bibliothèque TikTok mais sans lien web_uri exploitable (TikTok n'a pas renvoyé d'URL d'image).`;
   } else if (diag) {
@@ -4154,7 +4178,11 @@ app.get("/api/public/player/:jobId/master.m3u8", async (req, res) => {
         : { urls: new Map(), missing: [], resolving: false };
     if (resolution.missing.length > 0) {
       if (resolution.resolving) return sendPlaylistPreparing(res);
-      return sendPublicTextError(res, 502, "Segment indisponible.");
+      return sendPublicTextError(
+        res,
+        502,
+        `Segment indisponible : URLs TikTok introuvables ou expirées pour ${resolution.missing.length} segment(s) sur ${remoteUris.length}. Vérifie TIKTOK_COOKIE puis recharge la page.`
+      );
     }
     const urls = resolution.urls;
     const query = encodeURIComponent(token);

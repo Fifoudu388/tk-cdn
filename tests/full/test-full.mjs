@@ -10925,6 +10925,170 @@ console.log("PROBE_JSON=" + JSON.stringify(out));`
     }
   }
 
+  console.log("7w. Lecture publique : recherche TikTok bornée, cooldown et messages clairs");
+  {
+    const DIR20 = path.join(FULL_DIR, "run20");
+    fs.mkdirSync(DIR20, { recursive: true });
+    const seedImages20 = Array.from({ length: 600 }, (_, index) => ({
+      webUri: `seed20_${index}`,
+      name: `seed20-${index}`,
+    }));
+    await mockCall("/__mock/seed-images", { method: "POST", json: { images: seedImages20 } });
+    await mockConfig({ tiktokListDelayMs: 500 });
+    let server20 = null;
+    try {
+      server20 = await startServer(DIR20, 3330, { TIKTOK_SCAN_TIMEOUT_MS: "800" });
+      const admin20 = makeClient(server20.base);
+      const anon20 = makeClient(server20.base);
+      eq((await admin20.login(ADMIN_USER, ADMIN_PASS)).status, 200, "Connexion admin sur le serveur 20 (lecture bornée)");
+      // Envoi rapide : la lenteur simulée ne concerne que les scans de lecture.
+      await mockConfig({ tiktokListDelayMs: 0 });
+      const stuckMedia20 = await uploadMedia(admin20, server20.base, samplePath, "Ancien média sans web_uri.mp4", 2);
+      const media20 = await admin20.request("GET", "/api/media");
+      const item20 = media20.data?.items?.find((item) => item.id === stuckMedia20.id);
+      const shareToken20 = new URL(item20?.publicPlayerUrl || "http://x/", "http://x").searchParams.get("t") || "";
+      check(Boolean(shareToken20), "Serveur 20 : lien public stable du média prêt");
+      // Le serveur garde le job terminé en mémoire : on l'arrête pour relire le
+      // job.json réécrit (ancien format sans web_uri) au démarrage suivant.
+      await stopServer(server20);
+      const jobDir20 = path.join(DIR20, "outputs", stuckMedia20.id);
+      const jobFile20 = path.join(jobDir20, "job.json");
+      const jobDisk20 = JSON.parse(fs.readFileSync(jobFile20, "utf8"));
+      // Les images du média sont retirées de la bibliothèque simulée : la
+      // recherche par nom/file_id ne pourra rien retrouver (cas d'un vieux
+      // média dont les images TikTok ont disparu).
+      for (const entry of jobDisk20.segments) {
+        if (entry.webUri) {
+          await mockCall("/__mock/delete-image", { method: "POST", json: { webUri: entry.webUri } });
+        }
+      }
+      jobDisk20.segments = jobDisk20.segments.map((entry) => ({ segment: entry.segment, name: entry.name }));
+      fs.writeFileSync(jobFile20, JSON.stringify(jobDisk20));
+      await mockConfig({ tiktokListDelayMs: 500 });
+      server20 = await startServer(DIR20, 3330, { TIKTOK_SCAN_TIMEOUT_MS: "800" });
+      eq((await admin20.login(ADMIN_USER, ADMIN_PASS)).status, 200, "Reconnexion admin après redémarrage du serveur 20");
+      const visit20 = await openPublicPlayer(anon20, stuckMedia20.id, shareToken20);
+      check(
+        visit20.res.status === 200 && Boolean(visit20.play?.token),
+        "Serveur 20 : player public ouvert pour un média aux segments sans web_uri"
+      );
+      const startedFirst20 = Date.now();
+      const playlist20 = await anon20.request(
+        "GET",
+        `/api/public/player/${stuckMedia20.id}/master.m3u8?t=${encodeURIComponent(visit20.play?.token || "")}`
+      );
+      const elapsedFirst20 = Date.now() - startedFirst20;
+      const text20 = String(playlist20.data || "");
+      check(
+        playlist20.status === 502 &&
+          /Recherche dans la bibliothèque TikTok arrêtée/.test(text20) &&
+          /sans image TikTok/.test(text20) &&
+          elapsedFirst20 < 4000,
+        `Serveur 20 : recherche TikTok bornée (502 clair en ${elapsedFirst20} ms, pas de 503 en boucle)`
+      );
+      await mockConfig({ tiktokListDelayMs: 0 });
+      // Le serveur lit la bibliothèque en arrière-plan au démarrage : attendre
+      // que cette lecture initiale soit finie avant de compter les appels.
+      const lastHits20 = { value: -1 };
+      await waitFor(
+        async () => {
+          const value = (await mockState()).hits.materialList;
+          const stable = value === lastHits20.value;
+          lastHits20.value = value;
+          return stable;
+        },
+        8000,
+        "fin de la lecture initiale de la bibliothèque du serveur 20"
+      );
+      const hitsBeforeSecond20 = (await mockState()).hits.materialList;
+      const startedSecond20 = Date.now();
+      const again20 = await anon20.request(
+        "GET",
+        `/api/public/player/${stuckMedia20.id}/master.m3u8?t=${encodeURIComponent(visit20.play?.token || "")}`
+      );
+      const elapsedSecond20 = Date.now() - startedSecond20;
+      const hitsAfterSecond20 = (await mockState()).hits.materialList;
+      check(
+        again20.status === 502 &&
+          /Recherche dans la bibliothèque TikTok arrêtée/.test(String(again20.data || "")) &&
+          elapsedSecond20 < 1500 &&
+          hitsAfterSecond20 === hitsBeforeSecond20,
+        "Serveur 20 : aucun nouveau scan TikTok pendant le délai de reprise (502 immédiat)"
+      );
+      const serverLogs20 = (server20.logs || []).join("");
+      check(
+        !/Unhandled|ERR_UNHANDLED/i.test(serverLogs20),
+        "Serveur 20 : aucun rejet non géré après l'arrêt du scan"
+      );
+
+      // Sonde module : résolution d'URLs bornée, échec mémorisé puis nouvelle tentative différée.
+      const tiktokModuleUrl20 = `file://${path.join(ROOT, "lib", "tiktok.js")}`;
+      const probeDir20 = path.join(DIR20, "probe");
+      fs.mkdirSync(probeDir20, { recursive: true });
+      await mockConfig({ tiktokListDelayMs: 500 });
+      const urlProbe20 = await runCommand(
+        process.execPath,
+        [
+          "--import",
+          path.join(ROOT, "tests/full/hook.mjs"),
+          "--input-type=module",
+          "-e",
+          `const tk = await import(${JSON.stringify(tiktokModuleUrl20)});\nconst out = {};\nconst t0 = Date.now();\nconst first = await tk.resolveImageUrlsBounded(["missing-uri-20a", "missing-uri-20b"], { waitMs: 5000 });\nout.firstMs = Date.now() - t0;\nout.firstMissing = first.missing.length;\nout.firstResolving = first.resolving;\nconst t1 = Date.now();\nconst second = await tk.resolveImageUrlsBounded(["missing-uri-20a", "missing-uri-20b"], { waitMs: 5000 });\nout.secondMs = Date.now() - t1;\nout.secondMissing = second.missing.length;\nout.secondResolving = second.resolving;\nlet threw = false;\ntry { await tk.resolveImageUrls(["missing-uri-20a", "missing-uri-20b"], { timeoutMs: 1000 }); } catch (err) { threw = /URLs TikTok introuvables/.test(err.message); }\nout.threw = threw;\nconsole.log("PROBE_JSON=" + JSON.stringify(out));`,
+        ],
+        {
+          cwd: ROOT,
+          env: {
+            ...process.env,
+            DATA_DIR: probeDir20,
+            TIKTOK_ORG_ID: "org_test_integration",
+            TIKTOK_COOKIE: "csrftoken=x; sessionid=y",
+            TIKTOK_SCAN_TIMEOUT_MS: "600",
+            MOCK_BASE,
+          },
+          timeoutMs: 20_000,
+        }
+      );
+      const urlMatch20 = /PROBE_JSON=(\{.*\})/.exec(urlProbe20.output || "");
+      let urlOut20 = null;
+      try {
+        urlOut20 = urlMatch20 ? JSON.parse(urlMatch20[1]) : null;
+      } catch {
+        urlOut20 = null;
+      }
+      check(
+        urlProbe20.status === 0 && urlOut20 &&
+          urlOut20.firstMissing === 2 && urlOut20.firstResolving === false &&
+          urlOut20.firstMs < 3000 &&
+          urlOut20.secondMissing === 2 && urlOut20.secondResolving === false &&
+          urlOut20.secondMs < 500 &&
+          urlOut20.threw === true &&
+          !/Unhandled|ERR_UNHANDLED/i.test(urlProbe20.output || ""),
+        "Module TikTok : résolution d'URLs bornée dans le temps, échec mémorisé et nouvel essai différé"
+      );
+
+      const playerUi20 = fs.readFileSync(path.join(ROOT, "public", "js", "player.js"), "utf8");
+      const tiktokLib20 = fs.readFileSync(path.join(ROOT, "lib", "tiktok.js"), "utf8");
+      const serverSrc20 = fs.readFileSync(path.join(ROOT, "server.js"), "utf8");
+      const configSrc20 = fs.readFileSync(path.join(ROOT, "lib", "config.js"), "utf8");
+      check(
+        /timeoutMs = config\.tiktokScanTimeoutMs/.test(tiktokLib20) &&
+          /controller\.abort\(\)/.test(tiktokLib20) &&
+          /URL_SCAN_FAILED_COOLDOWN_MS = 30_000/.test(tiktokLib20) &&
+          /timedOut/.test(tiktokLib20) &&
+          /TIKTOK_SCAN_TIMEOUT_MS/.test(configSrc20) &&
+          /SEGMENT_LOOKUP_FAILED_COOLDOWN_MS = 60_000/.test(serverSrc20) &&
+          /previousLookup\?\.at/.test(serverSrc20) &&
+          /pas encore prête sur le serveur \(HTTP 503\)/.test(playerUi20) &&
+          /Le serveur n'a pas pu préparer la vidéo \(HTTP \$\{check\.status\}\)/.test(playerUi20),
+        "Lecture : scans TikTok bornés dans le temps, délais de reprise, 502 clair et message 503 lisible dans le player"
+      );
+    } finally {
+      await mockConfig({ tiktokListDelayMs: 0 }).catch(() => {});
+      await stopServer(server20);
+      await mockCall("/__mock/reset", { method: "POST", json: {} }).catch(() => {});
+    }
+  }
+
   console.log("8. Vérification finale des journaux et du stockage local");
   const allLogs = [...mongooseLogs(mock.logs), ...serverLogs].join("\n");
   check(!allLogs.includes(ADMIN_PASS) && !allLogs.includes(BOB_PASS), "Aucun mot de passe en clair dans les journaux");

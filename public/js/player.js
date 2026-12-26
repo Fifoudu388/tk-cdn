@@ -311,6 +311,20 @@ async function main() {
           : "Vidéo introuvable : ce contenu a peut-être été supprimé."
       );
     }
+    if (check.status === 503) {
+      // Les tentatives automatiques sont terminées : la vidéo n'est pas prête
+      // côté serveur (préparation ou recherche des segments en cours).
+      return fail(
+        "La vidéo n'est pas encore prête sur le serveur (HTTP 503). Réessaie dans quelques instants."
+      );
+    }
+    if (check.status === 502 || check.status === 504) {
+      return fail(
+        text && text.length < 400
+          ? text
+          : `Le serveur n'a pas pu préparer la vidéo (HTTP ${check.status}). Réessaie dans quelques instants.`
+      );
+    }
     return fail(
       text && text.length < 400
         ? text
