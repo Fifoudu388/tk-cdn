@@ -11166,6 +11166,74 @@ console.log("PROBE_JSON=" + JSON.stringify(out));`
     }
   }
 
+  console.log("7y. Bibliothèque TikTok : pages lues en parallèle (même ordre)");
+  {
+    const DIR22 = path.join(FULL_DIR, "run22");
+    fs.mkdirSync(DIR22, { recursive: true });
+    const tiktokModuleUrl22 = `file://${path.join(ROOT, "lib", "tiktok.js")}`;
+    const probeDir22 = path.join(DIR22, "probe");
+    fs.mkdirSync(probeDir22, { recursive: true });
+    await mockConfig({ tiktokListDelayMs: 0 }).catch(() => {});
+    try {
+      const probe22 = await runCommand(
+        process.execPath,
+        [
+          "--import",
+          path.join(ROOT, "tests/full/hook.mjs"),
+          "--input-type=module",
+          "-e",
+          `const tk = await import(${JSON.stringify(tiktokModuleUrl22)});\nconst mock = process.env.MOCK_BASE;\nconst post = (p, body) => fetch(mock + p, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body || {}) }).then((r) => r.json());\nconst state = () => fetch(mock + "/__mock/state").then((r) => r.json());\nconst out = {};\n// 1) 600 images = 12 pages pleines : lecture parallèle, ordre des pages respecté.\nawait post("/__mock/reset", {});\nawait post("/__mock/seed-images", { images: Array.from({ length: 600 }, (_, i) => ({ webUri: "p22_" + i, name: "p22-" + i })) });\nawait post("/__mock/config", { tiktokListDelayMs: 60 });\nlet t0 = Date.now();\nlet images = await tk.listLibrary();\nout.parMs = Date.now() - t0;\nout.parCount = images.length;\nout.parOrdered = images.every((image, i) => image.webUri === "p22_" + (599 - i));\nout.parFirst = images[0]?.webUri || null;\nout.parLast = images[images.length - 1]?.webUri || null;\nlet st = await state();\nout.parHits = st.hits.materialList;\nout.parMaxConcurrent = st.hits.materialListMaxConcurrent;\nout.parMaxPage = Math.max(...st.hits.materialListPages);\n// 2) Petite bibliothèque : 120 images = 3 pages, la dernière incomplète.\nawait post("/__mock/reset", {});\nawait post("/__mock/seed-images", { images: Array.from({ length: 120 }, (_, i) => ({ webUri: "s22_" + i, name: "s22-" + i })) });\nawait post("/__mock/config", { tiktokListDelayMs: 20 });\nimages = await tk.listLibrary();\nout.smallCount = images.length;\nout.smallOrdered = images.every((image, i) => image.webUri === "s22_" + (119 - i));\nst = await state();\nout.smallHits = st.hits.materialList;\nout.smallMaxConcurrent = st.hits.materialListMaxConcurrent;\nconsole.log("PROBE_JSON=" + JSON.stringify(out));`,
+        ],
+        {
+          cwd: ROOT,
+          env: {
+            ...process.env,
+            DATA_DIR: probeDir22,
+            TIKTOK_ORG_ID: "org_test_integration",
+            TIKTOK_COOKIE: "csrftoken=x; sessionid=y",
+            MOCK_BASE,
+          },
+          timeoutMs: 30_000,
+        }
+      );
+      const match22 = /PROBE_JSON=(\{.*\})/.exec(probe22.output || "");
+      let out22 = null;
+      try {
+        out22 = match22 ? JSON.parse(match22[1]) : null;
+      } catch {
+        out22 = null;
+      }
+      check(
+        probe22.status === 0 && out22 && out22.parCount === 600 && out22.parOrdered &&
+          out22.parFirst === "p22_599" && out22.parLast === "p22_0" &&
+          out22.parMaxConcurrent >= 4 && out22.parHits >= 12 && out22.parHits <= 20 &&
+          out22.parMaxPage <= 20,
+        "Bibliothèque TikTok : 12 pages lues en parallèle, contenu identique à une lecture séquentielle"
+      );
+      check(
+        out22 && out22.parMs < 450 && out22.smallCount === 120 && out22.smallOrdered &&
+          out22.smallMaxConcurrent >= 2 && out22.smallHits <= 20,
+        `Bibliothèque TikTok : lecture parallèle plus rapide (${out22?.parMs} ms pour 12 pages à 60 ms) et fin de bibliothèque sur page incomplète`
+      );
+      const tiktokLib22 = fs.readFileSync(path.join(ROOT, "lib", "tiktok.js"), "utf8");
+      const runnerLib22 = fs.readFileSync(path.join(ROOT, "lib", "worker-runner.js"), "utf8");
+      const pipelineLib22 = fs.readFileSync(path.join(ROOT, "lib", "pipeline.js"), "utf8");
+      const serverLib22 = fs.readFileSync(path.join(ROOT, "server.js"), "utf8");
+      check(
+        /export async function listLibrary[\s\S]{0,700}scanLibraryPages\(\{/.test(tiktokLib22) &&
+          /scheduleReport\(false\);/.test(runnerLib22) &&
+          !/await sendContentToDropbox/.test(pipelineLib22) &&
+          /void sendContentToDropbox\(job\.id, \{ automatic: true \}\)/.test(pipelineLib22) &&
+          /function localSegmentSet/.test(serverLib22) &&
+          /job\.status === "queued" \? queuePositions\(listJobs\(\)\)/.test(serverLib22),
+        "Perf : bibliothèque lue en parallèle, progression worker regroupée, sauvegarde Dropbox non bloquante, segments locaux listés une fois et file calculée seulement pour les jobs en attente"
+      );
+    } finally {
+      await mockConfig({ tiktokListDelayMs: 0 }).catch(() => {});
+      await mockCall("/__mock/reset", { method: "POST", json: {} }).catch(() => {});
+    }
+  }
+
   console.log("8. Vérification finale des journaux et du stockage local");
   const allLogs = [...mongooseLogs(mock.logs), ...serverLogs].join("\n");
   check(!allLogs.includes(ADMIN_PASS) && !allLogs.includes(BOB_PASS), "Aucun mot de passe en clair dans les journaux");

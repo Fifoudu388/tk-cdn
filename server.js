@@ -1136,6 +1136,19 @@ function hasLocalSegment(jobId, segmentFile) {
   const target = localSegmentPath(jobId, segmentFile);
   return Boolean(target && fs.existsSync(target));
 }
+// Segments .ts rangés avec le contenu, listés une seule fois par requête :
+// les routes de playlist évitent ainsi un existsSync par segment (des milliers
+// pour un film de 1000+ segments).
+function localSegmentSet(jobId) {
+  const id = String(jobId || "").toLowerCase();
+  if (!UUID_RE.test(id)) return new Set();
+  try {
+    const names = fs.readdirSync(path.join(config.outputsDir, id));
+    return new Set(names.filter((name) => LOCAL_SEGMENT_RE.test(name)));
+  } catch {
+    return new Set();
+  }
+}
 function restoredSegmentNumber(value) {
   const match = /-?seg_(\d+)(?:\.ts)?$/i.exec(String(value || ""));
   return match ? Number(match[1]) : null;
@@ -1287,12 +1300,13 @@ async function resolveJobSegments(job, { force = false } = {}) {
 function warmJobPlayback(job) {
   if (!job || !Array.isArray(job.segments) || job.segments.length === 0) return;
   const entries = job.segments.filter((segment) => segment?.segment);
+  const localSegments = localSegmentSet(job.id);
   const remoteUris = () =>
     entries
-      .filter((segment) => segment.webUri && !hasLocalSegment(job.id, segment.segment))
+      .filter((segment) => segment.webUri && !localSegments.has(segment.segment))
       .map((segment) => segment.webUri);
   prefetchImageUrls(remoteUris());
-  if (entries.some((segment) => !segment.webUri && !hasLocalSegment(job.id, segment.segment))) {
+  if (entries.some((segment) => !segment.webUri && !localSegments.has(segment.segment))) {
     void resolveJobSegments(job)
       .then(() => prefetchImageUrls(remoteUris()))
       .catch(() => {});
@@ -3716,7 +3730,9 @@ app.get("/api/jobs/:id", (req, res) => {
   if (!job || !ownsJob(job, req.user)) {
     return res.status(404).json({ error: "Traitement introuvable." });
   }
-  const queue = queuePositions(listJobs()).get(job.id);
+  // La file ne concerne que les jobs encore en attente : inutile de relire la
+  // liste complète des contenus à chaque sondage d'une conversion en cours.
+  const queue = job.status === "queued" ? queuePositions(listJobs()).get(job.id) : null;
   res.setHeader("Cache-Control", "no-store");
   res.json({
     ...publicJob(job),
@@ -3889,13 +3905,14 @@ app.get("/hls/:jobId/:file", async (req, res) => {
     await resolveJobSegments(job);
     const issue = missingSegmentIssue(job);
     if (issue) return res.status(502).type("text/plain").end(issue);
+    const localSegments = localSegmentSet(job.id);
     const remoteUris = job.segments
-      .filter((segment) => !hasLocalSegment(job.id, segment.segment))
+      .filter((segment) => !localSegments.has(segment.segment))
       .map((segment) => segment.webUri);
     const urls = remoteUris.length > 0 ? await resolveImageUrls(remoteUris) : new Map();
     const segmentUrls = {};
     for (const segment of job.segments) {
-      if (hasLocalSegment(job.id, segment.segment)) {
+      if (localSegments.has(segment.segment)) {
         segmentUrls[segment.segment] = `/hls/${job.id}/${encodeURIComponent(segment.segment)}`;
         continue;
       }
@@ -4158,7 +4175,8 @@ app.get("/api/public/player/:jobId/master.m3u8", async (req, res) => {
   // aussitôt (le scan continue en arrière-plan) au lieu de laisser la requête
   // bloquée jusqu'au timeout du navigateur.
   const startedAt = Date.now();
-  if (entries.some((segment) => !segment.webUri && !hasLocalSegment(jobId, segment.segment))) {
+  const localSegments = localSegmentSet(jobId);
+  if (entries.some((segment) => !segment.webUri && !localSegments.has(segment.segment))) {
     await waitAtMost(resolveJobSegments(job), 2500);
   }
   const issue = missingSegmentIssue(job);
@@ -4169,7 +4187,7 @@ app.get("/api/public/player/:jobId/master.m3u8", async (req, res) => {
 
   try {
     const remoteUris = entries
-      .filter((segment) => !hasLocalSegment(jobId, segment.segment))
+      .filter((segment) => !localSegments.has(segment.segment))
       .map((segment) => segment.webUri);
     const waitMs = Math.max(0, PLAYLIST_PREPARE_WAIT_MS - (Date.now() - startedAt));
     const resolution =
@@ -4188,7 +4206,7 @@ app.get("/api/public/player/:jobId/master.m3u8", async (req, res) => {
     const query = encodeURIComponent(token);
     const segmentUrls = {};
     for (const segment of entries) {
-      if (hasLocalSegment(jobId, segment.segment)) {
+      if (localSegments.has(segment.segment)) {
         // Segment .ts fourni par l'archive : servi par tk-cdn, sans TikTok.
         segmentUrls[segment.segment] = `/api/public/player/${jobId}/${encodeURIComponent(segment.segment)}?t=${query}`;
         continue;
