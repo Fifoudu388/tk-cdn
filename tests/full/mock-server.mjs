@@ -8,7 +8,16 @@ const files = new Map(); // remotePath -> { bytes, modified }
 let nextImage = 1;
 let nextFileId = 1001;
 // Compteurs de requêtes pour les tests de performance (cache TikTok).
-const hits = { materialList: 0, imageUpload: 0, imageCreate: 0, imageDelete: 0 };
+const hits = {
+  materialList: 0,
+  imageUpload: 0,
+  imageCreate: 0,
+  imageDelete: 0,
+  // Parallélisme de la liste TikTok : requêtes en cours au maximum et pages demandées.
+  materialListInFlight: 0,
+  materialListMaxConcurrent: 0,
+  materialListPages: [],
+};
 const config = {
   tiktokUploadFail: false,
   tiktokListFail: false,
@@ -138,6 +147,9 @@ const server = http.createServer(async (req, res) => {
       hits.imageUpload = 0;
       hits.imageCreate = 0;
       hits.imageDelete = 0;
+      hits.materialListInFlight = 0;
+      hits.materialListMaxConcurrent = 0;
+      hits.materialListPages = [];
       Object.assign(config, {
         tiktokUploadFail: false,
         tiktokListFail: false,
@@ -201,21 +213,30 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (pathname === "/tiktok/api/v3/bm/material/list/" && req.method === "POST") {
-      hits.materialList++;
       const data = JSON.parse((await readBody(req)).toString("utf8") || "{}");
-      if (config.tiktokListDelayMs > 0) {
-        await new Promise((resolve) => setTimeout(resolve, config.tiktokListDelayMs));
-      }
-      if (config.tiktokListFail) {
-        return json(res, 200, { code: 40002, msg: "Bibliothèque indisponible (simulation)" });
-      }
       const page = Math.max(1, Number(data.page) || 1);
-      const size = 50;
-      const all = materialInfos().reverse();
-      return json(res, 200, {
-        code: 0,
-        data: { material_infos: all.slice((page - 1) * size, page * size) },
-      });
+      hits.materialList++;
+      hits.materialListPages.push(page);
+      hits.materialListInFlight++;
+      if (hits.materialListInFlight > hits.materialListMaxConcurrent) {
+        hits.materialListMaxConcurrent = hits.materialListInFlight;
+      }
+      try {
+        if (config.tiktokListDelayMs > 0) {
+          await new Promise((resolve) => setTimeout(resolve, config.tiktokListDelayMs));
+        }
+        if (config.tiktokListFail) {
+          return json(res, 200, { code: 40002, msg: "Bibliothèque indisponible (simulation)" });
+        }
+        const size = 50;
+        const all = materialInfos().reverse();
+        return json(res, 200, {
+          code: 0,
+          data: { material_infos: all.slice((page - 1) * size, page * size) },
+        });
+      } finally {
+        hits.materialListInFlight--;
+      }
     }
 
     if (pathname === "/tiktok/api/v3/bm/material/delete/" && req.method === "POST") {

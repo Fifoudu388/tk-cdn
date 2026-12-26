@@ -9117,7 +9117,8 @@ console.log(JSON.stringify({
       const playerUi = fs.readFileSync(path.join(ROOT, "public", "js", "player.js"), "utf8");
       check(
         /Traitement de votre média en cours, merci de patienter/.test(playerUi) &&
-          /URL_SCAN_CONCURRENCY = 6/.test(tiktokLib) &&
+          /SCAN_PAGE_CONCURRENCY_MAX = 16/.test(tiktokLib) &&
+          /async function scanLibraryPages/.test(tiktokLib) &&
           /url-cache\.json/.test(tiktokLib) &&
           /prefetchImageUrls/.test(tiktokLib) &&
           /resolveImageUrlsBounded/.test(tiktokLib) &&
@@ -11085,6 +11086,82 @@ console.log("PROBE_JSON=" + JSON.stringify(out));`
     } finally {
       await mockConfig({ tiktokListDelayMs: 0 }).catch(() => {});
       await stopServer(server20);
+      await mockCall("/__mock/reset", { method: "POST", json: {} }).catch(() => {});
+    }
+  }
+
+  console.log("7x. Recherche des segments : pages en parallèle et arrêt précoce");
+  {
+    const DIR21 = path.join(FULL_DIR, "run21");
+    fs.mkdirSync(DIR21, { recursive: true });
+    const tiktokModuleUrl21 = `file://${path.join(ROOT, "lib", "tiktok.js")}`;
+    const probeDir21 = path.join(DIR21, "probe");
+    fs.mkdirSync(probeDir21, { recursive: true });
+    await mockConfig({ tiktokListDelayMs: 0 }).catch(() => {});
+    try {
+      const probe21 = await runCommand(
+        process.execPath,
+        [
+          "--import",
+          path.join(ROOT, "tests/full/hook.mjs"),
+          "--input-type=module",
+          "-e",
+          `const tk = await import(${JSON.stringify(tiktokModuleUrl21)});\nconst mock = process.env.MOCK_BASE;\nconst post = (p, body) => fetch(mock + p, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body || {}) }).then((r) => r.json());\nconst state = () => fetch(mock + "/__mock/state").then((r) => r.json());\nconst out = {};\n// 1) Cible en page 30 sur 1600 images : scan parallèle (8 par défaut) puis séquentiel (1).\nawait post("/__mock/reset", {});\nawait post("/__mock/seed-images", { images: Array.from({ length: 1600 }, (_, i) => ({ webUri: "p21_" + i, name: "p21-" + i })) });\nawait post("/__mock/config", { tiktokListDelayMs: 80 });\nlet t0 = Date.now();\nlet res = await tk.lookupLibraryImages({ names: ["p21-120"], timeoutMs: 20000 });\nout.parMs = Date.now() - t0;\nout.parFound = res.byName.has("p21-120") && res.byName.get("p21-120").webUri === "p21_120";\nout.parScanned = res.scannedPages;\nout.parTruncated = res.truncated;\nout.parTimedOut = res.timedOut;\nlet st = await state();\nout.parHits = st.hits.materialList;\nout.parMaxConcurrent = st.hits.materialListMaxConcurrent;\nout.parMaxPage = Math.max(...st.hits.materialListPages);\nout.parHasPage250 = st.hits.materialListPages.includes(250);\nawait post("/__mock/reset", {});\nawait post("/__mock/seed-images", { images: Array.from({ length: 1600 }, (_, i) => ({ webUri: "p21_" + i, name: "p21-" + i })) });\nawait post("/__mock/config", { tiktokListDelayMs: 80 });\nt0 = Date.now();\nres = await tk.lookupLibraryImages({ names: ["p21-120"], concurrency: 1, timeoutMs: 20000 });\nout.seqMs = Date.now() - t0;\nout.seqFound = res.byName.has("p21-120");\nout.seqScanned = res.scannedPages;\nst = await state();\nout.seqHits = st.hits.materialList;\n// 2) Fin de bibliothèque : 120 images = 3 pages (la 3e incomplète), cible trouvée.\nawait post("/__mock/reset", {});\nawait post("/__mock/seed-images", { images: Array.from({ length: 120 }, (_, i) => ({ webUri: "e21_" + i, name: "e21-" + i })) });\nawait post("/__mock/config", { tiktokListDelayMs: 20 });\nres = await tk.lookupLibraryImages({ names: ["e21-5", "absente-21"], timeoutMs: 10000 });\nout.endFound = res.byName.has("e21-5");\nout.endScanned = res.scannedPages;\nout.endTruncated = res.truncated;\nout.endTimedOut = res.timedOut;\nst = await state();\nout.endHits = st.hits.materialList;\nout.endMaxPage = Math.max(...st.hits.materialListPages);\n// 3) Délai global respecté avec le scan parallèle (pages lentes, cible introuvable).\nawait post("/__mock/reset", {});\nawait post("/__mock/seed-images", { images: Array.from({ length: 600 }, (_, i) => ({ webUri: "t21_" + i, name: "t21-" + i })) });\nawait post("/__mock/config", { tiktokListDelayMs: 300 });\nt0 = Date.now();\nres = await tk.lookupLibraryImages({ names: ["introuvable-21"], timeoutMs: 600 });\nout.toMs = Date.now() - t0;\nout.toTimedOut = res.timedOut;\nout.toScanned = res.scannedPages;\nout.toMaxConcurrent = (await state()).hits.materialListMaxConcurrent;\nconsole.log("PROBE_JSON=" + JSON.stringify(out));`,
+        ],
+        {
+          cwd: ROOT,
+          env: {
+            ...process.env,
+            DATA_DIR: probeDir21,
+            TIKTOK_ORG_ID: "org_test_integration",
+            TIKTOK_COOKIE: "csrftoken=x; sessionid=y",
+            MOCK_BASE,
+          },
+          timeoutMs: 30_000,
+        }
+      );
+      const match21 = /PROBE_JSON=(\{.*\})/.exec(probe21.output || "");
+      let out21 = null;
+      try {
+        out21 = match21 ? JSON.parse(match21[1]) : null;
+      } catch {
+        out21 = null;
+      }
+      check(
+        probe21.status === 0 && out21 && out21.parFound && out21.parMaxConcurrent >= 4 &&
+          out21.parScanned === 30 && out21.parTruncated === false && out21.parTimedOut === false &&
+          out21.parHits >= 30 && out21.parHits <= 55 && out21.parMaxPage <= 45 &&
+          out21.parHasPage250 === false,
+        "Recherche TikTok : pages lues en parallèle (plusieurs requêtes simultanées) et arrêt précoce dès que le segment est trouvé"
+      );
+      check(
+        out21 && out21.seqFound && out21.seqScanned === 30 && out21.seqHits === 30 &&
+          out21.parMs < 1600 && out21.parMs * 1.5 < out21.seqMs,
+        `Recherche TikTok : le scan parallèle est plus rapide que le scan séquentiel (${out21?.parMs} ms contre ${out21?.seqMs} ms)`
+      );
+      check(
+        out21 && out21.endFound && out21.endScanned === 3 && out21.endTruncated === false &&
+          out21.endTimedOut === false && out21.endHits >= 3 && out21.endHits <= 12 &&
+          out21.endMaxPage <= 11,
+        "Recherche TikTok : une page incomplète termine la bibliothèque sans continuer jusqu'à la page 250"
+      );
+      check(
+        out21 && out21.toTimedOut === true && out21.toMs < 1500 &&
+          out21.toScanned <= 8 && out21.toMaxConcurrent >= 4,
+        `Recherche TikTok : délai global respecté avec les pages parallèles (${out21?.toMs} ms, ${out21?.toScanned} page(s))`
+      );
+      const tiktokLib21 = fs.readFileSync(path.join(ROOT, "lib", "tiktok.js"), "utf8");
+      const configSrc21 = fs.readFileSync(path.join(ROOT, "lib", "config.js"), "utf8");
+      check(
+        /async function scanLibraryPages/.test(tiktokLib21) &&
+          /shouldStop/.test(tiktokLib21) &&
+          /endOfLibrary/.test(tiktokLib21) &&
+          /TIKTOK_SCAN_PAGE_CONCURRENCY/.test(configSrc21) &&
+          /tiktokScanPageConcurrency: intEnv\("TIKTOK_SCAN_PAGE_CONCURRENCY", 8, 1, 16\)/.test(configSrc21),
+        "Recherche TikTok : parcours parallèle partagé (recherche par nom et résolution des URLs), concurrence bornée configurable"
+      );
+    } finally {
+      await mockConfig({ tiktokListDelayMs: 0 }).catch(() => {});
       await mockCall("/__mock/reset", { method: "POST", json: {} }).catch(() => {});
     }
   }
