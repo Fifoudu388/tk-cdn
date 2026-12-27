@@ -11234,6 +11234,212 @@ console.log("PROBE_JSON=" + JSON.stringify(out));`
     }
   }
 
+  console.log("7z. Playlist HLS corrompue : jamais servie, réparée depuis les segments");
+  {
+    const DIR23 = path.join(FULL_DIR, "run23");
+    fs.rmSync(DIR23, { recursive: true, force: true });
+    await mockConfig({ tiktokListDelayMs: 0 }).catch(() => {});
+    await mockCall("/__mock/reset", { method: "POST", json: {} }).catch(() => {});
+    const idZ = crypto.randomUUID();
+    const idZ2 = crypto.randomUUID();
+    const tokenZ = crypto.randomBytes(16).toString("base64url");
+    const tokenZ2 = crypto.randomBytes(16).toString("base64url");
+    const makeJobZ = (id, token, name, segments) => ({
+      id,
+      token,
+      name,
+      owner: ADMIN_USER,
+      status: "done",
+      stage: "done",
+      createdAt: Date.now() - 60_000,
+      finishedAt: Date.now() - 30_000,
+      duration: 6,
+      segDuration: 6,
+      segments,
+      segmentsTotal: segments.length,
+      segmentsGenerated: segments.length,
+      segmentsUploaded: segments.length,
+    });
+    const segsZ = [0, 1, 2].map((i) => ({
+      segment: `seg_${String(i).padStart(5, "0")}.ts`,
+      name: `${idZ}-seg_${String(i).padStart(5, "0")}`,
+      webUri: `uriZ${i}`,
+      fileId: `93000${i}`,
+    }));
+    const jobZ = makeJobZ(idZ, tokenZ, "Kirikou playlist 502", segsZ);
+    const jobZ2 = makeJobZ(idZ2, tokenZ2, "Playlist 502 TikTok indisponible", [
+      { segment: "seg_00000.ts", name: `${idZ2}-seg_00000`, webUri: "missinguriZ2", fileId: "931000" },
+      { segment: "seg_00001.ts", name: `${idZ2}-seg_00001`, webUri: "missinguriZ2b", fileId: "931001" },
+    ]);
+    const keyZ = crypto.randomBytes(16);
+    const keyZ2 = crypto.randomBytes(16);
+    for (const [job, key] of [[jobZ, keyZ], [jobZ2, keyZ2]]) {
+      const dir = path.join(DIR23, "outputs", job.id);
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, "job.json"), JSON.stringify(job), { mode: 0o600 });
+      fs.writeFileSync(path.join(dir, "enc.key"), key, { mode: 0o600 });
+      fs.writeFileSync(path.join(dir, "master.m3u8"), "error code: 502\n", { mode: 0o600 });
+    }
+    // Bibliothèque : seules les images de idZ existent (pas celles de idZ2).
+    await mockCall("/__mock/seed-images", {
+      method: "POST",
+      json: {
+        images: [
+          { name: `${idZ}-seg_00000`, webUri: "uriZ0", fileId: "930000" },
+          { name: `${idZ}-seg_00001`, webUri: "uriZ1", fileId: "930001" },
+          { name: `${idZ}-seg_00002`, webUri: "uriZ2", fileId: "930002" },
+        ],
+      },
+    });
+    const server23 = await startServer(DIR23, 3331, { TIKTOK_SCAN_TIMEOUT_MS: "800" });
+    try {
+      const admin23 = makeClient(server23.base);
+      eq((await admin23.login(ADMIN_USER, ADMIN_PASS)).status, 200, "Connexion admin sur le serveur 23 (playlist corrompue)");
+      const contentsZ = await admin23.request("GET", "/api/contents");
+      const itemZ = (contentsZ.data?.contents || []).find((item) => item.id === idZ);
+      const itemZ2 = (contentsZ.data?.contents || []).find((item) => item.id === idZ2);
+      const stableTokenZ = /[?&]t=([^&]+)/.exec(itemZ?.publicPlayerUrl || "")?.[1] || "";
+      const stableTokenZ2 = /[?&]t=([^&]+)/.exec(itemZ2?.publicPlayerUrl || "")?.[1] || "";
+      check(Boolean(stableTokenZ) && Boolean(stableTokenZ2), "Médias de test : liens publics stables disponibles");
+
+      const playlistFileZ = path.join(DIR23, "outputs", idZ, "master.m3u8");
+      const keyFileZ = path.join(DIR23, "outputs", idZ, "enc.key");
+      const repaired = await admin23.request("POST", `/api/contents/${idZ}/repair-playlist`);
+      const repairedText = fs.readFileSync(playlistFileZ, "utf8");
+      check(
+        repaired.status === 200 && repaired.data?.ok === true && repaired.data?.repaired === true &&
+          repaired.data?.valid === true && repaired.data?.segments === 3,
+        "Réparation explicite : playlist corrompue reconstruite depuis les 3 segments"
+      );
+      check(
+        repairedText.startsWith("#EXTM3U\n") &&
+          repairedText.includes(`#EXT-X-KEY:METHOD=AES-128,URI="/key/${idZ}?k=${tokenZ}"`) &&
+          (repairedText.match(/#EXTINF:/g) || []).length === 3 &&
+          repairedText.trimEnd().endsWith("#EXT-X-ENDLIST") &&
+          !repairedText.includes("error code: 502"),
+        "Réparation : fichier master.m3u8 validé (vrai manifeste HLS, clé et 3 segments, aucun corps d'erreur)"
+      );
+      check(fs.readFileSync(keyFileZ).equals(keyZ), "Réparation : clé AES inchangée (aucune reconversion)");
+      const repairedAgain = await admin23.request("POST", `/api/contents/${idZ}/repair-playlist`);
+      check(
+        repairedAgain.status === 200 && repairedAgain.data?.repaired === false && repairedAgain.data?.valid === true,
+        "Réparation : une playlist déjà valide n'est pas modifiée"
+      );
+
+      // On corrompt de nouveau la playlist : la lecture publique doit la réparer à la volée.
+      fs.writeFileSync(playlistFileZ, "error code: 502\n", { mode: 0o600 });
+      const anon23 = makeClient(server23.base, IP_A);
+      const visit23 = await openPublicPlayer(anon23, idZ, stableTokenZ);
+      const play23 = visit23.play || {};
+      const pubPlaylist23 = await anon23.request(
+        "GET",
+        `/api/public/player/${idZ}/master.m3u8?t=${encodeURIComponent(play23.token || "")}`
+      );
+      const pubText23 = String(pubPlaylist23.data || "");
+      check(
+        visit23.res.status === 200 && Boolean(play23.token) &&
+          pubPlaylist23.status === 200 &&
+          /application\/vnd\.apple\.mpegurl/i.test(pubPlaylist23.headers.get("content-type") || "") &&
+          /no-store/i.test(pubPlaylist23.headers.get("cache-control") || "") &&
+          pubText23.startsWith("#EXTM3U\n") &&
+          (pubText23.match(/https:\/\/mockcdn\.tiktok\.test\//g) || []).length === 3 &&
+          pubText23.includes(`/api/public/player/${idZ}/key?t=${encodeURIComponent(play23.token || "")}`) &&
+          !pubText23.includes("error code: 502"),
+        "Lecture publique : playlist corrompue jamais servie, reconstruite avec les URLs TikTok signées fraîches (3 segments)"
+      );
+      check(
+        fs.readFileSync(playlistFileZ, "utf8").startsWith("#EXTM3U\n") &&
+          !fs.readFileSync(playlistFileZ, "utf8").includes("error code: 502"),
+        "Lecture publique : fichier master.m3u8 stocké réparé au passage"
+      );
+      const seg23Url = (cdnSegmentUrls(pubText23)[0] || "").replace(
+        "https://mockcdn.tiktok.test",
+        `${MOCK_BASE}/cdn`
+      );
+      const seg23 = await fetch(seg23Url);
+      const seg23Bytes = Buffer.from(await seg23.arrayBuffer());
+      check(
+        seg23.status === 200 &&
+          /image\/png/i.test(seg23.headers.get("content-type") || "") &&
+          seg23Bytes.length > 0,
+        "Lecture publique : premier segment téléchargeable via l'URL signée fraîche du CDN TikTok simulé"
+      );
+
+      // Playlist supprimée : reconstruite aussi à la volée (/hls privé et lien direct admin).
+      fs.rmSync(playlistFileZ, { force: true });
+      const hls23 = await admin23.request("GET", `/hls/${idZ}/master.m3u8`);
+      check(
+        hls23.status === 200 && String(hls23.data).startsWith("#EXTM3U\n") &&
+          String(hls23.data).includes("mockcdn.tiktok.test") &&
+          fs.existsSync(playlistFileZ) && fs.readFileSync(playlistFileZ, "utf8").startsWith("#EXTM3U\n"),
+        "Playlist supprimée : reconstruite et réécrite à la volée sur /hls sans reconvertir"
+      );
+      fs.writeFileSync(playlistFileZ, "error code: 502\n", { mode: 0o600 });
+      const linkZ = await admin23.request("GET", `/api/contents/${idZ}/direct-link`);
+      const directZ = await admin23.request("GET", String(linkZ.data?.url || "/inexistant"));
+      check(
+        linkZ.status === 200 && directZ.status === 200 &&
+          String(directZ.data).startsWith("#EXTM3U\n") &&
+          String(directZ.data).includes(`/hls-direct/${idZ}/seg_00000.ts`) &&
+          !String(directZ.data).includes("error code: 502"),
+        "Lien direct admin : playlist corrompue remplacée par un manifeste valide pointant sur tk-cdn"
+      );
+
+      // TikTok indisponible : erreur claire, non cachée, jamais de faux manifeste.
+      const visitZ2 = await openPublicPlayer(anon23, idZ2, stableTokenZ2);
+      const playZ2 = visitZ2.play || {};
+      const pubZ2 = await anon23.request(
+        "GET",
+        `/api/public/player/${idZ2}/master.m3u8?t=${encodeURIComponent(playZ2.token || "")}`
+      );
+      const pubTextZ2 = String(pubZ2.data || "");
+      check(
+        visitZ2.res.status === 200 && Boolean(playZ2.token) &&
+          pubZ2.status === 502 &&
+          /Segment indisponible|URLs TikTok introuvables|recherche/i.test(pubTextZ2) &&
+          !pubTextZ2.startsWith("#EXTM3U") && !pubTextZ2.includes("error code: 502") &&
+          /no-store/i.test(pubZ2.headers.get("cache-control") || ""),
+        "TikTok indisponible : erreur 502 claire et sans cache, jamais le corps d'erreur servi comme playlist"
+      );
+
+      // Contrôles statiques : validation avant écriture et réparation sur toutes les routes.
+      const serverSrc23 = fs.readFileSync(path.join(ROOT, "server.js"), "utf8");
+      const pipelineSrc23 = fs.readFileSync(path.join(ROOT, "lib", "pipeline.js"), "utf8");
+      const playlistSrc23 = fs.readFileSync(path.join(ROOT, "lib", "playlist.js"), "utf8");
+      const archiveSrc23 = fs.readFileSync(path.join(ROOT, "lib", "archive.js"), "utf8");
+      check(
+        /export function ensureValidPlaylist/.test(playlistSrc23) &&
+          /async function readValidStoredPlaylist/.test(serverSrc23) &&
+          /async function loadOrRepairStoredPlaylist/.test(serverSrc23) &&
+          /\/api\/contents\/:id\/repair-playlist/.test(serverSrc23) &&
+          /loadOrRepairStoredPlaylist\(job, jobDir\)/.test(serverSrc23) &&
+          /loadOrRepairStoredPlaylist\(\s*job,\s*path\.join\(config\.outputsDir, jobId\)\s*\)/.test(serverSrc23) &&
+          /loadOrRepairStoredPlaylist\(job, path\.dirname\(playlistPath\)\)/.test(serverSrc23) &&
+          /ensureJobPlaylist\(jobDir, playlistPath/.test(pipelineSrc23) &&
+          /validateWorkerPlaylist\(masterData\.toString\("utf8"\)/.test(archiveSrc23),
+        "Playlist : contenu validé avant écriture (worker, archive, pipeline) et réparé avant service sur toutes les routes"
+      );
+      const playerSrc23 = fs.readFileSync(path.join(ROOT, "public", "js", "player.js"), "utf8");
+      check(
+        /const readable =/.test(playerSrc23) &&
+          /\^error code:\\s\*\\d\+\\s\*\$/.test(playerSrc23) &&
+          /Le serveur n'a pas pu préparer la vidéo \(HTTP \$\{check\.status\}\)/.test(playerSrc23),
+        "Player : le corps d'erreur brut de Cloudflare (« error code: 502 ») n'est plus affiché, le message HTTP clair est utilisé"
+      );
+      const logs23 = (server23.logs || []).join("");
+      check(
+        !/Unhandled|ERR_UNHANDLED/i.test(logs23) &&
+          /playlist stockée absente ou invalide : reconstruite/.test(logs23) &&
+          !logs23.includes(tokenZ) && !logs23.includes(tokenZ2),
+        "Réparation : journal clair, aucune erreur non gérée, jetons stables absents des journaux"
+      );
+    } finally {
+      await stopServer(server23);
+      await mockConfig({ tiktokListDelayMs: 0 }).catch(() => {});
+      await mockCall("/__mock/reset", { method: "POST", json: {} }).catch(() => {});
+    }
+  }
+
   console.log("8. Vérification finale des journaux et du stockage local");
   const allLogs = [...mongooseLogs(mock.logs), ...serverLogs].join("\n");
   check(!allLogs.includes(ADMIN_PASS) && !allLogs.includes(BOB_PASS), "Aucun mot de passe en clair dans les journaux");

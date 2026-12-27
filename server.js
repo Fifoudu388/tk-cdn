@@ -96,7 +96,7 @@ import {
   updateMediaItem,
   verifyPublicPlayToken,
 } from "./lib/media.js";
-import { rewritePlaylist, validateWorkerPlaylist } from "./lib/playlist.js";
+import { ensureValidPlaylist, rewritePlaylist, validateWorkerPlaylist } from "./lib/playlist.js";
 import { renderPublicFolderError, renderPublicFolderPage } from "./lib/public-folder.js";
 import {
   buildPublicMediaList,
@@ -606,6 +606,11 @@ app.post("/api/workers/jobs/:id/complete", express.json({ limit: "2mb" }), async
     if (playlistError) {
       const status = /Aucun segment/.test(playlistError) ? 409 : 400;
       return res.status(status).json({ error: playlistError });
+    }
+    // Double contrôle avant écriture : le fichier stocké ne doit jamais
+    // contenir autre chose qu'un manifeste HLS valide pour ce job.
+    if (validateWorkerPlaylist(playlist, job) !== null || !playlist.startsWith("#EXTM3U")) {
+      return res.status(400).json({ error: "Playlist invalide envoyée par le worker." });
     }
     const jobDir = path.join(config.outputsDir, id);
     const playlistPath = path.join(jobDir, "master.m3u8");
@@ -1149,6 +1154,48 @@ function localSegmentSet(jobId) {
     return new Set();
   }
 }
+// Lit une playlist stockée sur le disque et ne l'accepte que si c'est un vrai
+// manifeste HLS valide pour ce job. Retourne null si le fichier manque, est
+// trop gros ou contient autre chose (corps d'erreur 502, page HTML, JSON,
+// corps vide...).
+const MAX_STORED_PLAYLIST_BYTES = 1_000_000;
+async function readValidStoredPlaylist(playlistPath, job) {
+  try {
+    const stat = await fsp.stat(playlistPath);
+    if (!stat.isFile() || stat.size < 20 || stat.size > MAX_STORED_PLAYLIST_BYTES) return null;
+    const text = await fsp.readFile(playlistPath, "utf8");
+    return validateWorkerPlaylist(text, job) === null ? text : null;
+  } catch {
+    return null;
+  }
+}
+
+async function writeStoredPlaylist(playlistPath, playlist) {
+  const dir = path.dirname(playlistPath);
+  const tmpPath = path.join(
+    dir,
+    `.master.m3u8.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`
+  );
+  await fsp.writeFile(tmpPath, playlist, { encoding: "utf8", mode: 0o600 });
+  await fsp.rename(tmpPath, playlistPath);
+}
+
+// Playlist du contenu, réparée à la volée si le fichier stocké est absent ou
+// corrompu : reconstruite depuis les segments déjà connus du job (sans
+// reconvertir la vidéo), validée puis réécrite. Lève une erreur claire si la
+// reconstruction est impossible.
+async function loadOrRepairStoredPlaylist(job, jobDir) {
+  const playlistPath = path.join(jobDir, "master.m3u8");
+  const stored = await readValidStoredPlaylist(playlistPath, job);
+  if (stored !== null) return { playlist: stored, repaired: false };
+  const { playlist } = ensureValidPlaylist(null, job);
+  await writeStoredPlaylist(playlistPath, playlist);
+  console.warn(
+    `[job ${job.id}] playlist stockée absente ou invalide : reconstruite depuis ${Array.isArray(job.segments) ? job.segments.length : 0} segment(s), sans reconvertir.`
+  );
+  return { playlist, repaired: true };
+}
+
 function restoredSegmentNumber(value) {
   const match = /-?seg_(\d+)(?:\.ts)?$/i.exec(String(value || ""));
   return match ? Number(match[1]) : null;
@@ -2534,10 +2581,7 @@ app.get("/api/contents/:id/direct-link", (req, res) => {
   if (job.status !== "done" || !Array.isArray(job.segments) || job.segments.length === 0) {
     return res.status(409).json({ error: "Ce contenu n'est pas prêt à être lu." });
   }
-  if (
-    !fs.existsSync(path.join(config.outputsDir, id, "master.m3u8")) ||
-    !fs.existsSync(path.join(config.outputsDir, id, "enc.key"))
-  ) {
+  if (!fs.existsSync(path.join(config.outputsDir, id, "enc.key"))) {
     return res.status(404).json({ error: "Fichiers du contenu introuvables." });
   }
   const token = createDirectLinkToken(id);
@@ -2545,6 +2589,49 @@ app.get("/api/contents/:id/direct-link", (req, res) => {
     url: `/hls-direct/${id}/master.m3u8?t=${encodeURIComponent(token)}`,
     expiresInSeconds: Math.floor(DIRECT_LINK_TTL_MS / 1000),
   });
+});
+
+// Répare la playlist stockée d'un média (master.m3u8 absent ou invalide) sans
+// reconvertir la vidéo : reconstruction depuis les segments déjà envoyés du
+// job, validation stricte puis réécriture atomique. La clé AES et les segments
+// TikTok ne sont pas modifiés.
+app.post("/api/contents/:id/repair-playlist", async (req, res) => {
+  res.setHeader("Cache-Control", "no-store");
+  const id = String(req.params.id || "").toLowerCase();
+  if (!UUID_RE.test(id)) {
+    return res.status(400).json({ error: "Identifiant de contenu invalide." });
+  }
+  const job = getJob(id);
+  if (!job || !ownsJob(job, req.user)) {
+    return res.status(404).json({ error: "Contenu introuvable." });
+  }
+  if (job.status !== "done" || !Array.isArray(job.segments) || job.segments.length === 0) {
+    return res.status(409).json({ error: "Ce contenu n'est pas prêt à être lu." });
+  }
+  const jobDir = path.join(config.outputsDir, id);
+  if (!fs.existsSync(path.join(jobDir, "enc.key"))) {
+    return res.status(409).json({
+      error:
+        "La clé AES (enc.key) est absente : la playlist ne suffit pas pour lire ce média, il faut renvoyer la vidéo.",
+    });
+  }
+  try {
+    const { repaired } = await loadOrRepairStoredPlaylist(job, jobDir);
+    const segments = job.segments.length;
+    res.json({
+      ok: true,
+      id,
+      repaired,
+      valid: true,
+      segments,
+      message: repaired
+        ? `Playlist reconstruite et validée depuis ${segments} segment(s) déjà envoyés, sans reconvertir la vidéo.`
+        : "La playlist stockée est déjà valide.",
+    });
+  } catch (err) {
+    console.error(`[repair-playlist ${id}]`, err.message);
+    res.status(502).json({ error: `Playlist impossible à reconstruire : ${err.message}` });
+  }
 });
 
 app.patch("/api/contents/:id", express.json(), async (req, res) => {
@@ -3899,7 +3986,6 @@ app.get("/hls/:jobId/:file", async (req, res) => {
     return res.sendFile(target);
   }
   const playlistPath = path.join(config.outputsDir, job.id, "master.m3u8");
-  if (!fs.existsSync(playlistPath)) return res.status(404).end("Introuvable");
 
   try {
     await resolveJobSegments(job);
@@ -3920,7 +4006,7 @@ app.get("/hls/:jobId/:file", async (req, res) => {
       if (!cdnUrl) throw new Error("Segment indisponible.");
       segmentUrls[segment.segment] = cdnUrl;
     }
-    const storedPlaylist = await fsp.readFile(playlistPath, "utf8");
+    const { playlist: storedPlaylist } = await loadOrRepairStoredPlaylist(job, path.dirname(playlistPath));
     const playlist = rewritePlaylist(storedPlaylist, job, {
       keyUri: `/key/${jobId}?k=${encodeURIComponent(job.token)}`,
       segmentUrls,
@@ -3967,16 +4053,16 @@ app.get("/hls-direct/:jobId/master.m3u8", async (req, res) => {
   if (job.status !== "done" || !Array.isArray(job.segments) || job.segments.length === 0 || !job.token) {
     return res.status(404).end("Introuvable");
   }
-  const playlistPath = path.join(config.outputsDir, jobId, "master.m3u8");
-  if (!fs.existsSync(playlistPath)) return res.status(404).end("Introuvable");
-
   try {
     const query = encodeURIComponent(token);
     const segmentUrls = {};
     for (const segment of job.segments) {
       segmentUrls[segment.segment] = `/hls-direct/${jobId}/${encodeURIComponent(segment.segment)}?t=${query}`;
     }
-    const storedPlaylist = await fsp.readFile(playlistPath, "utf8");
+    const { playlist: storedPlaylist } = await loadOrRepairStoredPlaylist(
+      job,
+      path.join(config.outputsDir, jobId)
+    );
     const playlist = rewritePlaylist(storedPlaylist, job, {
       keyUri: `/hls-direct/${jobId}/key?t=${query}`,
       segmentUrls,
@@ -4160,8 +4246,7 @@ app.get("/api/public/player/:jobId/master.m3u8", async (req, res) => {
   if (!access) return;
   const { job, jobId, token } = access;
   const jobDir = path.join(config.outputsDir, jobId);
-  const playlistPath = path.join(jobDir, "master.m3u8");
-  if (!fs.existsSync(playlistPath) || !fs.existsSync(path.join(jobDir, "enc.key"))) {
+  if (!fs.existsSync(path.join(jobDir, "enc.key"))) {
     return sendPublicTextError(res, 404, "Vidéo introuvable ou retirée.");
   }
   const entries = Array.isArray(job.segments)
@@ -4215,7 +4300,17 @@ app.get("/api/public/player/:jobId/master.m3u8", async (req, res) => {
       if (!cdnUrl) return sendPublicTextError(res, 502, "Segment indisponible.");
       segmentUrls[segment.segment] = cdnUrl;
     }
-    const storedPlaylist = await fsp.readFile(playlistPath, "utf8");
+    let storedPlaylist;
+    try {
+      ({ playlist: storedPlaylist } = await loadOrRepairStoredPlaylist(job, jobDir));
+    } catch (repairErr) {
+      console.error(`[public player ${jobId}] playlist stockée invalide :`, repairErr.message);
+      return sendPublicTextError(
+        res,
+        502,
+        "Playlist du média illisible et reconstruction impossible depuis les segments. Vérifie que les segments sont toujours dans la bibliothèque TikTok puis recharge la page."
+      );
+    }
     const playlist = rewritePlaylist(storedPlaylist, job, {
       keyUri: `/api/public/player/${jobId}/key?t=${query}`,
       segmentUrls,
@@ -4324,7 +4419,7 @@ function sharedFolderItemFromState(access, token, state, rawId) {
   if (!job || !ownsJob(job, { username: access.username })) return null;
   if (job.status !== "done" || !Array.isArray(job.segments) || job.segments.length === 0) return null;
   const jobDir = path.join(config.outputsDir, id);
-  if (!fs.existsSync(path.join(jobDir, "master.m3u8")) || !fs.existsSync(path.join(jobDir, "enc.key"))) {
+  if (!fs.existsSync(path.join(jobDir, "enc.key"))) {
     return null;
   }
   const title =

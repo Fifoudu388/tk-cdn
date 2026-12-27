@@ -283,6 +283,11 @@ async function main() {
   }
   if (!check.ok) {
     const text = check.text;
+    // Cloudflare et certains proxys remplacent le corps des réponses 5xx par
+    // « error code: 502 » : ce n'est pas un message lisible, on préfère le
+    // message clair ci-dessous au lieu d'afficher ce corps brut.
+    const readable =
+      text && text.length < 400 && !/^error code:\s*\d+\s*$/i.test(text.trim()) ? text : "";
     if (check.status === 401) {
       return fail(
         isPublic
@@ -292,16 +297,14 @@ async function main() {
     }
     if (check.status === 403) {
       return fail(
-        text && text.length < 400
-          ? text
-          : "Jeton de lecture refusé (autre appareil, autre connexion ou jeton invalide). Recharge le player."
+        readable ||
+          "Jeton de lecture refusé (autre appareil, autre connexion ou jeton invalide). Recharge le player."
       );
     }
     if (check.status === 410) {
       return fail(
-        text && text.length < 400
-          ? text
-          : "Jeton de lecture expiré (4 heures). Recharge le player pour en obtenir un nouveau."
+        readable ||
+          "Jeton de lecture expiré (4 heures). Recharge le player pour en obtenir un nouveau."
       );
     }
     if (check.status === 404) {
@@ -320,15 +323,12 @@ async function main() {
     }
     if (check.status === 502 || check.status === 504) {
       return fail(
-        text && text.length < 400
-          ? text
-          : `Le serveur n'a pas pu préparer la vidéo (HTTP ${check.status}). Réessaie dans quelques instants.`
+        readable ||
+          `Le serveur n'a pas pu préparer la vidéo (HTTP ${check.status}). Réessaie dans quelques instants.`
       );
     }
     return fail(
-      text && text.length < 400
-        ? text
-        : `Impossible de charger la vidéo (HTTP ${check.status}).`
+      readable || `Impossible de charger la vidéo (HTTP ${check.status}).`
     );
   }
 
