@@ -141,6 +141,9 @@ function makeServerEnv(dir, port, extra = {}) {
     DROPBOX_APP_SECRET: "dbx_test_secret",
     DROPBOX_REFRESH_TOKEN: "dbx_test_refresh",
     DROPBOX_BACKUP_INTERVAL_MINUTES: "60",
+    // Le battement de cœur des liens TikTok est testé séparément : différé
+    // pendant les tests serveur pour ne pas fausser les compteurs du mock.
+    TIKTOK_URL_REFRESH_INITIAL_DELAY_SECONDS: "3600",
     // Délai sans données court pour tester un lien bloqué sans attendre 60 s.
     REMOTE_IDLE_TIMEOUT_MS: "1500",
     // Les serveurs de test téléchargent depuis le mock sur 127.0.0.1.
@@ -11365,6 +11368,335 @@ console.log("PROBE_JSON=" + JSON.stringify(out));`
       }).catch(() => {});
       await mockCall("/__mock/reset", { method: "POST", json: {} }).catch(() => {});
     }
+  }
+
+  console.log("7y3. Battement de cœur des liens TikTok : rotation, plafond, non-prêts, passage unique, arrêt propre");
+  {
+    const DIR25 = path.join(FULL_DIR, "run25");
+    const probeDir25 = path.join(DIR25, "probe");
+    fs.rmSync(DIR25, { recursive: true, force: true });
+    fs.mkdirSync(probeDir25, { recursive: true });
+    const urlRefresh25 = await import("../../lib/url-refresh.js");
+
+    const jobs25 = [
+      {
+        id: "aaaaaaaa-0000-4000-8000-000000000001",
+        status: "done",
+        segments: [
+          { segment: "seg_00000.ts", webUri: "u-a1" },
+          { segment: "seg_00001.ts", webUri: "u-a2" },
+          { segment: "seg_00002.ts" },
+        ],
+      },
+      { id: "bbbbbbbb-0000-4000-8000-000000000002", status: "converting", segments: [{ segment: "seg_00000.ts", webUri: "u-b" }] },
+      { id: "cccccccc-0000-4000-8000-000000000003", status: "queued", segments: [{ segment: "seg_00000.ts", webUri: "u-c" }] },
+      { id: "dddddddd-0000-4000-8000-000000000004", status: "uploading", segments: [{ segment: "seg_00000.ts", webUri: "u-d" }] },
+      { id: "eeeeeeee-0000-4000-8000-000000000005", status: "error", segments: [{ segment: "seg_00000.ts", webUri: "u-e" }] },
+      { id: "ffffffff-0000-4000-8000-000000000006", status: "recovered", segments: [{ segment: "seg_00000.ts", webUri: "u-f" }] },
+      { id: "11111111-0000-4000-8000-000000000007", status: "done", segments: [{ segment: "seg_00000.ts", webUri: "u-trash" }] },
+      { id: "22222222-0000-4000-8000-000000000008", status: "done", segments: [{ segment: "seg_00002.ts", webUri: "u-local" }] },
+      { id: "33333333-0000-4000-8000-000000000009", status: "done", segments: [{ segment: "seg_00000.ts" }] },
+      {
+        id: "44444444-0000-4000-8000-000000000010",
+        status: "done",
+        segments: [
+          { segment: "seg_00000.ts", webUri: "u-mix1" },
+          { segment: "seg_00001.ts", webUri: "u-mix2" },
+          { segment: "seg_00002.ts", webUri: "u-local" },
+          { segment: "seg_00003.ts", webUri: "u-mix1" },
+        ],
+      },
+    ];
+    const snapshot25 = (uris) => {
+      const map = new Map();
+      for (const uri of uris) {
+        if (uri === "u-a1") map.set(uri, { url: "https://cdn/a1", expiresAt: 5_000_000 });
+        else if (uri === "u-a2") map.set(uri, { url: "https://cdn/a2", expiresAt: 3_000_000 });
+        else if (uri === "u-mix2") map.set(uri, { url: "https://cdn/mix2", expiresAt: 4_000_000 });
+        else if (uri === "u-trash") map.set(uri, { url: "https://cdn/trash", expiresAt: 1_000_000 });
+      }
+      return map;
+    };
+    const candidates25 = urlRefresh25.collectMediaUrlRefreshCandidates(jobs25, {
+      snapshotUrls: snapshot25,
+      isTrashed: (id) => id === "11111111-0000-4000-8000-000000000007",
+      isLocalSegment: (_id, filename) => filename === "seg_00002.ts",
+    });
+    const byId25 = new Map(candidates25.map((candidate) => [candidate.id, candidate]));
+    check(
+      candidates25.length === 2 &&
+        byId25.has("aaaaaaaa-0000-4000-8000-000000000001") &&
+        byId25.get("aaaaaaaa-0000-4000-8000-000000000001").earliestExpiresAt === 3_000_000 &&
+        byId25.get("aaaaaaaa-0000-4000-8000-000000000001").uris.length === 2 &&
+        byId25.has("44444444-0000-4000-8000-000000000010") &&
+        byId25.get("44444444-0000-4000-8000-000000000010").earliestExpiresAt === 0 &&
+        byId25.get("44444444-0000-4000-8000-000000000010").uris.join(",") === "u-mix1,u-mix2" &&
+        !byId25.has("11111111-0000-4000-8000-000000000007") &&
+        !byId25.has("22222222-0000-4000-8000-000000000008") &&
+        !byId25.has("33333333-0000-4000-8000-000000000009") &&
+        !byId25.has("bbbbbbbb-0000-4000-8000-000000000002") &&
+        !byId25.has("cccccccc-0000-4000-8000-000000000003") &&
+        !byId25.has("dddddddd-0000-4000-8000-000000000004") &&
+        !byId25.has("eeeeeeee-0000-4000-8000-000000000005") &&
+        !byId25.has("ffffffff-0000-4000-8000-000000000006"),
+      "Battement de cœur : seuls les médias prêts, non en corbeille, avec segments distants sont candidats (conversion, file, envoi, erreur, récupéré, corbeille et local ignorés)"
+    );
+    const sorted25 = urlRefresh25.selectRefreshCandidates(
+      [
+        { id: "c300", uris: ["u"], earliestExpiresAt: 300 },
+        { id: "c100", uris: ["u"], earliestExpiresAt: 100 },
+        { id: "c200", uris: ["u"], earliestExpiresAt: 200 },
+      ],
+      { batchSize: 2, lastAttemptAt: new Map() }
+    );
+    check(
+      sorted25.map((candidate) => candidate.id).join(",") === "c100,c200",
+      "Battement de cœur : choix des liens qui expirent le plus tôt (URL inconnue = priorité 0), plafonné au lot demandé"
+    );
+
+    const makeMany25 = () =>
+      Array.from({ length: 15 }, (_, i) => ({
+        id: `m${String(i).padStart(2, "0")}`,
+        uris: [`u${i}`],
+        earliestExpiresAt: (i + 1) * 1000,
+      }));
+    let clock25 = 1_000_000;
+    const refreshed25 = [];
+    const logs25 = [];
+    const warns25 = [];
+    const scheduler25 = urlRefresh25.createMediaUrlRefreshScheduler({
+      intervalMs: 3_600_000,
+      batchSize: 10,
+      initialDelayMs: 3_600_000,
+      getCandidates: async () => makeMany25(),
+      refresh: async (candidate) => {
+        refreshed25.push(candidate.id);
+        if (candidate.id === "m03") return { ok: false, reason: "délai TikTok dépassé" };
+        return { ok: true };
+      },
+      now: () => (clock25 += 1000),
+      log: (line) => logs25.push(line),
+      warn: (line) => warns25.push(line),
+    });
+    const firstPass25 = await scheduler25.runOnce("essai 1");
+    const firstIds25 = [...refreshed25];
+    const secondPass25 = await scheduler25.runOnce("essai 2");
+    const secondIds25 = refreshed25.slice(firstIds25.length);
+    check(
+      firstPass25.processed === 10 && firstPass25.succeeded === 9 && firstPass25.failed === 1 &&
+        firstPass25.failures[0]?.id === "m03" &&
+        /délai TikTok dépassé/.test(firstPass25.failures[0]?.reason || "") &&
+        firstIds25.length === 10 && new Set(firstIds25).size === 10 &&
+        firstIds25.join(",") === "m00,m01,m02,m03,m04,m05,m06,m07,m08,m09" &&
+        logs25.some((line) =>
+          /\[urls\] rafraîchissement des liens \(essai 1\) : 10 média\(s\) traité\(s\), 9 réussi\(s\), 1 échec\(s\)/.test(line) &&
+            /m03 \(délai TikTok dépassé\)/.test(line)
+        ),
+      "Battement de cœur : plafond de 10 médias par passage, bilan journalisé (10 traités, 9 réussis, 1 échec avec la raison)"
+    );
+    check(
+      secondPass25.processed === 10 && secondPass25.succeeded === 9 && secondPass25.failed === 1 &&
+        secondPass25.failures[0]?.id === "m03" &&
+        secondIds25.length === 10 && new Set(secondIds25).size === 10 &&
+        ["m10", "m11", "m12", "m13", "m14"].every((id) => secondIds25.includes(id)) &&
+        secondIds25.includes("m00") && secondIds25.includes("m04") &&
+        new Set(refreshed25).size === 15 &&
+        logs25.some((line) => /rafraîchissement des liens \(essai 2\) : 10 média\(s\) traité\(s\), 9 réussi\(s\), 1 échec\(s\)/.test(line)),
+      "Battement de cœur : rotation — le 2e passage prend les 5 médias jamais tentés puis les 5 les plus anciennement tentés, les 15 médias sont rafraîchis"
+    );
+
+    const emptyLogs25 = [];
+    const emptyScheduler25 = urlRefresh25.createMediaUrlRefreshScheduler({
+      intervalMs: 3_600_000,
+      batchSize: 10,
+      initialDelayMs: 3_600_000,
+      getCandidates: async () => [],
+      refresh: async () => ({ ok: true }),
+      log: (line) => emptyLogs25.push(line),
+    });
+    const emptyResult25 = await emptyScheduler25.runOnce("vide");
+    check(
+      emptyResult25.processed === 0 &&
+        /\[urls\] rafraîchissement des liens \(vide\) : aucun média prêt à rafraîchir/.test(emptyLogs25[0] || ""),
+      "Battement de cœur : aucun média prêt -> un seul journal court, aucun appel TikTok"
+    );
+
+    const startedLong25 = [];
+    let releaseLong25;
+    const gateLong25 = new Promise((resolve) => {
+      releaseLong25 = resolve;
+    });
+    let activeLong25 = 0;
+    let maxActiveLong25 = 0;
+    const warnsBusy25 = [];
+    const schedulerBusy25 = urlRefresh25.createMediaUrlRefreshScheduler({
+      intervalMs: 3_600_000,
+      batchSize: 2,
+      initialDelayMs: 3_600_000,
+      getCandidates: async () => makeMany25().slice(0, 3),
+      refresh: async (candidate) => {
+        activeLong25 += 1;
+        maxActiveLong25 = Math.max(maxActiveLong25, activeLong25);
+        startedLong25.push(candidate.id);
+        await gateLong25;
+        activeLong25 -= 1;
+        return { ok: true };
+      },
+      log: () => {},
+      warn: (line) => warnsBusy25.push(line),
+    });
+    const longPass25 = schedulerBusy25.runOnce("long");
+    await waitFor(() => startedLong25.length === 1, 1000, "premier média du passage long");
+    const stacked25 = await schedulerBusy25.runOnce("pendant");
+    releaseLong25();
+    const longResult25 = await longPass25;
+    check(
+      stacked25.skipped === true && stacked25.reason === "en cours" &&
+        longResult25.processed === 2 && longResult25.succeeded === 2 &&
+        maxActiveLong25 === 1 && startedLong25.length === 2 &&
+        warnsBusy25.some((line) => /passage ignoré \(un passage est déjà en cours\)/.test(line)),
+      "Battement de cœur : passage empilé évité — un déclenchement pendant un passage est ignoré, un seul passage actif"
+    );
+
+    const startedStop25 = [];
+    let releaseStop25;
+    const gateStop25 = new Promise((resolve) => {
+      releaseStop25 = resolve;
+    });
+    const schedulerStop25 = urlRefresh25.createMediaUrlRefreshScheduler({
+      intervalMs: 3_600_000,
+      batchSize: 3,
+      initialDelayMs: 3_600_000,
+      getCandidates: async () => makeMany25().slice(0, 3),
+      refresh: async (candidate) => {
+        startedStop25.push(candidate.id);
+        await gateStop25;
+        return { ok: true };
+      },
+      log: () => {},
+      warn: () => {},
+    });
+    const stopPass25 = schedulerStop25.runOnce("lent");
+    await waitFor(() => startedStop25.length === 1, 1000, "premier média avant arrêt");
+    const stopDone25 = schedulerStop25.stop();
+    releaseStop25();
+    const stopResult25 = await stopPass25;
+    await stopDone25;
+    const afterStop25 = await schedulerStop25.runOnce("après");
+    check(
+      stopResult25.stopped === true && stopResult25.processed === 1 && stopResult25.succeeded === 1 &&
+        startedStop25.length === 1 && afterStop25.skipped === true && afterStop25.reason === "arrêté" &&
+        schedulerStop25.getState().stopped === true,
+      "Battement de cœur : arrêt propre — le passage en cours s'arrête entre deux médias et aucun nouveau passage ne démarre"
+    );
+
+    const autoIds25 = [];
+    const autoLogs25 = [];
+    const schedulerAuto25 = urlRefresh25.createMediaUrlRefreshScheduler({
+      intervalMs: 30,
+      batchSize: 1,
+      initialDelayMs: 20,
+      getCandidates: async () => makeMany25().slice(0, 3),
+      refresh: async (candidate) => {
+        autoIds25.push(candidate.id);
+        return { ok: true };
+      },
+      log: (line) => autoLogs25.push(line),
+    });
+    schedulerAuto25.start();
+    const beforeFirstAuto25 = autoIds25.length;
+    await waitFor(() => autoIds25.length >= 3, 2500, "3 passages planifiés");
+    const stopAuto25 = schedulerAuto25.stop();
+    await stopAuto25;
+    const parkedAuto25 = autoIds25.length;
+    await sleep(140);
+    const stateAuto25 = schedulerAuto25.getState();
+    check(
+      beforeFirstAuto25 === 0 && autoIds25.slice(0, 3).join(",") === "m00,m01,m02" &&
+        autoIds25.length === parkedAuto25 && stateAuto25.stopped === true &&
+        stateAuto25.stats.passes >= 3 &&
+        autoLogs25.filter((line) =>
+          /\[urls\] rafraîchissement des liens \(planifiée\) : 1 média\(s\) traité\(s\), 1 réussi\(s\), 0 échec\(s\)/.test(line)
+        ).length >= 3,
+      "Battement de cœur : démarrage différé, passages périodiques avec rotation (1 média par passage) et arrêt du minuteur sans passage suivant"
+    );
+
+    const tiktokModuleUrl25 = `file://${path.join(ROOT, "lib", "tiktok.js")}`;
+    await mockConfig({ tiktokListDelayMs: 0 }).catch(() => {});
+    await mockCall("/__mock/reset", { method: "POST", json: {} });
+    await mockCall("/__mock/seed-images", {
+      method: "POST",
+      json: {
+        images: [
+          { name: "ref25-seg_00000", webUri: "uri25_0", fileId: "250000" },
+          { name: "ref25-seg_00001", webUri: "uri25_1", fileId: "250001" },
+        ],
+      },
+    });
+    try {
+      const probe25 = await runCommand(
+        process.execPath,
+        [
+          "--import",
+          path.join(ROOT, "tests/full/hook.mjs"),
+          "--input-type=module",
+          "-e",
+          `const tk = await import(${JSON.stringify(tiktokModuleUrl25)});\nconst mock = process.env.MOCK_BASE;\nconst post = (p, body) => fetch(mock + p, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body || {}) }).then((r) => r.json());\nconst day = (offset) => new Date(Date.now() + offset * 86400000).toISOString().slice(0, 10);\nconst scope = { st: day(-1), et: day(1) };\nconst out = {};\nconst first = await tk.resolveImageUrls(["uri25_0", "uri25_1"], { timeoutMs: 3000, scope });\nout.firstFound = first.size === 2 && Boolean(first.get("uri25_0")) && Boolean(first.get("uri25_1"));\nout.firstUrl = first.get("uri25_0");\nconst snap = tk.snapshotCachedUrls(["uri25_0", "uri25_1", "uri25_absent"]);\nconst entry0 = snap.get("uri25_0");\nout.snapCount = snap.size;\nout.snapExpiry = Number.isFinite(entry0?.expiresAt) && entry0.expiresAt > Date.now();\nout.snapNoAbsent = !snap.has("uri25_absent");\ntk.invalidateImageUrls(["uri25_0", "uri25_1"]);\nout.afterInvalidate = tk.snapshotCachedUrls(["uri25_0", "uri25_1"]).size;\ntk.restoreCachedUrls(snap);\nconst restored = tk.snapshotCachedUrls(["uri25_0", "uri25_1"]);\nout.restored = restored.size === 2 && restored.get("uri25_0").url === out.firstUrl;\ntk.invalidateImageUrls(["uri25_0", "uri25_1"]);\nconst second = await tk.resolveImageUrls(["uri25_0", "uri25_1"], { timeoutMs: 3000, scope });\nout.secondFound = second.size === 2 && Boolean(second.get("uri25_0"));\nout.secondUrl = second.get("uri25_0");\nconst afterSecond = tk.snapshotCachedUrls(["uri25_0", "uri25_1"]);\nout.cachedAgain = afterSecond.size === 2;\ntk.restoreCachedUrls(new Map([["uri25_0", { url: "https://old-kept.test/x", expiresAt: Date.now() + 60000 }]]));\nout.keptFresh = tk.snapshotCachedUrls(["uri25_0"]).get("uri25_0")?.url === out.secondUrl && out.secondUrl !== "https://old-kept.test/x";\nconsole.log("PROBE_JSON=" + JSON.stringify(out));`,
+        ],
+        {
+          cwd: ROOT,
+          env: {
+            ...process.env,
+            DATA_DIR: probeDir25,
+            TIKTOK_ORG_ID: "org_test_integration",
+            TIKTOK_COOKIE: "csrftoken=x; sessionid=y",
+            TIKTOK_SCAN_TIMEOUT_MS: "800",
+            MOCK_BASE,
+          },
+          timeoutMs: 30_000,
+        }
+      );
+      const match25 = /PROBE_JSON=(\{.*\})/.exec(probe25.output || "");
+      let out25 = null;
+      try {
+        out25 = match25 ? JSON.parse(match25[1]) : null;
+      } catch {
+        out25 = null;
+      }
+      check(
+        probe25.status === 0 && out25 && out25.firstFound === true && out25.snapCount === 2 &&
+          out25.snapExpiry === true && out25.snapNoAbsent === true &&
+          out25.afterInvalidate === 0 && out25.restored === true &&
+          out25.secondFound === true && out25.cachedAgain === true && out25.keptFresh === true,
+        "Battement de cœur : le cache d'URLs peut être snapshoté, invalidé puis rerésolu par resolveImageUrls (rafraîchissement réel), et les anciennes URLs sont restaurées sans écraser une URL fraîche"
+      );
+    } finally {
+      await mockCall("/__mock/reset", { method: "POST", json: {} }).catch(() => {});
+    }
+
+    const serverSrc25 = fs.readFileSync(path.join(ROOT, "server.js"), "utf8");
+    const configSrc25 = fs.readFileSync(path.join(ROOT, "lib", "config.js"), "utf8");
+    const refreshSrc25 = fs.readFileSync(path.join(ROOT, "lib", "url-refresh.js"), "utf8");
+    const tiktokSrc25 = fs.readFileSync(path.join(ROOT, "lib", "tiktok.js"), "utf8");
+    check(
+      /collectMediaUrlRefreshCandidates/.test(serverSrc25) &&
+        /createMediaUrlRefreshScheduler/.test(serverSrc25) &&
+        /startMediaUrlRefresh\(\)/.test(serverSrc25) &&
+        /snapshotCachedUrls/.test(serverSrc25) &&
+        /invalidateImageUrls/.test(serverSrc25) &&
+        /restoreCachedUrls/.test(serverSrc25) &&
+        /await resolveImageUrls\(uris, \{/.test(serverSrc25) &&
+        /scope: jobLibraryDateScope\(job\)/.test(serverSrc25) &&
+        /status !== "done"/.test(refreshSrc25) &&
+        /\[urls\] rafraîchissement des liens/.test(refreshSrc25) &&
+        /export function snapshotCachedUrls/.test(tiktokSrc25) &&
+        /export function invalidateImageUrls/.test(tiktokSrc25) &&
+        /export function restoreCachedUrls/.test(tiktokSrc25) &&
+        /TIKTOK_URL_REFRESH_INTERVAL_MINUTES",\s*30,/.test(configSrc25) &&
+        /TIKTOK_URL_REFRESH_BATCH_SIZE",\s*10,/.test(configSrc25) &&
+        /TIKTOK_URL_REFRESH_INITIAL_DELAY_SECONDS",\s*120,/.test(configSrc25),
+      "Battement de cœur : planificateur démarré au boot, réutilise resolveImageUrls et jobLibraryDateScope (aucun téléchargement de segment), variables TIKTOK_URL_REFRESH_* (30 min, 10 médias, 120 s)"
+    );
   }
 
   console.log("7z. Playlist HLS corrompue : jamais servie, réparée depuis les segments");

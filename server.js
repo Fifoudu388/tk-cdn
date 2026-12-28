@@ -151,6 +151,7 @@ import {
   deleteImages,
   getLibrarySnapshot,
   getUrlResolutionState,
+  invalidateImageUrls,
   invalidateLibraryCache,
   listLibrary,
   listLibraryCached,
@@ -159,10 +160,16 @@ import {
   refreshLibraryInBackground,
   resolveImageUrls,
   resolveImageUrlsBounded,
+  restoreCachedUrls,
+  snapshotCachedUrls,
   subscribeLibrary,
   uploadPng,
   webUriFromImageUrl,
 } from "./lib/tiktok.js";
+import {
+  collectMediaUrlRefreshCandidates,
+  createMediaUrlRefreshScheduler,
+} from "./lib/url-refresh.js";
 import {
   applyUsersSnapshot,
   importUsersSnapshot,
@@ -1365,6 +1372,77 @@ async function resolveJobSegments(job, { force = false } = {}) {
 // Prépare en arrière-plan les URLs signées d'un contenu dès l'ouverture du
 // player : la demande du manifeste qui suit trouve les URLs prêtes au lieu de
 // lancer un scan TikTok pendant que hls.js attend (timeout de 8 s).
+// Rafraîchissement périodique des liens signés TikTok : réutilise la
+// résolution d'URLs existante (aucun segment téléchargé). Les médias prêts,
+// non en corbeille et avec des segments distants sont choisis par ancienneté
+// de tentative puis par expiration la plus proche, 10 maximum par passage.
+let mediaUrlRefreshHandle = null;
+
+function mediaUrlRefreshCandidates() {
+  return collectMediaUrlRefreshCandidates(listJobs(), {
+    snapshotUrls: snapshotCachedUrls,
+    isTrashed: (id) => {
+      const found = findMediaEntryById(id);
+      return Boolean(found?.entry && Number.isFinite(found.entry.trashedAt));
+    },
+    isLocalSegment: (jobId, filename) => hasLocalSegment(jobId, filename),
+  });
+}
+
+function mediaUrlRefreshFailureReason(err, startedAt) {
+  const clean = (value) => String(value || "").replace(/[.\s]+$/, "");
+  const state = getUrlResolutionState();
+  const relevant = state.at >= startedAt ? state : null;
+  if (relevant?.error) return clean(relevant.error);
+  if (relevant?.emptyLibrary) return "bibliothèque TikTok vide";
+  if (relevant?.duplicatePage) {
+    return `pagination TikTok bloquée (page ${relevant.duplicatePage} = page ${relevant.duplicateOfPage})`;
+  }
+  if (relevant?.shapeIssue) return clean(relevant.shapeIssue);
+  if (relevant?.timedOut) {
+    return `délai TikTok dépassé (${Math.round(config.tiktokScanTimeoutMs / 1000)} s)`;
+  }
+  return clean(err?.userMessage || err?.message) || "erreur TikTok";
+}
+
+async function refreshMediaUrlsForJob(candidate) {
+  const job = getJob(candidate.id);
+  if (!job || job.status !== "done" || !Array.isArray(job.segments) || job.segments.length === 0) {
+    return { ok: false, reason: "média retiré ou plus prêt" };
+  }
+  const uris = Array.isArray(candidate.uris) ? candidate.uris : [];
+  if (uris.length === 0) return { ok: false, reason: "aucun lien à rafraîchir" };
+  const startedAt = Date.now();
+  const previous = snapshotCachedUrls(uris);
+  invalidateImageUrls(uris);
+  try {
+    await resolveImageUrls(uris, {
+      timeoutMs: config.tiktokScanTimeoutMs + 2000,
+      scope: jobLibraryDateScope(job),
+    });
+    return { ok: true };
+  } catch (err) {
+    restoreCachedUrls(previous);
+    return { ok: false, reason: mediaUrlRefreshFailureReason(err, startedAt) };
+  }
+}
+
+function startMediaUrlRefresh() {
+  if (!config.tiktokConfigured) return null;
+  if (mediaUrlRefreshHandle) return mediaUrlRefreshHandle;
+  mediaUrlRefreshHandle = createMediaUrlRefreshScheduler({
+    intervalMs: config.mediaUrlRefreshIntervalMinutes * 60_000,
+    batchSize: config.mediaUrlRefreshBatchSize,
+    initialDelayMs: config.mediaUrlRefreshInitialDelaySeconds * 1000,
+    getCandidates: mediaUrlRefreshCandidates,
+    refresh: refreshMediaUrlsForJob,
+    log: (line) => console.log(line),
+    warn: (line) => console.warn(line),
+  });
+  mediaUrlRefreshHandle.start();
+  return mediaUrlRefreshHandle;
+}
+
 function warmJobPlayback(job) {
   if (!job || !Array.isArray(job.segments) || job.segments.length === 0) return;
   const entries = job.segments.filter((segment) => segment?.segment);
@@ -4819,6 +4897,13 @@ httpServer.listen(config.port, config.host, () => {
     startDropboxScheduler();
     console.log(
       `Sauvegarde Dropbox automatique active : toutes les ${config.dropboxBackupIntervalMinutes} min, avec rattrapage au démarrage.`
+    );
+  }
+  // Battement de cœur des liens TikTok : premier passage différé puis toutes
+  // les 30 min (réglable), au maximum 10 médias par passage.
+  if (startMediaUrlRefresh()) {
+    console.log(
+      `Rafraîchissement des liens TikTok actif : tous les ${config.mediaUrlRefreshIntervalMinutes} min, ${config.mediaUrlRefreshBatchSize} média(s) maximum par passage, premier passage dans ${config.mediaUrlRefreshInitialDelaySeconds} s.`
     );
   }
   // Précompression gzip/brotli des assets en arrière-plan (sans bloquer le
