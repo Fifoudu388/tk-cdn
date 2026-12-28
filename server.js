@@ -104,6 +104,7 @@ import {
   PUBLIC_ERROR_MESSAGE,
 } from "./lib/public-status.js";
 import { buildStorageReport, cleanupStorage } from "./lib/storage.js";
+import { installConsoleCapture, queryServerLogs } from "./lib/server-log.js";
 import { sendTelegramTest } from "./lib/telegram.js";
 import {
   formatRemoteBytes,
@@ -178,6 +179,11 @@ import {
   publicUser,
   verifyCredentials,
 } from "./lib/users.js";
+
+// Toutes les sorties console (log, info, warn, error) sont copiées dans le
+// tampon circulaire du Dashboard, sans modifier les appels existants. Les
+// données sensibles sont masquées et aucun fichier n'est écrit.
+installConsoleCapture();
 
 // Toute modification de la configuration des workers (création, révocation,
 // mise à jour, version) déclenche une sauvegarde d'état Dropbox immédiate.
@@ -2948,6 +2954,45 @@ app.post("/api/workers/priority", express.json(), async (req, res) => {
     console.error("[workers priority]", err.message);
     res.status(500).json({ error: err.message });
   }
+});
+
+// ---------- Journaux du Dashboard (administrateur) ----------
+
+// Derniers messages du serveur (tampon circulaire en mémoire, jamais de
+// fichier), réservés à l'administrateur connecté. Filtres facultatifs :
+// `q` (texte), `level` (info, warn, error), `after` (seq > X pour le nouveau),
+// `limit`. Les lignes sont renvoyées de la plus récente à la plus ancienne.
+app.get("/api/logs", (req, res) => {
+  res.setHeader("Cache-Control", "no-store, max-age=0");
+  res.setHeader("Pragma", "no-cache");
+  if (!isAdminUser(req.user)) {
+    return res.status(403).json({ error: "Les journaux sont réservés à l'administrateur." });
+  }
+  const rawLevel = typeof req.query.level === "string" ? req.query.level.trim().toLowerCase() : "";
+  let level = null;
+  if (rawLevel && rawLevel !== "all" && rawLevel !== "tous") {
+    if (!["info", "warn", "error"].includes(rawLevel)) {
+      return res.status(400).json({ error: "Niveau de journal invalide (info, warn ou error)." });
+    }
+    level = rawLevel;
+  }
+  let after = null;
+  if (req.query.after !== undefined && req.query.after !== "") {
+    if (!/^\d+$/.test(String(req.query.after))) {
+      return res.status(400).json({ error: "Paramètre after invalide." });
+    }
+    after = Number(req.query.after);
+  }
+  let limit = null;
+  if (req.query.limit !== undefined && req.query.limit !== "") {
+    if (!/^\d+$/.test(String(req.query.limit)) || Number(req.query.limit) < 1) {
+      return res.status(400).json({ error: "Paramètre limit invalide." });
+    }
+    limit = Number(req.query.limit);
+  }
+  const q = typeof req.query.q === "string" ? req.query.q.slice(0, 200) : "";
+  const result = queryServerLogs({ after, level, q, limit });
+  res.json({ ok: true, ...result, level, q });
 });
 
 // ---------- Stockage du Dashboard (administrateur) ----------

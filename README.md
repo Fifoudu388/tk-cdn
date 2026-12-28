@@ -312,6 +312,18 @@ Le bouton **Libérer l'espace** ouvre une confirmation qui liste les éléments 
 - `GET /api/storage` — `401` sans session, `403` pour un compte non-admin, sinon rapport JSON `{ ok, generatedAt, limits: { diskBytes, ramBytes }, disk: { totalBytes, freeBytes, usedBytes } | null, totals: { usedBytes, removableBytes, protectedBytes, files }, groups: [ { id, label, description, bytes, removableBytes, protectedBytes, entries: [ { name, path, purpose, bytes, files, removable, impact, kind } ] } ] }`.
 - `POST /api/storage/cleanup` — mêmes droits (`401`/`403`) ; supprime les éléments supprimables et renvoie `{ ok, freedBytes, removedFiles, removed, skipped, report }` où `report` est le rapport actualisé.
 
+## Onglet Journaux (administrateur)
+
+L'onglet **Journaux** (à côté de **Stockage**, visible seulement pour le rôle `admin`) affiche les derniers messages du serveur sans ouvrir les journaux Wispbyte : battement de cœur des liens TikTok (`[urls] rafraîchissement des liens …`), lecture publique (`[public player …]`), résolution des URLs (`[tiktok] résolution des URLs de segments : …`) et autres messages utiles.
+
+- **Tampon en mémoire** : les 800 dernières lignes de `console.log/info/warn/error` sont gardées en mémoire (2 000 caractères maximum par ligne, aucun fichier écrit sur le disque). Chaque ligne a un horodatage et un niveau `info`, `warn` ou `error`.
+- **Secrets masqués** : cookies, jetons de lecture/partage/clé, mots de passe, en-têtes sensibles et secrets d'environnement sont remplacés par `[masqué]` avant stockage. Les lignes normales ne sont pas modifiées.
+- **Affichage** : lignes de la plus récente à la plus ancienne, couleur par niveau, filtre texte et filtre niveau, bouton **Actualiser**, bouton **Copier tout** et bouton **Copier** sur chaque ligne. Rafraîchissement automatique toutes les 5 secondes seulement quand l'onglet est ouvert et la page visible (arrêté en quittant l'onglet ou en cachant la page) ; seules les nouvelles lignes sont demandées (`after=<dernier seq>`) et le défilement ne saute pas quand on lit plus bas.
+
+### API (administrateur)
+
+- `GET /api/logs` — `401` sans session, `403` pour un compte non-admin, `Cache-Control: no-store`. Paramètres facultatifs : `q` (texte), `level` (`info`, `warn`, `error`), `after=<seq>` (uniquement les lignes plus récentes), `limit`. Réponse : `{ ok, logs: [ { seq, at, level, text } ], latestSeq, size, maxLines, level, q }`, de la plus récente à la plus ancienne. `400` si `level`, `after` ou `limit` est invalide.
+
 ## Notifications Telegram
 
 Le serveur peut envoyer un message Telegram quand une vidéo est prête, quand un traitement échoue, quand le cookie TikTok expire (puis quand TikTok répond de nouveau) et quand un worker disparaît (bail dépassé). Les messages partent directement du serveur vers l'API Bot Telegram (aucune dépendance en plus).

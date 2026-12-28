@@ -38,9 +38,11 @@ const panels = {
   library: document.getElementById("panel-library"),
   workers: document.getElementById("panel-workers"),
   storage: document.getElementById("panel-storage"),
+  logs: document.getElementById("panel-logs"),
 };
 const workerTab = document.getElementById("tab-workers");
 const storageTab = document.getElementById("tab-storage");
+const logsTab = document.getElementById("tab-logs");
 
 // Les barres d'outils collantes (Médias, Bibliothèque, Contenus) se placent
 // sous la barre du haut, dont la hauteur change avec le retour à la ligne des
@@ -122,6 +124,8 @@ function activateTab(name, updateHash = true) {
   else window.TkWorkers?.deactivate();
   if (name === "storage") window.TkStorage?.activate();
   else window.TkStorage?.deactivate();
+  if (name === "logs") window.TkLogs?.activate();
+  else window.TkLogs?.deactivate();
 }
 
 function tabFromHash() {
@@ -155,6 +159,9 @@ fetch("/api/config")
     if (storageTab && cfg.user?.role === "admin") {
       storageTab.hidden = false;
       window.TkStorage?.init();
+    }
+    if (logsTab && cfg.user?.role === "admin") {
+      logsTab.hidden = false;
     }
     configured = Boolean(cfg.tiktokConfigured);
     if (!configured) {

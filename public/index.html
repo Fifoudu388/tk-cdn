@@ -112,6 +112,19 @@
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6c0-1.1 3.6-2 8-2s8 .9 8 2v12c0 1.1-3.6 2-8 2s-8-.9-8-2V6Z" /><path d="M4 6c0 1.1 3.6 2 8 2s8-.9 8-2M4 12c0 1.1 3.6 2 8 2s8-.9 8-2" /></svg>
             <span>Stockage</span>
           </button>
+          <button
+            type="button"
+            class="tab"
+            id="tab-logs"
+            role="tab"
+            aria-selected="false"
+            aria-controls="panel-logs"
+            data-tab="logs"
+            hidden
+          >
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6h16M4 12h10M4 18h7" /></svg>
+            <span>Journaux</span>
+          </button>
         </nav>
 
         <div class="topbar-user">
@@ -710,6 +723,46 @@
         <div id="storageGroups" class="storage-groups"></div>
         <div id="storageSkeleton" class="storage-groups" hidden></div>
       </section>
+
+      <!-- Onglet Journaux (administrateur) -->
+      <section class="panel" id="panel-logs" role="tabpanel" aria-labelledby="tab-logs" hidden>
+        <div class="hero compact">
+          <p class="eyebrow">Journaux <span>·</span> Derniers messages du serveur</p>
+          <h1>Les derniers messages, <em>sans quitter le Dashboard</em>.</h1>
+          <p class="lead">
+            Les 800 dernières lignes du serveur (info, avertissement, erreur), dont le battement
+            de cœur des liens TikTok. Les cookies, jetons et mots de passe sont masqués.
+            Rafraîchissement automatique toutes les 5 secondes quand cet onglet est ouvert.
+          </p>
+        </div>
+
+        <div class="logs-toolbar card">
+          <div class="logs-filters">
+            <label class="logs-search-label">
+              <span>Rechercher</span>
+              <input type="search" id="logsFilterText" placeholder="Texte (ex. urls, public player)" autocomplete="off" maxlength="200" />
+            </label>
+            <label>
+              <span>Niveau</span>
+              <select id="logsFilterLevel">
+                <option value="">Tous</option>
+                <option value="info">Info</option>
+                <option value="warn">Avertissement</option>
+                <option value="error">Erreur</option>
+              </select>
+            </label>
+          </div>
+          <div class="logs-actions">
+            <span id="logsStatus" class="muted logs-status" aria-live="polite"></span>
+            <button type="button" id="logsRefresh" class="btn ghost btn-sm" title="Actualiser les journaux">Actualiser</button>
+            <button type="button" id="logsCopyAll" class="btn ghost btn-sm" title="Copier toutes les lignes affichées">Copier tout</button>
+          </div>
+        </div>
+
+        <p id="logsError" class="callout error" hidden></p>
+        <div id="logsList" class="logs-list" role="log" aria-live="off" aria-label="Derniers journaux du serveur"></div>
+        <p id="logsEmpty" class="muted logs-empty" hidden>Aucune ligne de journal pour ce filtre.</p>
+      </section>
     </main>
 
     <footer class="foot">Démo éducative · les images sont stockées sur ton compte TikTok Business.</footer>
@@ -983,6 +1036,7 @@
     <script src="/js/status.js"></script>
     <script src="/js/workers.js"></script>
     <script src="/js/storage.js"></script>
+    <script src="/js/logs.js"></script>
     <script src="/js/app.js"></script>
   </body>
 </html>

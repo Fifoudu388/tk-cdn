@@ -10998,13 +10998,19 @@ console.log("PROBE_JSON=" + JSON.stringify(out));`
       await mockConfig({ tiktokListDelayMs: 0 });
       // Le serveur lit la bibliothèque en arrière-plan au démarrage : attendre
       // que cette lecture initiale soit finie avant de compter les appels.
-      const lastHits20 = { value: -1 };
+      const lastHits20 = { value: -1, since: 0 };
       await waitFor(
         async () => {
           const value = (await mockState()).hits.materialList;
-          const stable = value === lastHits20.value;
-          lastHits20.value = value;
-          return stable;
+          const now = Date.now();
+          if (value !== lastHits20.value) {
+            lastHits20.value = value;
+            lastHits20.since = now;
+            return false;
+          }
+          // Laisse finir les pages déjà en vol (délai simulé de 500 ms) avant
+          // de compter les appels de la seconde lecture.
+          return now - lastHits20.since >= 1200;
         },
         8000,
         "fin de la lecture initiale de la bibliothèque du serveur 20"
@@ -11699,6 +11705,143 @@ console.log("PROBE_JSON=" + JSON.stringify(out));`
     );
   }
 
+  console.log("7y4. Journaux du Dashboard : tampon borné, contenu, secrets masqués, filtres et onglet admin");
+  {
+    const serverLog25 = await import("../../lib/server-log.js");
+    const fixedAt = 1_700_000_000_000;
+    const buffer25 = serverLog25.createLogBuffer({ maxLines: 5, now: () => fixedAt });
+    for (let i = 1; i <= 7; i++) {
+      buffer25.record(i % 3 === 0 ? "error" : i % 2 === 0 ? "warn" : "info", [`message ${i}`]);
+    }
+    const all25 = buffer25.query();
+    const texts25 = all25.logs.map((entry) => entry.text);
+    const seqs25 = all25.logs.map((entry) => entry.seq);
+    check(
+      all25.logs.length === 5 && all25.size === 5 && all25.maxLines === 5 &&
+        all25.latestSeq === 7 && seqs25.join(",") === "7,6,5,4,3" &&
+        texts25.join(",") === "message 7,message 6,message 5,message 4,message 3" &&
+        all25.logs.every((entry) => entry.at === fixedAt && ["info", "warn", "error"].includes(entry.level)),
+      "Journaux : tampon circulaire borné (5 lignes), numéro croissant, horodatage et niveau, les plus récents d'abord"
+    );
+    const after25 = buffer25.query({ after: 5 });
+    const afterEmpty25 = buffer25.query({ after: 7 });
+    check(
+      after25.logs.length === 2 && after25.logs.every((entry) => entry.seq > 5) &&
+        after25.logs[0].seq === 7 && afterEmpty25.logs.length === 0 && afterEmpty25.latestSeq === 7,
+      "Journaux : curseur after=X ne renvoie que les lignes plus récentes que X (et rien après la dernière)"
+    );
+    const bufferFilters25 = serverLog25.createLogBuffer({ maxLines: 20, now: () => fixedAt });
+    bufferFilters25.record("info", ["Recherche des URLs TikTok terminée"]);
+    bufferFilters25.record("warn", ["[public player abc] Bibliothèque TikTok vide"]);
+    bufferFilters25.record("error", ["Session TikTok expirée"]);
+    bufferFilters25.record("info", ["[urls] rafraîchissement des liens (planifiée) : 10 média(s) traité(s)"]);
+    const byLevel25 = bufferFilters25.query({ level: "warn" });
+    const byError25 = bufferFilters25.query({ level: "error" });
+    const byText25 = bufferFilters25.query({ q: "BIBLIOTHÈQUE tiktok" });
+    const byBoth25 = bufferFilters25.query({ level: "info", q: "[urls]" });
+    check(
+      byLevel25.logs.length === 1 && byLevel25.logs[0].level === "warn" &&
+        /Bibliothèque TikTok vide/.test(byLevel25.logs[0].text) &&
+        byError25.logs.length === 1 && /Session TikTok expirée/.test(byError25.logs[0].text) &&
+        byText25.logs.length === 1 && /Bibliothèque TikTok vide/.test(byText25.logs[0].text) &&
+        byBoth25.logs.length === 1 && /\[urls\] rafraîchissement des liens/.test(byBoth25.logs[0].text),
+      "Journaux : filtre par niveau (info/avertissement/erreur) et par texte (insensible à la casse), combinables"
+    );
+
+    const bufferSecrets25 = serverLog25.createLogBuffer({ maxLines: 20, now: () => fixedAt });
+    const heartbeatLine25 =
+      "[urls] rafraîchissement des liens (planifiée) : 10 média(s) traité(s), 9 réussi(s), 1 échec(s) — échec(s) : 4b83b8cc (délai TikTok dépassé).";
+    bufferSecrets25.record("info", [heartbeatLine25]);
+    bufferSecrets25.record("info", ["Cookie: sessionid=cookie-secret-25; csrftoken=csrf-secret-25"]);
+    bufferSecrets25.record("warn", ["TIKTOK_COOKIE=csrftoken=env-csrf-25; sessionid=env-session-25"]);
+    bufferSecrets25.record("info", ["URL https://tk.example/player.html?job=abc&t=play-token-secret-25&k=key-secret-25"]);
+    bufferSecrets25.record("error", ["Authorization: Bearer bearer-secret-25"]);
+    bufferSecrets25.record("warn", ["password: hunter2-secret-25"]);
+    bufferSecrets25.record("info", ['{"password":"json-pass-25","token":"json-token-25"}']);
+    bufferSecrets25.record("warn", ["req headers = { cookie: 'sessionid=obj-secret-25; csrftoken=obj-csrf-25', authorization: 'Bearer obj-bearer-25' }"]);
+    bufferSecrets25.record("info", ["x".repeat(2500)]);
+    const secretsText25 = bufferSecrets25.query().logs.map((entry) => entry.text).join("\n");
+    const secretValues25 = [
+      "cookie-secret-25",
+      "csrf-secret-25",
+      "env-csrf-25",
+      "env-session-25",
+      "play-token-secret-25",
+      "key-secret-25",
+      "bearer-secret-25",
+      "hunter2-secret-25",
+      "json-pass-25",
+      "json-token-25",
+      "obj-secret-25",
+      "obj-csrf-25",
+      "obj-bearer-25",
+    ];
+    const longLine25 = bufferSecrets25.query().logs.find((entry) => entry.text.startsWith("xxxx"));
+    check(
+      secretValues25.every((secret) => !secretsText25.includes(secret)) &&
+        secretsText25.includes(heartbeatLine25) &&
+        /\[masqué\]/.test(secretsText25) &&
+        longLine25.text.length === 2001 && longLine25.text.endsWith("…"),
+      "Journaux : cookies, jetons de lecture/clé, Bearer, mots de passe et en-têtes masqués ; ligne du battement de cœur intacte ; ligne géante tronquée"
+    );
+    check(
+      serverLog25.sanitizeLogText("cookie : invalide") === "cookie : invalide" &&
+        serverLog25.sanitizeLogText("Aucun jeton n'est journalisé") === "Aucun jeton n'est journalisé",
+      "Journaux : les messages normaux (sans secret) ne sont pas altérés par le masquage"
+    );
+
+    const captured25 = [];
+    const fakeConsole25 = {
+      log: (...args) => captured25.push(["log", ...args]),
+      info: (...args) => captured25.push(["info", ...args]),
+      warn: (...args) => captured25.push(["warn", ...args]),
+      error: (...args) => captured25.push(["error", ...args]),
+    };
+    const bufferConsole25 = serverLog25.createLogBuffer({ maxLines: 10, now: () => fixedAt });
+    const uninstall25 = bufferConsole25.installConsole(fakeConsole25);
+    fakeConsole25.log("bonjour %s", "monde");
+    fakeConsole25.warn("attention", { code: 42 });
+    fakeConsole25.error("oups");
+    uninstall25();
+    fakeConsole25.log("après désinstallation");
+    const consoleLogs25 = bufferConsole25.query().logs;
+    check(
+      captured25.length === 4 && captured25[0][0] === "log" && captured25[0][1] === "bonjour %s" &&
+        consoleLogs25.length === 3 &&
+        consoleLogs25[0].level === "error" && consoleLogs25[0].text === "oups" &&
+        consoleLogs25[1].level === "warn" && /attention/.test(consoleLogs25[1].text) && /code: 42/.test(consoleLogs25[1].text) &&
+        consoleLogs25[2].level === "info" && consoleLogs25[2].text === "bonjour monde" &&
+        !consoleLogs25.some((entry) => /après désinstallation/.test(entry.text)),
+      "Journaux : console.log/info/warn/error interceptés sans modifier les appels d'origine (sortie d'origine conservée), désinstallation propre"
+    );
+
+    const indexLogsUi25 = fs.readFileSync(path.join(ROOT, "public", "index.html"), "utf8");
+    const appLogsUi25 = fs.readFileSync(path.join(ROOT, "public", "js", "app.js"), "utf8");
+    const logsUi25 = fs.readFileSync(path.join(ROOT, "public", "js", "logs.js"), "utf8");
+    const styleLogs25 = fs.readFileSync(path.join(ROOT, "public", "style.css"), "utf8");
+    const serverLogsSrc25 = fs.readFileSync(path.join(ROOT, "server.js"), "utf8");
+    check(
+      /id="tab-logs"/.test(indexLogsUi25) && /id="panel-logs"/.test(indexLogsUi25) &&
+        /data-tab="logs"/.test(indexLogsUi25) && /id="tab-logs"[\s\S]{0,200}hidden/.test(indexLogsUi25) &&
+        /id="logsFilterText"/.test(indexLogsUi25) && /id="logsFilterLevel"/.test(indexLogsUi25) &&
+        /id="logsRefresh"/.test(indexLogsUi25) && /id="logsCopyAll"/.test(indexLogsUi25) &&
+        /id="logsList"/.test(indexLogsUi25) && /script src="\/js\/logs\.js"/.test(indexLogsUi25) &&
+        /logs: document\.getElementById\("panel-logs"\)/.test(appLogsUi25) &&
+        /TkLogs\?\.activate\(\)/.test(appLogsUi25) && /TkLogs\?\.deactivate\(\)/.test(appLogsUi25) &&
+        /logsTab/.test(appLogsUi25) && /cfg\.user\?\.role === "admin"/.test(appLogsUi25) &&
+        /AUTO_REFRESH_MS = 5000/.test(logsUi25) && /\/api\/logs\?/.test(logsUi25) &&
+        /params\.set\("after"/.test(logsUi25) && /visibilitychange/.test(logsUi25) &&
+        /clearInterval\(state\.autoTimer\)/.test(logsUi25) && /preserveScroll/.test(logsUi25) &&
+        /scrollTop/.test(logsUi25) && /navigator\.clipboard/.test(logsUi25) &&
+        /\.logs-list/.test(styleLogs25) && /\.log-line\.level-warn/.test(styleLogs25) &&
+        /\.log-line\.level-error/.test(styleLogs25) && /@media \(max-width: 720px\)[\s\S]*\.logs-list/.test(styleLogs25) &&
+        /installConsoleCapture\(\)/.test(serverLogsSrc25) && /app\.get\("\/api\/logs"/.test(serverLogsSrc25) &&
+        /queryServerLogs/.test(serverLogsSrc25) &&
+        /app\.get\("\/api\/logs"[\s\S]{0,500}isAdminUser\(req\.user\)/.test(serverLogsSrc25),
+      "Onglet Journaux : onglet admin masqué par défaut, filtres texte/niveau, Actualiser/Copier, auto 5 s seulement onglet ouvert et page visible, défilement préservé, styles sombres et responsive"
+    );
+  }
+
   console.log("7z. Playlist HLS corrompue : jamais servie, réparée depuis les segments");
   {
     const DIR23 = path.join(FULL_DIR, "run23");
@@ -11762,10 +11905,13 @@ console.log("PROBE_JSON=" + JSON.stringify(out));`
         ],
       },
     });
+    createUserInDir(DIR23, BOB_USER, BOB_PASS);
     const server23 = await startServer(DIR23, 3331, { TIKTOK_SCAN_TIMEOUT_MS: "800" });
     try {
       const admin23 = makeClient(server23.base);
       eq((await admin23.login(ADMIN_USER, ADMIN_PASS)).status, 200, "Connexion admin sur le serveur 23 (playlist corrompue)");
+      const bob23 = makeClient(server23.base);
+      eq((await bob23.login(BOB_USER, BOB_PASS)).status, 200, "Connexion utilisateur non-admin sur le serveur 23 (journaux refusés)");
       const contentsZ = await admin23.request("GET", "/api/contents");
       const itemZ = (contentsZ.data?.contents || []).find((item) => item.id === idZ);
       const itemZ2 = (contentsZ.data?.contents || []).find((item) => item.id === idZ2);
@@ -11938,6 +12084,82 @@ console.log("PROBE_JSON=" + JSON.stringify(out));`
           /Le serveur n'a pas pu préparer la vidéo \(HTTP \$\{check\.status\}\)/.test(playerSrc23),
         "Player : le corps d'erreur brut de Cloudflare (« error code: 502 ») n'est plus affiché, le message clair du serveur (422 JSON) est utilisé"
       );
+      // Journaux du Dashboard : session admin obligatoire, 401 sans session, 403 pour un compte non-admin.
+      const logsNoAuth23 = await anon23.request("GET", "/api/logs");
+      check(
+        logsNoAuth23.status === 401 && /Connexion requise/.test(String(logsNoAuth23.data?.error || "")),
+        "Journaux : GET /api/logs sans session refusé (401), jamais public"
+      );
+      const logsBob23 = await bob23.request("GET", "/api/logs");
+      check(
+        logsBob23.status === 403 && /administrateur/.test(String(logsBob23.data?.error || "")),
+        "Journaux : GET /api/logs refusé à un compte non-admin (403)"
+      );
+      const logsAdmin23 = await admin23.request("GET", "/api/logs");
+      const allLogs23 = Array.isArray(logsAdmin23.data?.logs) ? logsAdmin23.data.logs : [];
+      check(
+        logsAdmin23.status === 200 && logsAdmin23.data?.ok === true && allLogs23.length >= 3 &&
+          allLogs23.every((entry) =>
+            Number.isFinite(entry.seq) && Number.isFinite(entry.at) &&
+            ["info", "warn", "error"].includes(entry.level) && typeof entry.text === "string"
+          ) &&
+          allLogs23.some((entry) => /Serveur démarré/.test(entry.text)) &&
+          allLogs23.some((entry) => /\[public player /.test(entry.text)) &&
+          allLogs23.some((entry) => /Bibliothèque TikTok vide/.test(entry.text)) &&
+          /no-store/i.test(logsAdmin23.headers.get("cache-control") || "") &&
+          allLogs23.every((entry, index) => index === 0 || allLogs23[index - 1].seq > entry.seq),
+        "Journaux : GET /api/logs admin renvoie les lignes horodatées avec niveau (démarrage, [public player …], bibliothèque vide), sans cache, de la plus récente à la plus ancienne"
+      );
+      const logsText23 = allLogs23.map((entry) => entry.text).join("\n");
+      const forbiddenLogs23 = [
+        ADMIN_PASS,
+        BOB_PASS,
+        "test-session",
+        "testcsrf",
+        "integration-test-secret-0123456789abcdef",
+        "dbx_test_secret",
+        "dbx_test_refresh",
+        "sessionid=",
+        "csrftoken=",
+        tokenZ,
+        tokenZ2,
+        tokenZ3,
+      ];
+      check(
+        forbiddenLogs23.every((secret) => !logsText23.includes(secret)),
+        "Journaux : aucun cookie, jeton de lecture/partage, mot de passe ni secret d'environnement dans GET /api/logs"
+      );
+      const logsTextFilter23 = await admin23.request(
+        "GET",
+        `/api/logs?q=${encodeURIComponent("Bibliothèque TikTok vide")}&level=warn`
+      );
+      const filteredLogs23 = Array.isArray(logsTextFilter23.data?.logs) ? logsTextFilter23.data.logs : [];
+      check(
+        logsTextFilter23.status === 200 && filteredLogs23.length >= 1 &&
+          filteredLogs23.every((entry) => entry.level === "warn" && /Bibliothèque TikTok vide/i.test(entry.text)),
+        "Journaux : filtre texte + niveau appliqué côté serveur"
+      );
+      const logsBadLevel23 = await admin23.request("GET", "/api/logs?level=debug");
+      const logsBadAfter23 = await admin23.request("GET", "/api/logs?after=abc");
+      check(
+        logsBadLevel23.status === 400 && logsBadAfter23.status === 400,
+        "Journaux : niveau ou curseur invalide refusé (400)"
+      );
+      const baselineSeq23 = Number(logsAdmin23.data?.latestSeq) || 0;
+      fs.writeFileSync(playlistFileZ3, "error code: 502\n", { mode: 0o600 });
+      const repairedLogs23 = await admin23.request("POST", `/api/contents/${idZ3}/repair-playlist`);
+      const afterLogs23 = await admin23.request("GET", `/api/logs?after=${baselineSeq23}`);
+      const newLogs23 = Array.isArray(afterLogs23.data?.logs) ? afterLogs23.data.logs : [];
+      const afterNone23 = await admin23.request("GET", `/api/logs?after=${Number(afterLogs23.data?.latestSeq) || baselineSeq23}`);
+      check(
+        repairedLogs23.status === 200 && repairedLogs23.data?.repaired === true &&
+          afterLogs23.status === 200 && newLogs23.length >= 1 &&
+          newLogs23.every((entry) => entry.seq > baselineSeq23) &&
+          newLogs23.some((entry) => /playlist stockée absente ou invalide : reconstruite/.test(entry.text)) &&
+          (afterNone23.data?.logs || []).length === 0,
+        "Journaux : after=X ne renvoie que les nouvelles lignes (réparation journalisée) et rien quand il n'y a rien de nouveau"
+      );
+
       const logs23 = (server23.logs || []).join("");
       check(
         !/Unhandled|ERR_UNHANDLED/i.test(logs23) &&
