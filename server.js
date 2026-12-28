@@ -1280,6 +1280,7 @@ async function resolveJobSegments(job, { force = false } = {}) {
       names,
       fileIds,
       timeoutMs: config.tiktokScanTimeoutMs,
+      dateRange: jobLibraryDateScope(job),
     });
     let changed = false;
     let foundWithUri = 0;
@@ -1329,6 +1330,12 @@ async function resolveJobSegments(job, { force = false } = {}) {
       truncated: Boolean(found.truncated),
       timedOut: Boolean(found.timedOut),
       scannedPages: Number(found.scannedPages) || 0,
+      duplicatePage: found.duplicatePage || null,
+      duplicateOfPage: found.duplicateOfPage || null,
+      emptyLibrary: Boolean(found.emptyLibrary),
+      shapeIssue: found.shapeIssue || null,
+      rawItems: Number(found.rawItems) || 0,
+      imagesParsed: Number(found.imagesParsed) || 0,
       error: null,
     });
   } catch (err) {
@@ -1362,14 +1369,15 @@ function warmJobPlayback(job) {
   if (!job || !Array.isArray(job.segments) || job.segments.length === 0) return;
   const entries = job.segments.filter((segment) => segment?.segment);
   const localSegments = localSegmentSet(job.id);
+  const scope = jobLibraryDateScope(job);
   const remoteUris = () =>
     entries
       .filter((segment) => segment.webUri && !localSegments.has(segment.segment))
       .map((segment) => segment.webUri);
-  prefetchImageUrls(remoteUris());
+  prefetchImageUrls(remoteUris(), { scope });
   if (entries.some((segment) => !segment.webUri && !localSegments.has(segment.segment))) {
     void resolveJobSegments(job)
-      .then(() => prefetchImageUrls(remoteUris()))
+      .then(() => prefetchImageUrls(remoteUris(), { scope }))
       .catch(() => {});
   }
 }
@@ -1396,6 +1404,12 @@ function missingSegmentIssue(job) {
     reason = "TikTok n'est pas configuré (TIKTOK_ORG_ID, TIKTOK_COOKIE).";
   } else if (diag?.error) {
     reason = `Recherche TikTok impossible (${String(diag.error).slice(0, 90)}).`;
+  } else if (diag?.emptyLibrary) {
+    reason = "Bibliothèque TikTok vide : la page 1 ne contient aucune image (mauvais compte, cookie ou filtre).";
+  } else if (diag?.shapeIssue) {
+    reason = String(diag.shapeIssue).slice(0, 110);
+  } else if (diag?.duplicatePage) {
+    reason = `Pagination TikTok bloquée : la page ${diag.duplicatePage} renvoie les mêmes images que la page ${diag.duplicateOfPage}.`;
   } else if (diag?.timedOut) {
     reason = `Recherche dans la bibliothèque TikTok arrêtée après ${Math.round(config.tiktokScanTimeoutMs / 1000)} s (trop lente) : ${diag.foundWithUri} image(s) trouvée(s) sur ${diag.requested}.`;
   } else if (diag && diag.foundWithUri === 0 && diag.foundWithoutUri > 0) {
@@ -1409,17 +1423,44 @@ function missingSegmentIssue(job) {
   return text.length > 390 ? `${text.slice(0, 387)}…` : text;
 }
 
+// Fenêtre de dates (st/et) du jour d'envoi du média : les images TikTok d'un
+// média ancien sont retrouvées sans parcourir les milliers d'images plus
+// récentes de la bibliothèque.
+function jobLibraryDateScope(job) {
+  const stamp = Number(job?.finishedAt || job?.createdAt || job?.convertStartedAt || 0);
+  if (!Number.isFinite(stamp) || stamp <= 0) return null;
+  const isoDay = (offsetMs) => new Date(stamp + offsetMs).toISOString().slice(0, 10);
+  return { st: isoDay(-24 * 3600 * 1000), et: isoDay(24 * 3600 * 1000) };
+}
+
 // Message court et précis quand les segments ont un web_uri mais que TikTok ne
-// fournit pas d'URL signée fraîche : délai global dépassé, recherche terminée
-// sans trouver les images, ou erreur réelle de l'API TikTok.
+// fournit pas d'URL signée fraîche : délai global dépassé, bibliothèque vide,
+// pagination bloquée, réponse incomplète, recherche sans résultat ou erreur
+// réelle de l'API TikTok.
 function urlResolutionIssue(missingCount, totalCount, diag) {
+  const scopeNote =
+    diag?.scopeSt && diag?.scopeEt
+      ? `, envoi ${diag.scopeSt}..${diag.scopeEt}${
+          diag.scopeIgnored ? " (filtre date ignoré par TikTok)" : ""
+        }`
+      : "";
   let reason;
   if (diag?.error) {
     reason = `Recherche TikTok impossible (${String(diag.error).slice(0, 110)}).`;
+  } else if (diag?.emptyLibrary) {
+    reason = "Bibliothèque TikTok vide : la page 1 ne contient aucune image (mauvais compte, cookie ou filtre).";
+  } else if (diag?.shapeIssue) {
+    reason = String(diag.shapeIssue).slice(0, 130);
+  } else if (diag?.duplicatePage) {
+    reason = `Pagination TikTok bloquée : la page ${diag.duplicatePage} renvoie les mêmes images que la page ${diag.duplicateOfPage} (${diag.scannedPages || 0} page(s) utile(s) lue(s)).`;
+  } else if (diag?.images > 0 && diag?.withWebUri === 0) {
+    reason = `Aucune image avec web_uri exploitable sur ${diag.images} image(s) reçue(s) (champ web_uri absent de la réponse TikTok).`;
   } else if (diag?.timedOut) {
-    reason = `Recherche des URLs dans la bibliothèque TikTok arrêtée après ${Math.round(config.tiktokScanTimeoutMs / 1000)} s (${diag.scannedPages || 0} page(s) lue(s), ${diag.missing || missingCount} URL(s) manquante(s)).`;
+    reason = `Recherche des URLs dans la bibliothèque TikTok arrêtée après ${Math.round(config.tiktokScanTimeoutMs / 1000)} s (${diag.scannedPages || 0} page(s) lue(s), ${diag.images || 0} image(s) exploitable(s) sur ${diag.rawItems || 0} élément(s), ${diag.matched || 0} correspondance(s)${scopeNote}).`;
   } else if (diag?.at) {
-    reason = `Recherche dans la bibliothèque TikTok terminée sans trouver ces images (${diag.scannedPages || 0} page(s) lue(s)${diag.truncated ? ", limite de pagination atteinte" : ""}).`;
+    reason = `Recherche dans la bibliothèque TikTok terminée sans trouver ces images (${diag.scannedPages || 0} page(s) lue(s), ${diag.images || 0} image(s) sur ${diag.rawItems || 0} élément(s), ${diag.matched || 0} correspondance(s)${scopeNote}${
+      diag.truncated ? ", limite de pagination atteinte" : ""
+    }).`;
   } else {
     reason = "Aucune recherche TikTok n'a abouti.";
   }
@@ -4033,7 +4074,10 @@ app.get("/hls/:jobId/:file", async (req, res) => {
     const remoteUris = job.segments
       .filter((segment) => !localSegments.has(segment.segment))
       .map((segment) => segment.webUri);
-    const urls = remoteUris.length > 0 ? await resolveImageUrls(remoteUris) : new Map();
+    const urls =
+      remoteUris.length > 0
+        ? await resolveImageUrls(remoteUris, { scope: jobLibraryDateScope(job) })
+        : new Map();
     const segmentUrls = {};
     for (const segment of job.segments) {
       if (localSegments.has(segment.segment)) {
@@ -4155,7 +4199,7 @@ app.get("/hls-direct/:jobId/:file", async (req, res) => {
   }
 
   try {
-    const urls = await resolveImageUrls([entry.webUri]);
+    const urls = await resolveImageUrls([entry.webUri], { scope: jobLibraryDateScope(job) });
     const cdnUrl = urls.get(entry.webUri);
     if (!cdnUrl) return res.status(502).end("Segment indisponible.");
     const upstream = await fetch(cdnUrl);
@@ -4327,7 +4371,10 @@ app.get("/api/public/player/:jobId/master.m3u8", async (req, res) => {
     const waitMs = Math.max(0, PLAYLIST_PREPARE_WAIT_MS - (Date.now() - startedAt));
     const resolution =
       remoteUris.length > 0
-        ? await resolveImageUrlsBounded(remoteUris, { waitMs })
+        ? await resolveImageUrlsBounded(remoteUris, {
+            waitMs,
+            scope: jobLibraryDateScope(job),
+          })
         : { urls: new Map(), missing: [], resolving: false };
     if (resolution.missing.length > 0) {
       if (resolution.resolving) return sendPlaylistPreparing(res);

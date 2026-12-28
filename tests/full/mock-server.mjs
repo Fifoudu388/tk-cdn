@@ -28,6 +28,13 @@ const config = {
   cdnFail: false,
   // Retarde les réponses de la liste TikTok (simulation d'une bibliothèque lente).
   tiktokListDelayMs: 0,
+  // Simule des anomalies de la liste TikTok : bibliothèque vide, curseur bloqué
+  // (toutes les pages renvoient la même), éléments sans base_info, filtre de
+  // dates ignoré.
+  tiktokListEmpty: false,
+  tiktokListDuplicate: false,
+  tiktokListShapeBroken: false,
+  tiktokListIgnoreDates: false,
 };
 
 function readBody(req) {
@@ -159,6 +166,10 @@ const server = http.createServer(async (req, res) => {
         dropboxListFail: false,
         cdnFail: false,
         tiktokListDelayMs: 0,
+        tiktokListEmpty: false,
+        tiktokListDuplicate: false,
+        tiktokListShapeBroken: false,
+        tiktokListIgnoreDates: false,
       });
       return json(res, 200, { ok: true });
     }
@@ -228,8 +239,36 @@ const server = http.createServer(async (req, res) => {
         if (config.tiktokListFail) {
           return json(res, 200, { code: 40002, msg: "Bibliothèque indisponible (simulation)" });
         }
+        if (config.tiktokListEmpty) {
+          return json(res, 200, { code: 0, data: { material_infos: [] } });
+        }
+        if (config.tiktokListShapeBroken) {
+          return json(res, 200, {
+            code: 0,
+            data: {
+              material_infos: Array.from({ length: 50 }, (_, index) => ({
+                material_id: `broken_${index}`,
+              })),
+            },
+          });
+        }
         const size = 50;
-        const all = materialInfos().reverse();
+        let all = materialInfos().reverse();
+        const st = typeof data.st === "string" ? data.st : "";
+        const et = typeof data.et === "string" ? data.et : "";
+        if (!config.tiktokListIgnoreDates && /^\d{4}-\d{2}-\d{2}$/.test(st) && /^\d{4}-\d{2}-\d{2}$/.test(et)) {
+          all = all.filter((info) => {
+            const day = String(info.base_info?.create_time || "").slice(0, 10);
+            return day >= st && day <= et;
+          });
+        }
+        if (config.tiktokListDuplicate) {
+          // Curseur bloqué : chaque page renvoie les mêmes 50 premières images.
+          return json(res, 200, {
+            code: 0,
+            data: { material_infos: all.slice(0, size) },
+          });
+        }
         return json(res, 200, {
           code: 0,
           data: { material_infos: all.slice((page - 1) * size, page * size) },

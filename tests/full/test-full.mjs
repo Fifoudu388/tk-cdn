@@ -9123,7 +9123,7 @@ console.log(JSON.stringify({
           /prefetchImageUrls/.test(tiktokLib) &&
           /resolveImageUrlsBounded/.test(tiktokLib) &&
           /cacheImageUrl\(image\)/.test(tiktokLib) &&
-          /prefetchImageUrls\(remoteUris\(\)\)/.test(serverSrc) &&
+          /prefetchImageUrls\(remoteUris\(\)/.test(serverSrc) &&
           /warmJobPlayback\(link\.job\)/.test(serverSrc) &&
           /warmJobPlayback\(item\.job\)/.test(serverSrc) &&
           /resolveImageUrlsBounded\(remoteUris/.test(serverSrc) &&
@@ -11242,6 +11242,131 @@ console.log("PROBE_JSON=" + JSON.stringify(out));`
     }
   }
 
+  console.log("7y2. Résolution des URLs : filtre par date d'envoi et diagnostics clairs");
+  {
+    const DIR24 = path.join(FULL_DIR, "run24");
+    const probeDir24 = path.join(DIR24, "probe");
+    fs.rmSync(DIR24, { recursive: true, force: true });
+    fs.mkdirSync(probeDir24, { recursive: true });
+    const tiktokModuleUrl24 = `file://${path.join(ROOT, "lib", "tiktok.js")}`;
+    await mockConfig({ tiktokListDelayMs: 0 }).catch(() => {});
+    await mockCall("/__mock/reset", { method: "POST", json: {} });
+    const oldDay24 = Date.parse("2026-12-22T12:00:00Z");
+    const seed24 = [
+      ...Array.from({ length: 10 }, (_, i) => ({
+        webUri: `old24_${i}`,
+        name: `old24-seg_${String(i).padStart(5, "0")}`,
+        fileId: `2400${i}`,
+        createdAt: oldDay24,
+      })),
+      ...Array.from({ length: 1200 }, (_, i) => ({
+        webUri: `new24_${i}`,
+        name: `new24-${i}`,
+        fileId: `2500${i}`,
+        createdAt: Date.now(),
+      })),
+    ];
+    await mockCall("/__mock/seed-images", { method: "POST", json: { images: seed24 } });
+    try {
+      const probe24 = await runCommand(
+        process.execPath,
+        [
+          "--import",
+          path.join(ROOT, "tests/full/hook.mjs"),
+          "--input-type=module",
+          "-e",
+          `const tk = await import(${JSON.stringify(tiktokModuleUrl24)});\nconst mock = process.env.MOCK_BASE;\nconst post = (p, body) => fetch(mock + p, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body || {}) }).then((r) => r.json());\nconst conf = (c) => post("/__mock/config", c);\nconst state = () => fetch(mock + "/__mock/state").then((r) => r.json());\nconst waitState = async (pred, ms = 2000) => { const start = Date.now(); for (;;) { const s = tk.getUrlResolutionState(); if (pred(s) || Date.now() - start > ms) return s; await new Promise((r) => setTimeout(r, 20)); } };\nconst out = {};\n// 1) Ancien média : filtre par date, cible trouvée sans balayer 1200 images récentes.\nawait conf({ tiktokListDelayMs: 300, tiktokListIgnoreDates: false });\nlet t0 = Date.now();\nlet res = await tk.resolveImageUrlsBounded(["old24_0", "old24_1"], { waitMs: 5000, scope: { st: "2026-12-21", et: "2026-12-23" } });\nout.scopeMs = Date.now() - t0;\nout.scopeFound = res.urls.has("old24_0") && res.urls.has("old24_1") && res.missing.length === 0;\nout.scopeState = await waitState((s) => s.at > 0 && s.matched === 2 && s.scopeSt === "2026-12-21");\nlet st = await state();\nout.scopeHits = st.hits.materialList;\nout.scopeMaxPage = st.hits.materialListPages.length ? Math.max(...st.hits.materialListPages) : 0;\n// 2) Filtre de date ignoré par l'API : bascule sur le balayage général.\nawait conf({ tiktokListDelayMs: 0, tiktokListIgnoreDates: true });\nconst prevAt = tk.getUrlResolutionState().at;\nt0 = Date.now();\nres = await tk.resolveImageUrlsBounded(["new24_600"], { waitMs: 5000, scope: { st: "2026-12-21", et: "2026-12-23" } });\nout.ignoreMs = Date.now() - t0;\nout.ignoreFound = res.urls.has("new24_600") && res.missing.length === 0;\nout.ignoreState = await waitState((s) => s.at > prevAt && s.matched >= 1);\n// 3) Bibliothèque vide : arrêt immédiat et raison claire.\nawait post("/__mock/reset", {});\nawait conf({ tiktokListDelayMs: 0, tiktokListIgnoreDates: false });\nt0 = Date.now();\nres = await tk.resolveImageUrlsBounded(["absent-empty-24"], { waitMs: 3000 });\nout.emptyMs = Date.now() - t0;\nout.emptyMissing = res.missing.length;\nout.emptyState = tk.getUrlResolutionState();\n// 4) Pagination bloquée : toutes les pages renvoient les mêmes images.\nawait post("/__mock/seed-images", { images: Array.from({ length: 300 }, (_, i) => ({ webUri: "dup24_" + i, name: "dup24-" + i })) });\nawait conf({ tiktokListDuplicate: true });\nt0 = Date.now();\nres = await tk.resolveImageUrlsBounded(["absent-dup-24"], { waitMs: 3000 });\nout.dupMs = Date.now() - t0;\nout.dupMissing = res.missing.length;\nout.dupState = tk.getUrlResolutionState();\nawait conf({ tiktokListDuplicate: false });\n// 5) Réponse TikTok incomplète : 50 éléments sans base_info exploitable.\nawait conf({ tiktokListShapeBroken: true });\nt0 = Date.now();\nres = await tk.resolveImageUrlsBounded(["absent-shape-24"], { waitMs: 3000 });\nout.shapeMs = Date.now() - t0;\nout.shapeMissing = res.missing.length;\nout.shapeState = tk.getUrlResolutionState();\nawait conf({ tiktokListShapeBroken: false });\n// 6) Session TikTok refusée (401 / code 11001) : erreur réelle immédiate.\nawait conf({ tiktokSessionExpired: true });\nt0 = Date.now();\nres = await tk.resolveImageUrlsBounded(["absent-auth-24"], { waitMs: 3000 });\nout.authMs = Date.now() - t0;\nout.authMissing = res.missing.length;\nout.authState = tk.getUrlResolutionState();\nawait conf({ tiktokSessionExpired: false });\nconsole.log("PROBE_JSON=" + JSON.stringify(out));`,
+        ],
+        {
+          cwd: ROOT,
+          env: {
+            ...process.env,
+            DATA_DIR: probeDir24,
+            TIKTOK_ORG_ID: "org_test_integration",
+            TIKTOK_COOKIE: "csrftoken=x; sessionid=y",
+            TIKTOK_SCAN_TIMEOUT_MS: "800",
+            MOCK_BASE,
+          },
+          timeoutMs: 30_000,
+        }
+      );
+      const match24 = /PROBE_JSON=(\{.*\})/.exec(probe24.output || "");
+      let out24 = null;
+      try {
+        out24 = match24 ? JSON.parse(match24[1]) : null;
+      } catch {
+        out24 = null;
+      }
+      check(
+        probe24.status === 0 && out24 && out24.scopeFound === true &&
+          out24.scopeHits <= 12 &&
+          out24.scopeState?.scannedPages === 1 && out24.scopeState?.matched === 2 &&
+          out24.scopeState?.scopeSt === "2026-12-21" && out24.scopeState?.scopeEt === "2026-12-23" &&
+          out24.scopeState?.scopeIgnored === false && out24.scopeState?.timedOut === false,
+        `Résolution des URLs : média ancien retrouvé par filtre de date (${out24?.scopeMs} ms, ${out24?.scopeHits} requêtes, ${out24?.scopeState?.scannedPages} page utile) sans parcourir les 1200 images récentes`
+      );
+      check(
+        probe24.status === 0 && out24 && out24.ignoreFound === true &&
+          out24.ignoreState?.scopeIgnored === true && out24.ignoreState?.timedOut === false,
+        "Résolution des URLs : filtre de date ignoré par l'API -> bascule sur le balayage général et réponse trouvée"
+      );
+      check(
+        probe24.status === 0 && out24 && out24.emptyMs < 1500 && out24.emptyMissing === 1 &&
+          out24.emptyState?.emptyLibrary === true && out24.emptyState?.timedOut === false &&
+          out24.emptyState?.missing === 1,
+        `Bibliothèque TikTok vide : arrêt immédiat (${out24?.emptyMs} ms), sans attendre le délai de 15 s`
+      );
+      check(
+        probe24.status === 0 && out24 && out24.dupMs < 1500 && out24.dupMissing === 1 &&
+          out24.dupState?.duplicatePage === 2 && out24.dupState?.duplicateOfPage === 1 &&
+          out24.dupState?.timedOut === false,
+        `Pagination TikTok bloquée : arrêt dès la page 2 identique à la page 1 (${out24?.dupMs} ms)`
+      );
+      check(
+        probe24.status === 0 && out24 && out24.shapeMs < 1500 && out24.shapeMissing === 1 &&
+          /réponse TikTok incomplète/.test(out24.shapeState?.shapeIssue || "") &&
+          out24.shapeState?.timedOut === false,
+        `Réponse TikTok incomplète : 50 éléments sans image exploitable signalés immédiatement (${out24?.shapeMs} ms)`
+      );
+      check(
+        probe24.status === 0 && out24 && out24.authMs < 1500 && out24.authMissing === 1 &&
+          /Session TikTok expirée|HTTP 401/.test(out24.authState?.error || "") &&
+          out24.authState?.timedOut === false,
+        `Session TikTok refusée (401) : erreur réelle immédiate (${out24?.authMs} ms) au lieu d'un délai dépassé`
+      );
+      const serverSrc24 = fs.readFileSync(path.join(ROOT, "server.js"), "utf8");
+      check(
+        /function jobLibraryDateScope/.test(serverSrc24) &&
+          /scope: jobLibraryDateScope\(job\)/.test(serverSrc24) &&
+          /dateRange: jobLibraryDateScope\(job\)/.test(serverSrc24) &&
+          /Bibliothèque TikTok vide : la page 1 ne contient aucune image/.test(serverSrc24) &&
+          /Pagination TikTok bloquée : la page/.test(serverSrc24) &&
+          /Aucune image avec web_uri exploitable/.test(serverSrc24) &&
+          /filtre date ignoré par TikTok/.test(serverSrc24),
+        "Diagnostic 422 : filtre par date d'envoi du média et messages explicites (bibliothèque vide, pagination bloquée, réponse incomplète, web_uri absent, 401)"
+      );
+      const logs24 = (probe24.output || "").replace(/PROBE_JSON=.*/g, "");
+      check(
+        !/Unhandled|ERR_UNHANDLED/i.test(logs24) &&
+          /\[tiktok\] résolution des URLs de segments : .*introuvable/.test(logs24) &&
+          /bibliothèque vide/.test(logs24) &&
+          /pagination identique/.test(logs24) &&
+          /réponse TikTok incomplète/.test(logs24),
+        "Journaux [tiktok] : raison exacte à chaque échec (bibliothèque vide, pagination identique, réponse incomplète)"
+      );
+    } finally {
+      await mockConfig({
+        tiktokListDelayMs: 0,
+        tiktokListEmpty: false,
+        tiktokListDuplicate: false,
+        tiktokListShapeBroken: false,
+        tiktokListIgnoreDates: false,
+        tiktokSessionExpired: false,
+      }).catch(() => {});
+      await mockCall("/__mock/reset", { method: "POST", json: {} }).catch(() => {});
+    }
+  }
+
   console.log("7z. Playlist HLS corrompue : jamais servie, réparée depuis les segments");
   {
     const DIR23 = path.join(FULL_DIR, "run23");
@@ -11250,8 +11375,10 @@ console.log("PROBE_JSON=" + JSON.stringify(out));`
     await mockCall("/__mock/reset", { method: "POST", json: {} }).catch(() => {});
     const idZ = crypto.randomUUID();
     const idZ2 = crypto.randomUUID();
+    const idZ3 = crypto.randomUUID();
     const tokenZ = crypto.randomBytes(16).toString("base64url");
     const tokenZ2 = crypto.randomBytes(16).toString("base64url");
+    const tokenZ3 = crypto.randomBytes(16).toString("base64url");
     const makeJobZ = (id, token, name, segments) => ({
       id,
       token,
@@ -11279,9 +11406,13 @@ console.log("PROBE_JSON=" + JSON.stringify(out));`
       { segment: "seg_00000.ts", name: `${idZ2}-seg_00000`, webUri: "missinguriZ2", fileId: "931000" },
       { segment: "seg_00001.ts", name: `${idZ2}-seg_00001`, webUri: "missinguriZ2b", fileId: "931001" },
     ]);
+    const jobZ3 = makeJobZ(idZ3, tokenZ3, "Playlist 502 bibliothèque vide", [
+      { segment: "seg_00000.ts", name: `${idZ3}-seg_00000`, webUri: "missinguriZ3", fileId: "932000" },
+    ]);
     const keyZ = crypto.randomBytes(16);
     const keyZ2 = crypto.randomBytes(16);
-    for (const [job, key] of [[jobZ, keyZ], [jobZ2, keyZ2]]) {
+    const keyZ3 = crypto.randomBytes(16);
+    for (const [job, key] of [[jobZ, keyZ], [jobZ2, keyZ2], [jobZ3, keyZ3]]) {
       const dir = path.join(DIR23, "outputs", job.id);
       fs.mkdirSync(dir, { recursive: true });
       fs.writeFileSync(path.join(dir, "job.json"), JSON.stringify(job), { mode: 0o600 });
@@ -11306,9 +11437,14 @@ console.log("PROBE_JSON=" + JSON.stringify(out));`
       const contentsZ = await admin23.request("GET", "/api/contents");
       const itemZ = (contentsZ.data?.contents || []).find((item) => item.id === idZ);
       const itemZ2 = (contentsZ.data?.contents || []).find((item) => item.id === idZ2);
+      const itemZ3 = (contentsZ.data?.contents || []).find((item) => item.id === idZ3);
       const stableTokenZ = /[?&]t=([^&]+)/.exec(itemZ?.publicPlayerUrl || "")?.[1] || "";
       const stableTokenZ2 = /[?&]t=([^&]+)/.exec(itemZ2?.publicPlayerUrl || "")?.[1] || "";
-      check(Boolean(stableTokenZ) && Boolean(stableTokenZ2), "Médias de test : liens publics stables disponibles");
+      const stableTokenZ3 = /[?&]t=([^&]+)/.exec(itemZ3?.publicPlayerUrl || "")?.[1] || "";
+      check(
+        Boolean(stableTokenZ) && Boolean(stableTokenZ2) && Boolean(stableTokenZ3),
+        "Médias de test : liens publics stables disponibles"
+      );
 
       const playlistFileZ = path.join(DIR23, "outputs", idZ, "master.m3u8");
       const keyFileZ = path.join(DIR23, "outputs", idZ, "enc.key");
@@ -11417,6 +11553,27 @@ console.log("PROBE_JSON=" + JSON.stringify(out));`
         "TikTok indisponible : erreur 422 JSON claire et sans cache, playlist stockée réparée, jamais le corps d'erreur servi comme playlist"
       );
 
+      // Bibliothèque TikTok vide : message 422 explicite, immédiat, playlist réparée.
+      await mockCall("/__mock/reset", { method: "POST", json: {} });
+      const visitZ3 = await openPublicPlayer(anon23, idZ3, stableTokenZ3);
+      const playZ3 = visitZ3.play || {};
+      const pubZ3 = await anon23.request(
+        "GET",
+        `/api/public/player/${idZ3}/master.m3u8?t=${encodeURIComponent(playZ3.token || "")}`
+      );
+      const pubTextZ3 = String(pubZ3.data?.error || "");
+      const playlistFileZ3 = path.join(DIR23, "outputs", idZ3, "master.m3u8");
+      check(
+        visitZ3.res.status === 200 && Boolean(playZ3.token) &&
+          pubZ3.status === 422 &&
+          pubZ3.data?.code === "URLS_UNAVAILABLE" &&
+          /Bibliothèque TikTok vide/.test(pubTextZ3) &&
+          /page 1 ne contient aucune image/.test(pubTextZ3) &&
+          /no-store/i.test(pubZ3.headers.get("cache-control") || "") &&
+          fs.readFileSync(playlistFileZ3, "utf8").startsWith("#EXTM3U\n"),
+        "Bibliothèque TikTok vide : 422 JSON explicite (« Bibliothèque TikTok vide »), sans attendre le délai, playlist stockée réparée"
+      );
+
       // Contrôles statiques : validation avant écriture et réparation sur toutes les routes.
       const serverSrc23 = fs.readFileSync(path.join(ROOT, "server.js"), "utf8");
       const pipelineSrc23 = fs.readFileSync(path.join(ROOT, "lib", "pipeline.js"), "utf8");
@@ -11454,8 +11611,9 @@ console.log("PROBE_JSON=" + JSON.stringify(out));`
         !/Unhandled|ERR_UNHANDLED/i.test(logs23) &&
           /playlist stockée absente ou invalide : reconstruite/.test(logs23) &&
           /\[public player /.test(logs23) &&
-          !logs23.includes(tokenZ) && !logs23.includes(tokenZ2),
-        "Réparation : journal clair (ligne [public player …] avec la raison exacte), aucune erreur non gérée, jetons stables absents des journaux"
+          /Bibliothèque TikTok vide/.test(logs23) &&
+          !logs23.includes(tokenZ) && !logs23.includes(tokenZ2) && !logs23.includes(tokenZ3),
+        "Réparation : journal clair (ligne [public player …] avec la raison exacte, dont bibliothèque vide), aucune erreur non gérée, jetons stables absents des journaux"
       );
     } finally {
       await stopServer(server23);
