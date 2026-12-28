@@ -152,8 +152,10 @@ import { getWorkerPackage, workerPackageInfo } from "./lib/worker-package.js";
 import {
   deleteImages,
   getLibrarySnapshot,
+  getScanRateLimitState,
   getUrlResolutionState,
   invalidateImageUrls,
+  isUrlResolutionBusy,
   invalidateLibraryCache,
   listLibrary,
   listLibraryCached,
@@ -161,6 +163,7 @@ import {
   prefetchImageUrls,
   refreshLibraryInBackground,
   resolveImageUrls,
+  resolveImageUrlsBatchBounded,
   resolveImageUrlsBounded,
   restoreCachedUrls,
   snapshotCachedUrls,
@@ -1435,6 +1438,131 @@ async function refreshMediaUrlsForJob(candidate) {
   }
 }
 
+// Délai propre du rafraîchissement planifié, pour tout le lot à la fois : il
+// ne bloque jamais 15 s par média et n'échoue pas quand un scan partagé est
+// déjà en cours. Les médias non trouvés dans ce court délai gardent leurs
+// anciennes URLs et sont simplement ignorés pour ce passage.
+const MEDIA_URL_REFRESH_BATCH_WAIT_MS = 2500;
+
+async function refreshMediaUrlsBatch(candidates) {
+  const outcomes = new Map();
+  const list = Array.isArray(candidates) ? candidates : [];
+  if (list.length === 0) return outcomes;
+  const skipAll = (reason) => {
+    for (const candidate of list) {
+      outcomes.set(candidate.id, { id: candidate.id, ok: true, skipped: true, reason });
+    }
+    return outcomes;
+  };
+  if (!config.tiktokConfigured) return skipAll("TikTok non configuré");
+  const rateLimit = getScanRateLimitState();
+  if (rateLimit.blocked) {
+    return skipAll(
+      `limite TikTok temporaire (encore ${Math.max(1, Math.ceil(rateLimit.remainingMs / 1000))} s)`
+    );
+  }
+  if (isUrlResolutionBusy()) return skipAll("scan TikTok déjà en cours");
+  const entries = [];
+  for (const candidate of list) {
+    const job = getJob(candidate.id);
+    if (!job || job.status !== "done" || !Array.isArray(job.segments) || job.segments.length === 0) {
+      outcomes.set(candidate.id, { id: candidate.id, ok: false, reason: "média retiré ou plus prêt" });
+      continue;
+    }
+    const uris = Array.isArray(candidate.uris) ? candidate.uris : [];
+    if (uris.length === 0) {
+      outcomes.set(candidate.id, { id: candidate.id, ok: false, reason: "aucun lien à rafraîchir" });
+      continue;
+    }
+    entries.push({
+      candidate,
+      job,
+      uris,
+      previous: snapshotCachedUrls(uris),
+    });
+  }
+  if (entries.length === 0) return outcomes;
+  const startedAt = Date.now();
+  for (const entry of entries) invalidateImageUrls(entry.uris);
+  let batch = null;
+  let batchError = null;
+  try {
+    batch = await resolveImageUrlsBatchBounded(
+      entries.map((entry) => ({
+        id: entry.candidate.id,
+        uris: entry.uris,
+        scope: jobLibraryDateScope(entry.job),
+        scanKey: entry.job.id,
+      })),
+      {
+        waitMs: Math.min(
+          MEDIA_URL_REFRESH_BATCH_WAIT_MS,
+          Math.max(500, config.tiktokScanTimeoutMs)
+        ),
+        passive: true,
+      }
+    );
+  } catch (err) {
+    batchError = err;
+  }
+  const diag = getUrlResolutionState();
+  const relevant = diag.at >= startedAt ? diag : null;
+  const rateAfter = getScanRateLimitState();
+  for (const entry of entries) {
+    const id = entry.candidate.id;
+    const result = batch?.get(id) || {
+      urls: new Map(),
+      missing: entry.uris,
+      resolving: false,
+    };
+    if (
+      !batchError &&
+      result.missing.length === 0 &&
+      result.urls.size === entry.uris.length
+    ) {
+      outcomes.set(id, { id, ok: true });
+      continue;
+    }
+    restoreCachedUrls(entry.previous);
+    if (batchError) {
+      outcomes.set(id, {
+        id,
+        ok: false,
+        reason: String(batchError.userMessage || batchError.message || batchError),
+      });
+      continue;
+    }
+    if (result.resolving) {
+      outcomes.set(id, { id, ok: true, skipped: true, reason: "scan TikTok en cours" });
+      continue;
+    }
+    if (rateAfter.blocked || relevant?.rateLimited) {
+      outcomes.set(id, {
+        id,
+        ok: true,
+        skipped: true,
+        reason: "limite TikTok temporaire (code 10009)",
+      });
+      continue;
+    }
+    if (
+      relevant?.error ||
+      relevant?.emptyLibrary ||
+      relevant?.duplicatePage ||
+      relevant?.shapeIssue
+    ) {
+      outcomes.set(id, {
+        id,
+        ok: false,
+        reason: mediaUrlRefreshFailureReason(null, startedAt),
+      });
+      continue;
+    }
+    outcomes.set(id, { id, ok: true, skipped: true, reason: "scan TikTok partagé incomplet" });
+  }
+  return outcomes;
+}
+
 function startMediaUrlRefresh() {
   if (!config.tiktokConfigured) return null;
   if (mediaUrlRefreshHandle) return mediaUrlRefreshHandle;
@@ -1444,6 +1572,7 @@ function startMediaUrlRefresh() {
     initialDelayMs: config.mediaUrlRefreshInitialDelaySeconds * 1000,
     getCandidates: mediaUrlRefreshCandidates,
     refresh: refreshMediaUrlsForJob,
+    refreshBatch: refreshMediaUrlsBatch,
     log: (line) => console.log(line),
     warn: (line) => console.warn(line),
   });

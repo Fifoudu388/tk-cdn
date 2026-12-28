@@ -4199,7 +4199,16 @@ try {
     "tk update : fichiers installés remplacés par la version du paquet"
   );
   await waitFor(async () => worker8.child.exitCode !== null, 8000, "arrêt de l'ancien worker box par tk update");
-  const boxNewPid = readPidFile(path.join(DIR8_WORKER, "worker.pid"));
+  let boxNewPid = null;
+  await waitFor(
+    async () => {
+      const pid = readPidFile(path.join(DIR8_WORKER, "worker.pid"));
+      boxNewPid = pid;
+      return Boolean(pid) && pid !== worker8.child.pid;
+    },
+    8000,
+    "nouveau PID du worker box après tk update"
+  );
   check(Boolean(boxNewPid) && boxNewPid !== worker8.child.pid, "tk update : worker relancé avec un nouveau PID");
   await waitFor(
     async () => {
@@ -12221,6 +12230,274 @@ console.log("PROBE_JSON=" + JSON.stringify(out));`,
           /TIKTOK_SCAN_RATE_LIMIT_MS/.test(configSrc26) &&
           (serverSrc26.match(/TikTok limite temporairement la lecture de la bibliothèque \(code 10009\)\. Nouvel essai dans/g) || []).length >= 2,
         "Code 10009 : source serveur et TikTok avec verrou de scan unique, backoff, pause de page, diagnostic et message 422 clair dans les deux chemins d'erreur"
+      );
+    } finally {
+      await mockConfig({ tiktokListDelayMs: 0, tiktokListRateLimit: false }).catch(() => {});
+    }
+  }
+
+  console.log("7y7. Scan partagé : un seul balayage pour tous les médias, curseur conservé, attente sans échec, rafraîchissement ignoré sans échec");
+  {
+    const DIR27 = path.join(FULL_DIR, "run27");
+    fs.rmSync(DIR27, { recursive: true, force: true });
+    const tiktokModuleUrl27 = `file://${path.join(ROOT, "lib", "tiktok.js")}`;
+    const urlRefresh27 = await import("../../lib/url-refresh.js");
+    const probePrelude27 = `const tk = await import(${JSON.stringify(tiktokModuleUrl27)});
+const mock = process.env.MOCK_BASE;
+const post = (p, body) => fetch(mock + p, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body || {}) }).then((r) => r.json());
+const state = () => fetch(mock + "/__mock/state").then((r) => r.json());
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const out = {};\n`;
+    const env27 = (dataDir, extra = {}) => ({
+      cwd: ROOT,
+      env: {
+        ...process.env,
+        DATA_DIR: dataDir,
+        TIKTOK_ORG_ID: "org_test_integration",
+        TIKTOK_COOKIE: "csrftoken=x; sessionid=y",
+        TIKTOK_SCAN_TIMEOUT_MS: "3000",
+        TIKTOK_SCAN_PAGE_DELAY_MS: "0",
+        MOCK_BASE,
+        ...extra,
+      },
+      timeoutMs: 30_000,
+    });
+    const json27 = (result) => {
+      const m = /PROBE_JSON=(\{.*\})/.exec(result.output || "");
+      try {
+        return m ? JSON.parse(m[1]) : null;
+      } catch {
+        return null;
+      }
+    };
+    try {
+      // A) Deux médias en attente servis par un seul et même balayage.
+      const dir27a = path.join(DIR27, "a");
+      fs.mkdirSync(dir27a, { recursive: true });
+      await mockConfig({ tiktokListDelayMs: 0, tiktokListRateLimit: false }).catch(() => {});
+      const shared27 = await runCommand(
+        process.execPath,
+        [
+          "--import",
+          path.join(ROOT, "tests/full/hook.mjs"),
+          "--input-type=module",
+          "-e",
+          `${probePrelude27}await post("/__mock/reset", {});
+const images = Array.from({ length: 1500 }, (_, i) => ({ webUri: "shared27_" + i, name: "shared27-" + i }));
+images[1320] = { webUri: "shared27_a", name: "mediaA-seg_00000" };
+images[1270] = { webUri: "shared27_b", name: "mediaB-seg_00000" };
+await post("/__mock/seed-images", { images });
+await post("/__mock/config", { tiktokListDelayMs: 60 });
+const batch = await tk.resolveImageUrlsBatchBounded([
+  { id: "A", uris: ["shared27_a"], scanKey: "mediaA" },
+  { id: "B", uris: ["shared27_b"], scanKey: "mediaB" },
+], { waitMs: 4000, passive: false });
+out.foundA = batch.get("A")?.urls.has("shared27_a") === true && batch.get("A")?.missing.length === 0;
+out.foundB = batch.get("B")?.urls.has("shared27_b") === true && batch.get("B")?.missing.length === 0;
+const st = await state();
+out.pages = st.hits.materialListPages.join(",");
+out.hits = st.hits.materialList;
+out.maxConcurrent = st.hits.materialListMaxConcurrent;
+console.log("PROBE_JSON=" + JSON.stringify(out));`,
+        ],
+        env27(dir27a)
+      );
+      const out27a = json27(shared27);
+      check(
+        shared27.status === 0 && out27a &&
+          out27a.foundA === true && out27a.foundB === true &&
+          out27a.pages === "1,2,3,4,5" && out27a.hits === 5 && out27a.maxConcurrent === 1,
+        `Scan partagé : deux médias en attente sont servis par un seul balayage des pages 1 à 5 (pages ${out27a?.pages}, ${out27a?.hits} requête(s), concurrence ${out27a?.maxConcurrent})`
+      );
+
+      // B) Le curseur général survit à la réussite d'un autre média et reprend sans page 1.
+      const dir27b = path.join(DIR27, "b");
+      fs.mkdirSync(dir27b, { recursive: true });
+      await mockConfig({ tiktokListDelayMs: 0, tiktokListRateLimit: false }).catch(() => {});
+      const cursor27 = await runCommand(
+        process.execPath,
+        [
+          "--import",
+          path.join(ROOT, "tests/full/hook.mjs"),
+          "--input-type=module",
+          "-e",
+          `${probePrelude27}await post("/__mock/reset", {});
+const images = Array.from({ length: 800 }, (_, i) => ({ webUri: "cur27_" + i, name: "cur27-" + i }));
+images[10] = { webUri: "slow27_target", name: "slow27_target" };
+images[570] = { webUri: "fast27_target", name: "fast27_target" };
+await post("/__mock/seed-images", { images });
+await post("/__mock/config", { tiktokListDelayMs: 200 });
+const first = await tk.resolveImageUrlsBounded(["slow27_missing"], { waitMs: 2000, scanKey: "mediaSlow" });
+out.firstMissing = first.missing.length;
+out.firstResolving = first.resolving;
+const st1 = await state();
+const firstPages = st1.hits.materialListPages.slice();
+await post("/__mock/config", { tiktokListDelayMs: 0 });
+const fast = await tk.resolveImageUrlsBounded(["fast27_target"], { waitMs: 1500, scanKey: "mediaFast" });
+out.fastFound = fast.urls.has("fast27_target") && fast.missing.length === 0;
+const st2 = await state();
+const fastPages = st2.hits.materialListPages.slice(firstPages.length);
+const slow = await tk.resolveImageUrlsBounded(["slow27_target"], { waitMs: 2000, scanKey: "mediaSlow" });
+out.slowFound = slow.urls.has("slow27_target") && slow.missing.length === 0;
+const st3 = await state();
+const slowPages = st3.hits.materialListPages.slice(firstPages.length + fastPages.length);
+out.firstHasPage1 = firstPages.includes(1);
+out.fastHasPage1 = fastPages.includes(1);
+out.fastMinPage = fastPages.length ? Math.min(...fastPages) : 0;
+out.fastPages = fastPages.length;
+out.slowHasPage1 = slowPages.includes(1);
+out.slowMinPage = slowPages.length ? Math.min(...slowPages) : 0;
+out.slowMaxPage = slowPages.length ? Math.max(...slowPages) : 0;
+out.slowPages = slowPages.length;
+out.maxConcurrent = st3.hits.materialListMaxConcurrent;
+console.log("PROBE_JSON=" + JSON.stringify(out));`,
+        ],
+        env27(dir27b, { TIKTOK_SCAN_TIMEOUT_MS: "600" })
+      );
+      const out27b = json27(cursor27);
+      check(
+        cursor27.status === 0 && out27b &&
+          out27b.firstMissing === 1 && out27b.firstResolving === false &&
+          out27b.firstHasPage1 === true && out27b.fastFound === true &&
+          out27b.fastHasPage1 === false && out27b.fastMinPage >= 2 && out27b.fastPages >= 1 &&
+          out27b.slowFound === true && out27b.slowHasPage1 === false &&
+          out27b.slowMinPage > out27b.fastMinPage && out27b.slowMinPage >= 2 &&
+          out27b.slowMaxPage >= 16 && out27b.maxConcurrent === 1,
+        `Curseur général : après l'échec puis la réussite d'un autre média (pages ${out27b?.fastMinPage}..5), la recherche reprend page ${out27b?.slowMinPage}..${out27b?.slowMaxPage} sans relire la page 1 (${out27b?.slowPages} page(s))`
+      );
+
+      // C) Un média arrivé pendant un scan n'échoue pas et avance avec le curseur partagé.
+      const dir27c = path.join(DIR27, "c");
+      fs.mkdirSync(dir27c, { recursive: true });
+      await mockConfig({ tiktokListDelayMs: 0, tiktokListRateLimit: false }).catch(() => {});
+      const waiting27 = await runCommand(
+        process.execPath,
+        [
+          "--import",
+          path.join(ROOT, "tests/full/hook.mjs"),
+          "--input-type=module",
+          "-e",
+          `${probePrelude27}await post("/__mock/reset", {});
+const images = Array.from({ length: 800 }, (_, i) => ({ webUri: "wait27_" + i, name: "wait27-" + i }));
+images[460] = { webUri: "wait27_b_target", name: "waitB-seg_00000" };
+await post("/__mock/seed-images", { images });
+await post("/__mock/config", { tiktokListDelayMs: 120 });
+const pA = tk.resolveImageUrlsBounded(["wait27_a_missing"], { waitMs: 2500, scanKey: "waitA" });
+await sleep(60);
+const pB = tk.resolveImageUrlsBounded(["wait27_b_target"], { waitMs: 3000, scanKey: "waitB" });
+const [a, b] = await Promise.all([pA, pB]);
+out.aMissing = a.missing.length;
+out.aResolving = a.resolving;
+out.bMissing = b.missing.length;
+out.bFound = b.urls.has("wait27_b_target") && b.missing.length === 0;
+out.bResolving = b.resolving;
+out.rateLimited = tk.getScanRateLimitState().blocked;
+const st = await state();
+out.maxConcurrent = st.hits.materialListMaxConcurrent;
+out.pageCount = st.hits.materialListPages.length;
+console.log("PROBE_JSON=" + JSON.stringify(out));`,
+        ],
+        env27(dir27c, { TIKTOK_SCAN_TIMEOUT_MS: "600" })
+      );
+      const out27c = json27(waiting27);
+      const failureLogs27 = (waiting27.output || "").match(
+        /\[tiktok\] résolution des URLs de segments :/g
+      ) || [];
+      check(
+        waiting27.status === 0 && out27c &&
+          out27c.aMissing === 1 && out27c.aResolving === false &&
+          out27c.bFound === true && out27c.bMissing === 0 && out27c.bResolving === false &&
+          out27c.rateLimited === false &&
+          failureLogs27.length === 1,
+        `Attente sans échec : le média arrivé pendant le scan n'est pas marqué « délai TikTok dépassé » (${failureLogs27.length} seul journal d'échec pour le premier média), il reprend au curseur partagé et trouve sa cible`
+      );
+
+      // D) Lot passif (rafraîchissement) : délai court, retrait sans échec ni cooldown.
+      const dir27d = path.join(DIR27, "d");
+      fs.mkdirSync(dir27d, { recursive: true });
+      await mockConfig({ tiktokListDelayMs: 0, tiktokListRateLimit: false }).catch(() => {});
+      const passive27 = await runCommand(
+        process.execPath,
+        [
+          "--import",
+          path.join(ROOT, "tests/full/hook.mjs"),
+          "--input-type=module",
+          "-e",
+          `${probePrelude27}await post("/__mock/reset", {});
+const images = Array.from({ length: 800 }, (_, i) => ({ webUri: "pass27_" + i, name: "pass27-" + i }));
+images[680] = { webUri: "passive27_target", name: "passive27_target" };
+await post("/__mock/seed-images", { images });
+await post("/__mock/config", { tiktokListDelayMs: 150 });
+const passive = await tk.resolveImageUrlsBatchBounded([
+  { id: "p", uris: ["passive27_target"], scanKey: "passive27-media" },
+], { waitMs: 100, passive: true });
+const pr = passive.get("p");
+out.firstMissing = pr?.missing.length;
+out.firstResolving = pr?.resolving;
+out.busyAfter = tk.isUrlResolutionBusy();
+const second = await tk.resolveImageUrlsBounded(["passive27_target"], { waitMs: 2500, scanKey: "passive27-media" });
+out.secondFound = second.urls.has("passive27_target") && second.missing.length === 0;
+out.secondMissing = second.missing.length;
+console.log("PROBE_JSON=" + JSON.stringify(out));`,
+        ],
+        env27(dir27d, { TIKTOK_SCAN_TIMEOUT_MS: "1200" })
+      );
+      const out27d = json27(passive27);
+      check(
+        passive27.status === 0 && out27d &&
+          out27d.firstMissing === 1 && out27d.firstResolving === true &&
+          out27d.secondFound === true && out27d.secondMissing === 0,
+        "Rafraîchissement passif : un lot attend brièvement, retire ses attentes sans échec ni délai de reprise, et la même URL est résolue aussitôt après"
+      );
+
+      // E) Planificateur : lot avec médias ignorés = aucun échec, aucune boucle par média.
+      const batchCalls27 = [];
+      const schedulerBatch27 = urlRefresh27.createMediaUrlRefreshScheduler({
+        intervalMs: 3_600_000,
+        batchSize: 5,
+        initialDelayMs: 3_600_000,
+        getCandidates: async () =>
+          Array.from({ length: 5 }, (_, i) => ({
+            id: `b${i}`,
+            uris: [`u${i}`],
+            earliestExpiresAt: 0,
+          })),
+        refresh: async () => {
+          throw new Error("refresh ne doit pas être appelé quand refreshBatch existe");
+        },
+        refreshBatch: async (candidates) => {
+          batchCalls27.push(candidates.map((candidate) => candidate.id).join(","));
+          return new Map([
+            ["b0", { id: "b0", ok: true }],
+            ["b1", { id: "b1", ok: true, skipped: true, reason: "scan TikTok déjà en cours" }],
+            ["b2", { id: "b2", ok: true, skipped: true, reason: "scan TikTok déjà en cours" }],
+            ["b3", { id: "b3", ok: false, reason: "erreur test" }],
+            ["b4", { id: "b4", ok: true, skipped: true, reason: "scan TikTok déjà en cours" }],
+          ]);
+        },
+        log: (line) => batchCalls27.push(`LOG:${line}`),
+      });
+      const resultBatch27 = await schedulerBatch27.runOnce("lot");
+      check(
+        resultBatch27.processed === 2 && resultBatch27.succeeded === 1 &&
+          resultBatch27.failed === 1 && resultBatch27.ignored === 3 &&
+          batchCalls27[0] === "b0,b1,b2,b3,b4" &&
+          batchCalls27.some((line) =>
+            /\[urls\] rafraîchissement des liens \(lot\) : 2 média\(s\) traité\(s\), 1 réussi\(s\), 1 échec\(s\), 3 ignoré\(s\) \(scan TikTok partagé en cours\)/.test(line)
+          ),
+        "Battement de cœur : un seul appel de lot pour les 5 médias, 3 ignorés sans échec pendant un scan partagé (aucun blocage par média)"
+      );
+
+      const serverSrc27 = fs.readFileSync(path.join(ROOT, "server.js"), "utf8");
+      check(
+        /refreshBatch: refreshMediaUrlsBatch/.test(serverSrc27) &&
+          /function refreshMediaUrlsBatch/.test(serverSrc27) &&
+          /isUrlResolutionBusy\(\)/.test(serverSrc27) &&
+          /resolveImageUrlsBatchBounded/.test(serverSrc27) &&
+          /passive: true/.test(serverSrc27) &&
+          /MEDIA_URL_REFRESH_BATCH_WAIT_MS = 2500/.test(serverSrc27) &&
+          /scan TikTok déjà en cours/.test(serverSrc27),
+        "Rafraîchissement planifié : un seul lot passif avec délai propre (2,5 s), ignoré sans échec si un scan TikTok tourne ou pendant une limite 10009"
       );
     } finally {
       await mockConfig({ tiktokListDelayMs: 0, tiktokListRateLimit: false }).catch(() => {});
