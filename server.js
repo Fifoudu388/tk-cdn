@@ -1441,6 +1441,21 @@ function catalogSweepTargets() {
   return targets;
 }
 
+// Démarre le scan complet du catalogue « en cas de nécessité » : une lecture
+// publique, une réparation ou un rafraîchissement a besoin d'URLs manquantes.
+// Sans `restart`, il reprend au curseur général enregistré sur disque (jamais
+// depuis la page 1) ; un scan déjà en cours n'est pas interrompu.
+function startCatalogSweepOnNeed() {
+  if (!config.tiktokConfigured) return null;
+  const state = getCatalogSweepState();
+  if (state.running || state.libraryComplete) return state;
+  return startCatalogSweep({
+    reason: "need",
+    restart: false,
+    getTargets: catalogSweepTargets,
+  });
+}
+
 function mediaUrlRefreshFailureReason(err, startedAt) {
   const clean = (value) => String(value || "").replace(/[.\s]+$/, "");
   const state = getUrlResolutionState();
@@ -1476,6 +1491,7 @@ async function refreshMediaUrlsForJob(candidate) {
     return { ok: true };
   } catch (err) {
     restoreCachedUrls(previous);
+    if (!getScanRateLimitState().blocked) startCatalogSweepOnNeed();
     return { ok: false, reason: mediaUrlRefreshFailureReason(err, startedAt) };
   }
 }
@@ -1550,6 +1566,7 @@ async function refreshMediaUrlsBatch(candidates) {
   const diag = getUrlResolutionState();
   const relevant = diag.at >= startedAt ? diag : null;
   const rateAfter = getScanRateLimitState();
+  let needCatalogSweep = false;
   for (const entry of entries) {
     const id = entry.candidate.id;
     const result = batch?.get(id) || {
@@ -1600,7 +1617,16 @@ async function refreshMediaUrlsBatch(candidates) {
       });
       continue;
     }
+    needCatalogSweep = true;
     outcomes.set(id, { id, ok: true, skipped: true, reason: "scan TikTok partagé incomplet" });
+  }
+  if (
+    needCatalogSweep &&
+    !rateAfter.blocked &&
+    !batchError &&
+    !(relevant?.error || relevant?.emptyLibrary || relevant?.duplicatePage || relevant?.shapeIssue)
+  ) {
+    startCatalogSweepOnNeed();
   }
   return outcomes;
 }
@@ -3229,9 +3255,13 @@ app.post("/api/tiktok/sweep", express.json(), (req, res) => {
       error: "TikTok n'est pas configuré (TIKTOK_ORG_ID, TIKTOK_COOKIE).",
     });
   }
+  // Sans option, Scan manuel reprend au curseur enregistré. `{ restart: true }`
+  // (bouton « Repartir de zéro ») efface proprement les curseurs et repart
+  // de la page 1 sans casser le mécanisme de curseur.
+  const restart = req.body?.restart === true || req.body?.restart === "true";
   const state = startCatalogSweep({
     reason: "manual",
-    restart: true,
+    restart,
     getTargets: catalogSweepTargets,
   });
   res.json({ ok: true, ...state });
@@ -4833,6 +4863,22 @@ app.get("/api/public/player/:jobId/master.m3u8", async (req, res) => {
           })
         : { urls: new Map(), missing: [], resolving: false };
     if (resolution.missing.length > 0) {
+      const diagNeed = getUrlResolutionState();
+      const rateNeed = getScanRateLimitState();
+      // Nécessité : une lecture publique a besoin d'URLs manquantes. Si la
+      // recherche est encore en cours ou s'est arrêtée sur le délai, le scan
+      // complet reprend au curseur enregistré (6 pages par passage, pause) et
+      // pourra couvrir toute la bibliothèque sans redémarrer de la page 1.
+      const needSweep =
+        !rateNeed.blocked &&
+        !diagNeed.emptyLibrary &&
+        !diagNeed.shapeIssue &&
+        !diagNeed.duplicatePage &&
+        (resolution.resolving || diagNeed.timedOut);
+      if (needSweep) startCatalogSweepOnNeed();
+      // Recherche encore en cours : 422 URLS_PENDING avec la progression. Si
+      // elle s'est seulement arrêtée sur le délai, le scan de nécessité démarre
+      // en arrière-plan au curseur mais la réponse reste le 422 clair initial.
       if (resolution.resolving) {
         return sendPlaylistPreparing(res, job, {
           mediaMissing: resolution.missing.length,
@@ -5293,16 +5339,10 @@ httpServer.listen(config.port, config.host, () => {
   // Précompression gzip/brotli des assets en arrière-plan (sans bloquer le
   // démarrage ni les premières requêtes).
   void assets.warm();
-  // Scan complet du catalogue en arrière-plan : enchaîne les passages (avec
-  // pause entre deux et backoff 10009) jusqu'à couvrir toute la bibliothèque
-  // ou résoudre tous les segments en attente, sans attendre une requête sur
-  // un média. TIKTOK_CATALOG_SWEEP_AUTO=off le désactive (bouton manuel).
-  // Lancé avant la lecture de bibliothèque : quand il tourne, il garde la
-  // priorité sur le verrou de lecture (sinon une relecture de 445 pages
-  // prendrait le verrou entre deux passages et bloquerait le scan).
-  if (config.tiktokConfigured && config.tiktokCatalogSweepAuto) {
-    startCatalogSweep({ reason: "auto", getTargets: catalogSweepTargets });
-  }
+  // Aucun scan du catalogue au démarrage : un redémarrage ne relance rien tout
+  // seul. Le scan complet ne démarre que sur le bouton Scan manuel ou en cas
+  // de nécessité (lecture publique / réparation / rafraîchissement ayant
+  // besoin d'URLs manquantes), en reprenant au curseur enregistré sur disque.
   // Première lecture TikTok en arrière-plan : le premier Dashboard trouve un
   // instantané prêt sans attendre TikTok dans les routes de liste (sautée
   // tant que le scan catalogue prioritaire est en cours).

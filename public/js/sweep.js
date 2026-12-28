@@ -8,6 +8,7 @@
 
   const stateEl = $("sweepState");
   const startBtn = $("sweepStartBtn");
+  const restartBtn = $("sweepRestartBtn");
   const refreshBtn = $("sweepRefreshBtn");
   const messageEl = $("sweepMessage");
   const pagesEl = $("sweepPages");
@@ -136,6 +137,7 @@
       const running = Boolean(payload.running);
       startBtn.disabled = running || state.busy;
       startBtn.textContent = running ? "Scan en cours…" : "Scan manuel";
+      if (restartBtn) restartBtn.disabled = running || state.busy;
     }
   }
 
@@ -155,16 +157,26 @@
     }
   }
 
-  async function startManual() {
+  async function startManual(restart = false) {
     if (state.busy) return;
+    if (
+      restart &&
+      typeof window.confirm === "function" &&
+      !window.confirm(
+        "Repartir de zéro ? Les curseurs seront effacés et le scan relira la bibliothèque depuis la page 1."
+      )
+    ) {
+      return;
+    }
     state.busy = true;
     if (startBtn) startBtn.disabled = true;
+    if (restartBtn) restartBtn.disabled = true;
     showError("");
     try {
       const response = await fetch("/api/tiktok/sweep", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: "{}",
+        body: JSON.stringify({ restart: Boolean(restart) }),
       });
       const payload = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(payload.error || `Erreur HTTP ${response.status}`);
@@ -174,6 +186,7 @@
     } finally {
       state.busy = false;
       if (startBtn) startBtn.disabled = Boolean(state.last?.running);
+      if (restartBtn) restartBtn.disabled = Boolean(state.last?.running);
     }
   }
 
@@ -193,7 +206,11 @@
   }
 
   startBtn.addEventListener("click", () => {
-    void startManual();
+    void startManual(false);
+  });
+
+  restartBtn?.addEventListener("click", () => {
+    void startManual(true);
   });
 
   refreshBtn?.addEventListener("click", () => {

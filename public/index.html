@@ -742,7 +742,9 @@
               <h2>Scan complet du catalogue TikTok</h2>
               <p class="muted">
                 Parcourt toute la bibliothèque TikTok pour retrouver les URLs signées des
-                segments en attente. Le scan continue même si tu recharges la page ou
+                segments en attente, par passages de 6 pages avec une pause entre chaque.
+                Aucun scan au démarrage : il ne démarre que sur ce bouton ou en cas de
+                besoin d'URLs manquantes. Le scan continue même si tu recharges la page ou
                 quittes le Dashboard.
               </p>
             </div>
@@ -752,9 +754,17 @@
                 type="button"
                 id="sweepStartBtn"
                 class="btn primary btn-sm"
-                title="Lancer ou relancer un balayage complet du catalogue TikTok"
+                title="Reprendre le scan complet du catalogue TikTok au curseur enregistré"
               >
                 Scan manuel
+              </button>
+              <button
+                type="button"
+                id="sweepRestartBtn"
+                class="btn ghost btn-sm"
+                title="Effacer les curseurs et repartir de la page 1"
+              >
+                Repartir de zéro
               </button>
               <button
                 type="button"
