@@ -1485,9 +1485,15 @@ function missingSegmentIssue(job) {
     .map((segment) => String(segment.segment).replace(/\.ts$/, ""))
     .join(", ");
   const more = missing.length > 3 ? ", …" : "";
+  const rateWaitSeconds =
+    diag?.rateLimitedUntil && diag.rateLimitedUntil > Date.now()
+      ? Math.ceil((diag.rateLimitedUntil - Date.now()) / 1000)
+      : 0;
   let reason;
   if (!config.tiktokConfigured) {
     reason = "TikTok n'est pas configuré (TIKTOK_ORG_ID, TIKTOK_COOKIE).";
+  } else if (rateWaitSeconds > 0) {
+    reason = `TikTok limite temporairement la lecture de la bibliothèque (code 10009). Nouvel essai dans ${rateWaitSeconds} s.`;
   } else if (diag?.error) {
     reason = `Recherche TikTok impossible (${String(diag.error).slice(0, 90)}).`;
   } else if (diag?.emptyLibrary) {
@@ -1529,8 +1535,14 @@ function urlResolutionIssue(missingCount, totalCount, diag) {
           diag.scopeIgnored ? " (filtre date ignoré par TikTok)" : ""
         }`
       : "";
+  const rateWaitSeconds =
+    diag?.rateLimitedUntil && diag.rateLimitedUntil > Date.now()
+      ? Math.ceil((diag.rateLimitedUntil - Date.now()) / 1000)
+      : 0;
   let reason;
-  if (diag?.error) {
+  if (rateWaitSeconds > 0) {
+    reason = `TikTok limite temporairement la lecture de la bibliothèque (code 10009). Nouvel essai dans ${rateWaitSeconds} s.`;
+  } else if (diag?.error) {
     reason = `Recherche TikTok impossible (${String(diag.error).slice(0, 110)}).`;
   } else if (diag?.emptyLibrary) {
     reason = "Bibliothèque TikTok vide : la page 1 ne contient aucune image (mauvais compte, cookie ou filtre).";

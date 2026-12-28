@@ -65,6 +65,11 @@ import {
 } from "../../lib/worker-runner.js";
 
 const ROOT = process.cwd();
+// Les tests serveur et sondes gardent la pagination rapide : la pause de
+// production est vérifiée par la sonde dédiée du bloc 7y6.
+if (process.env.TIKTOK_SCAN_PAGE_DELAY_MS === undefined) {
+  process.env.TIKTOK_SCAN_PAGE_DELAY_MS = "0";
+}
 const FULL_DIR = "/tmp/tkcdn-full";
 const MOCK_PORT = 4599;
 const MOCK_BASE = `http://127.0.0.1:${MOCK_PORT}`;
@@ -146,6 +151,7 @@ function makeServerEnv(dir, port, extra = {}) {
     TIKTOK_URL_REFRESH_INITIAL_DELAY_SECONDS: "3600",
     // Délai sans données court pour tester un lien bloqué sans attendre 60 s.
     REMOTE_IDLE_TIMEOUT_MS: "1500",
+    TIKTOK_SCAN_PAGE_DELAY_MS: "0",
     // Les serveurs de test téléchargent depuis le mock sur 127.0.0.1.
     REMOTE_ALLOW_PRIVATE_HOSTS: "1",
     MOCK_BASE,
@@ -11123,7 +11129,7 @@ console.log("PROBE_JSON=" + JSON.stringify(out));`
           path.join(ROOT, "tests/full/hook.mjs"),
           "--input-type=module",
           "-e",
-          `const tk = await import(${JSON.stringify(tiktokModuleUrl21)});\nconst mock = process.env.MOCK_BASE;\nconst post = (p, body) => fetch(mock + p, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body || {}) }).then((r) => r.json());\nconst state = () => fetch(mock + "/__mock/state").then((r) => r.json());\nconst out = {};\n// 1) Cible en page 30 sur 1600 images : scan parallèle (8 par défaut) puis séquentiel (1).\nawait post("/__mock/reset", {});\nawait post("/__mock/seed-images", { images: Array.from({ length: 1600 }, (_, i) => ({ webUri: "p21_" + i, name: "p21-" + i })) });\nawait post("/__mock/config", { tiktokListDelayMs: 80 });\nlet t0 = Date.now();\nlet res = await tk.lookupLibraryImages({ names: ["p21-120"], timeoutMs: 20000 });\nout.parMs = Date.now() - t0;\nout.parFound = res.byName.has("p21-120") && res.byName.get("p21-120").webUri === "p21_120";\nout.parScanned = res.scannedPages;\nout.parTruncated = res.truncated;\nout.parTimedOut = res.timedOut;\nlet st = await state();\nout.parHits = st.hits.materialList;\nout.parMaxConcurrent = st.hits.materialListMaxConcurrent;\nout.parMaxPage = Math.max(...st.hits.materialListPages);\nout.parHasPage250 = st.hits.materialListPages.includes(250);\nawait post("/__mock/reset", {});\nawait post("/__mock/seed-images", { images: Array.from({ length: 1600 }, (_, i) => ({ webUri: "p21_" + i, name: "p21-" + i })) });\nawait post("/__mock/config", { tiktokListDelayMs: 80 });\nt0 = Date.now();\nres = await tk.lookupLibraryImages({ names: ["p21-120"], concurrency: 1, timeoutMs: 20000 });\nout.seqMs = Date.now() - t0;\nout.seqFound = res.byName.has("p21-120");\nout.seqScanned = res.scannedPages;\nst = await state();\nout.seqHits = st.hits.materialList;\n// 2) Fin de bibliothèque : 120 images = 3 pages (la 3e incomplète), cible trouvée.\nawait post("/__mock/reset", {});\nawait post("/__mock/seed-images", { images: Array.from({ length: 120 }, (_, i) => ({ webUri: "e21_" + i, name: "e21-" + i })) });\nawait post("/__mock/config", { tiktokListDelayMs: 20 });\nres = await tk.lookupLibraryImages({ names: ["e21-5", "absente-21"], timeoutMs: 10000 });\nout.endFound = res.byName.has("e21-5");\nout.endScanned = res.scannedPages;\nout.endTruncated = res.truncated;\nout.endTimedOut = res.timedOut;\nst = await state();\nout.endHits = st.hits.materialList;\nout.endMaxPage = Math.max(...st.hits.materialListPages);\n// 3) Délai global respecté avec le scan parallèle (pages lentes, cible introuvable).\nawait post("/__mock/reset", {});\nawait post("/__mock/seed-images", { images: Array.from({ length: 600 }, (_, i) => ({ webUri: "t21_" + i, name: "t21-" + i })) });\nawait post("/__mock/config", { tiktokListDelayMs: 300 });\nt0 = Date.now();\nres = await tk.lookupLibraryImages({ names: ["introuvable-21"], timeoutMs: 600 });\nout.toMs = Date.now() - t0;\nout.toTimedOut = res.timedOut;\nout.toScanned = res.scannedPages;\nout.toMaxConcurrent = (await state()).hits.materialListMaxConcurrent;\nconsole.log("PROBE_JSON=" + JSON.stringify(out));`,
+          `const tk = await import(${JSON.stringify(tiktokModuleUrl21)});\nconst mock = process.env.MOCK_BASE;\nconst post = (p, body) => fetch(mock + p, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body || {}) }).then((r) => r.json());\nconst state = () => fetch(mock + "/__mock/state").then((r) => r.json());\nconst out = {};\n// 1) Cible en page 30 sur 1600 images : scan parallèle (8 par défaut) puis séquentiel (1).\nawait post("/__mock/reset", {});\nawait post("/__mock/seed-images", { images: Array.from({ length: 1600 }, (_, i) => ({ webUri: "p21_" + i, name: "p21-" + i })) });\nawait post("/__mock/config", { tiktokListDelayMs: 80 });\nlet t0 = Date.now();\nlet res = await tk.lookupLibraryImages({ names: ["p21-120"], concurrency: 8, timeoutMs: 20000 });\nout.parMs = Date.now() - t0;\nout.parFound = res.byName.has("p21-120") && res.byName.get("p21-120").webUri === "p21_120";\nout.parScanned = res.scannedPages;\nout.parTruncated = res.truncated;\nout.parTimedOut = res.timedOut;\nlet st = await state();\nout.parHits = st.hits.materialList;\nout.parMaxConcurrent = st.hits.materialListMaxConcurrent;\nout.parMaxPage = Math.max(...st.hits.materialListPages);\nout.parHasPage250 = st.hits.materialListPages.includes(250);\nawait post("/__mock/reset", {});\nawait post("/__mock/seed-images", { images: Array.from({ length: 1600 }, (_, i) => ({ webUri: "p21_" + i, name: "p21-" + i })) });\nawait post("/__mock/config", { tiktokListDelayMs: 80 });\nt0 = Date.now();\nres = await tk.lookupLibraryImages({ names: ["p21-120"], concurrency: 1, timeoutMs: 20000 });\nout.seqMs = Date.now() - t0;\nout.seqFound = res.byName.has("p21-120");\nout.seqScanned = res.scannedPages;\nst = await state();\nout.seqHits = st.hits.materialList;\n// 2) Fin de bibliothèque : 120 images = 3 pages (la 3e incomplète), cible trouvée.\nawait post("/__mock/reset", {});\nawait post("/__mock/seed-images", { images: Array.from({ length: 120 }, (_, i) => ({ webUri: "e21_" + i, name: "e21-" + i })) });\nawait post("/__mock/config", { tiktokListDelayMs: 20 });\nres = await tk.lookupLibraryImages({ names: ["e21-5", "absente-21"], timeoutMs: 10000 });\nout.endFound = res.byName.has("e21-5");\nout.endScanned = res.scannedPages;\nout.endTruncated = res.truncated;\nout.endTimedOut = res.timedOut;\nst = await state();\nout.endHits = st.hits.materialList;\nout.endMaxPage = Math.max(...st.hits.materialListPages);\n// 3) Délai global respecté avec le scan parallèle (pages lentes, cible introuvable).\nawait post("/__mock/reset", {});\nawait post("/__mock/seed-images", { images: Array.from({ length: 600 }, (_, i) => ({ webUri: "t21_" + i, name: "t21-" + i })) });\nawait post("/__mock/config", { tiktokListDelayMs: 300 });\nt0 = Date.now();\nres = await tk.lookupLibraryImages({ names: ["introuvable-21"], concurrency: 8, timeoutMs: 600 });\nout.toMs = Date.now() - t0;\nout.toTimedOut = res.timedOut;\nout.toScanned = res.scannedPages;\nout.toMaxConcurrent = (await state()).hits.materialListMaxConcurrent;\nconsole.log("PROBE_JSON=" + JSON.stringify(out));`,
         ],
         {
           cwd: ROOT,
@@ -11174,7 +11180,9 @@ console.log("PROBE_JSON=" + JSON.stringify(out));`
           /shouldStop/.test(tiktokLib21) &&
           /endOfLibrary/.test(tiktokLib21) &&
           /TIKTOK_SCAN_PAGE_CONCURRENCY/.test(configSrc21) &&
-          /tiktokScanPageConcurrency: intEnv\("TIKTOK_SCAN_PAGE_CONCURRENCY", 8, 1, 16\)/.test(configSrc21),
+          /tiktokScanPageConcurrency: intEnv\("TIKTOK_SCAN_PAGE_CONCURRENCY", 1, 1, 16\)/.test(configSrc21) &&
+          /tiktokScanPageDelayMs: intEnv\("TIKTOK_SCAN_PAGE_DELAY_MS", 250, 0, 5000\)/.test(configSrc21) &&
+          /tiktokScanRateLimitMs: intEnv\("TIKTOK_SCAN_RATE_LIMIT_MS", 60_000, 50, 600_000\)/.test(configSrc21),
         "Recherche TikTok : parcours parallèle partagé (recherche par nom et résolution des URLs), concurrence bornée configurable"
       );
     } finally {
@@ -11208,6 +11216,7 @@ console.log("PROBE_JSON=" + JSON.stringify(out));`
             DATA_DIR: probeDir22,
             TIKTOK_ORG_ID: "org_test_integration",
             TIKTOK_COOKIE: "csrftoken=x; sessionid=y",
+            TIKTOK_SCAN_PAGE_CONCURRENCY: "8",
             MOCK_BASE,
           },
           timeoutMs: 30_000,
@@ -11894,11 +11903,12 @@ const state = () => fetch(mock + "/__mock/state").then((r) => r.json());
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const out = {};
 await post("/__mock/reset", {});
-const images = Array.from({ length: 1200 }, (_, i) => ({ webUri: "scan25b_" + i, name: "scan25b-" + i }));
+const images = Array.from({ length: 1000 }, (_, i) => ({ webUri: "scan25b_" + i, name: "scan25b-" + i }));
 images[10] = { webUri: "deep25b_target", name: "deep25b_target" };
+images[990] = { webUri: "scan25b_named", name: "job-resume-25b-seg_00001" };
 await post("/__mock/seed-images", { images });
-await post("/__mock/config", { tiktokListDelayMs: 200 });
-const first = await tk.resolveImageUrlsBounded(["missing25b_resume"], { waitMs: 900, scanKey: "job-resume-25b" });
+await post("/__mock/config", { tiktokListDelayMs: 300 });
+const first = await tk.resolveImageUrlsBounded(["missing25b_resume"], { waitMs: 1500, scanKey: "job-resume-25b" });
 out.firstMissing = first.missing.length;
 out.firstResolving = first.resolving;
 const firstState = tk.getUrlResolutionState();
@@ -11928,7 +11938,8 @@ console.log("PROBE_JSON=" + JSON.stringify(out));`,
             DATA_DIR: probeDir25b,
             TIKTOK_ORG_ID: "org_test_integration",
             TIKTOK_COOKIE: "csrftoken=x; sessionid=y",
-            TIKTOK_SCAN_TIMEOUT_MS: "500",
+            TIKTOK_SCAN_TIMEOUT_MS: "1000",
+            TIKTOK_SCAN_PAGE_CONCURRENCY: "6",
             MOCK_BASE,
           },
           timeoutMs: 30_000,
@@ -11945,14 +11956,19 @@ console.log("PROBE_JSON=" + JSON.stringify(out));`,
         resumeProbe25b.status === 0 && out25b &&
           out25b.firstMissing === 1 && out25b.firstResolving === false &&
           out25b.firstTimedOut === true && out25b.firstMatched === 0 &&
-          out25b.firstHasPage1 === true && out25b.firstScanned > 0 && out25b.firstScanned < 24 &&
+          out25b.firstHasPage1 === true && out25b.firstScanned > 0 && out25b.firstScanned < 20 &&
           out25b.secondFound === true && out25b.secondPages > 0 &&
-          out25b.secondHasPage1 === false && out25b.secondMinPage >= 10 && out25b.secondMaxPage >= 24,
-        `Reprise du scan : le 1er essai lit le début puis s'arrête (${out25b?.firstScanned} page(s)), le 2e reprend à la page ${out25b?.secondMinPage} sans relire la page 1 et trouve la cible profonde (page 24) en ${out25b?.secondMs} ms`
+          out25b.secondHasPage1 === false && out25b.secondMinPage >= 10 && out25b.secondMaxPage >= 20,
+        `Reprise du scan : le 1er essai lit le début puis s'arrête (${out25b?.firstScanned} page(s)), le 2e reprend à la page ${out25b?.secondMinPage} sans relire la page 1 et trouve la cible profonde (page 20) en ${out25b?.secondMs} ms`
       );
       check(
-        !/Unhandled|ERR_UNHANDLED/i.test(resumeProbe25b.output || ""),
-        "Reprise du scan : aucun rejet non géré pendant l'interruption et la reprise"
+        !/Unhandled|ERR_UNHANDLED/i.test(resumeProbe25b.output || "") &&
+          /\[tiktok\] diagnostic scan URLs :/.test(resumeProbe25b.output || "") &&
+          /général pages \d+\.\.\d+/.test(resumeProbe25b.output || "") &&
+          /curseur suivant \d+/.test(resumeProbe25b.output || "") &&
+          /dans fenêtre \d+, hors fenêtre \d+/.test(resumeProbe25b.output || "") &&
+          /image\(s\) nommée\(s\) vue\(s\)/.test(resumeProbe25b.output || ""),
+        "Diagnostic : journal avec plages de pages lues, curseur suivant, images dans/hors fenêtre et images nommées du média vues, sans rejet non géré"
       );
     } finally {
       await mockConfig({ tiktokListDelayMs: 0 }).catch(() => {});
@@ -11984,6 +12000,233 @@ console.log("PROBE_JSON=" + JSON.stringify(out));`,
     );
   }
 
+  console.log("7y6. TikTok 10009 : pagination lente (pause + séquentiel), backoff, un seul scan à la fois, message clair et diagnostic");
+  {
+    const DIR26 = path.join(FULL_DIR, "run26");
+    fs.rmSync(DIR26, { recursive: true, force: true });
+    const tiktokModuleUrl26 = `file://${path.join(ROOT, "lib", "tiktok.js")}`;
+    const env26 = (dataDir, extra = {}) => ({
+      cwd: ROOT,
+      env: {
+        ...process.env,
+        DATA_DIR: dataDir,
+        TIKTOK_ORG_ID: "org_test_integration",
+        TIKTOK_COOKIE: "csrftoken=x; sessionid=y",
+        TIKTOK_SCAN_TIMEOUT_MS: "3000",
+        TIKTOK_SCAN_PAGE_DELAY_MS: "0",
+        MOCK_BASE,
+        ...extra,
+      },
+      timeoutMs: 30_000,
+    });
+    const probePrelude26 = `const tk = await import(${JSON.stringify(tiktokModuleUrl26)});
+const mock = process.env.MOCK_BASE;
+const post = (p, body) => fetch(mock + p, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body || {}) }).then((r) => r.json());
+const state = () => fetch(mock + "/__mock/state").then((r) => r.json());
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const out = {};\n`;
+    const json26 = (result) => {
+      const m = /PROBE_JSON=(\{.*\})/.exec(result.output || "");
+      try {
+        return m ? JSON.parse(m[1]) : null;
+      } catch {
+        return null;
+      }
+    };
+    try {
+      // A) Pause entre pages et lecture séquentielle (concurrence par défaut 1)
+      const dir26a = path.join(DIR26, "a");
+      fs.mkdirSync(dir26a, { recursive: true });
+      await mockConfig({ tiktokListDelayMs: 0, tiktokListRateLimit: false }).catch(() => {});
+      await mockCall("/__mock/reset", { method: "POST", json: {} }).catch(() => {});
+      const pace26 = await runCommand(
+        process.execPath,
+        [
+          "--import",
+          path.join(ROOT, "tests/full/hook.mjs"),
+          "--input-type=module",
+          "-e",
+          `${probePrelude26}await post("/__mock/reset", {});
+const images = Array.from({ length: 300 }, (_, i) => ({ webUri: "pace26_" + i, name: "pace26_" + i }));
+images[0] = { webUri: "pace26_target", name: "pace26_target" };
+await post("/__mock/seed-images", { images });
+await post("/__mock/config", { tiktokListDelayMs: 0 });
+const t0 = Date.now();
+const res = await tk.resolveImageUrlsBounded(["pace26_target"], { waitMs: 3500, scanKey: "pace26-job" });
+out.ms = Date.now() - t0;
+out.found = res.urls.has("pace26_target");
+out.missing = res.missing.length;
+await sleep(30);
+out.scanned = tk.getUrlResolutionState().scannedPages;
+out.blocked = tk.getScanRateLimitState().blocked;
+const st = await state();
+out.maxConcurrent = st.hits.materialListMaxConcurrent;
+out.hits = st.hits.materialList;
+console.log("PROBE_JSON=" + JSON.stringify(out));`,
+        ],
+        env26(dir26a, { TIKTOK_SCAN_PAGE_DELAY_MS: "80", TIKTOK_SCAN_TIMEOUT_MS: "3500" })
+      );
+      const out26a = json26(pace26);
+      check(
+        pace26.status === 0 && out26a &&
+          out26a.found === true && out26a.missing === 0 &&
+          out26a.blocked === false &&
+          out26a.scanned >= 6 && out26a.hits >= 6 && out26a.hits <= 8 &&
+          out26a.maxConcurrent === 1 && out26a.ms >= 350,
+        `Pause de pagination : 6 pages lues une seule à la fois (concurrence max ${out26a?.maxConcurrent}), pauses de 80 ms respectées (${out26a?.ms} ms au total) et cible trouvée page 6`
+      );
+
+      // B) Code 10009 : backoff, pas de nouvel appel pendant la pause, reprise, strikes doublés
+      const dir26b = path.join(DIR26, "b");
+      fs.mkdirSync(dir26b, { recursive: true });
+      await mockConfig({ tiktokListDelayMs: 0, tiktokListRateLimit: false }).catch(() => {});
+      await mockCall("/__mock/reset", { method: "POST", json: {} }).catch(() => {});
+      const rate26 = await runCommand(
+        process.execPath,
+        [
+          "--import",
+          path.join(ROOT, "tests/full/hook.mjs"),
+          "--input-type=module",
+          "-e",
+          `${probePrelude26}await post("/__mock/reset", {});
+const images = Array.from({ length: 100 }, (_, i) => ({ webUri: "rl26_" + i, name: "rl26_" + i }));
+images[0] = { webUri: "rl26_target", name: "rl26_target" };
+await post("/__mock/seed-images", { images });
+await post("/__mock/config", { tiktokListDelayMs: 0, tiktokListRateLimit: true });
+const t0 = Date.now();
+const first = await tk.resolveImageUrlsBounded(["rl26_missing"], { waitMs: 2500, scanKey: "rl26-job" });
+out.firstMs = Date.now() - t0;
+out.firstMissing = first.missing.length;
+const state1 = tk.getUrlResolutionState();
+out.error1 = state1.error || "";
+out.rateLimited1 = state1.rateLimited === true && state1.rateLimitedUntil > 0;
+out.rate1 = tk.getScanRateLimitState();
+let st = await state();
+out.hits1 = st.hits.materialList;
+const t2 = Date.now();
+const second = await tk.resolveImageUrlsBounded(["rl26_other"], { waitMs: 1000, scanKey: "rl26-job" });
+out.secondMs = Date.now() - t2;
+out.secondMissing = second.missing.length;
+st = await state();
+out.hits2 = st.hits.materialList;
+out.error2 = tk.getUrlResolutionState().error || "";
+await post("/__mock/config", { tiktokListRateLimit: false });
+await sleep(280);
+const third = await tk.resolveImageUrlsBounded(["rl26_target"], { waitMs: 2500, scanKey: "rl26-job" });
+out.thirdFound = third.urls.has("rl26_target") && third.missing.length === 0;
+await sleep(40);
+out.thirdRate = tk.getScanRateLimitState().blocked;
+out.thirdError = tk.getUrlResolutionState().error || "";
+await post("/__mock/config", { tiktokListRateLimit: true });
+const fourth = await tk.resolveImageUrlsBounded(["rl26_missing2"], { waitMs: 2500, scanKey: "rl26-job2" });
+out.fourthMissing = fourth.missing.length;
+out.rate2 = tk.getScanRateLimitState();
+out.error4 = tk.getUrlResolutionState().error || "";
+st = await state();
+out.hits4 = st.hits.materialList;
+console.log("PROBE_JSON=" + JSON.stringify(out));`,
+        ],
+        env26(dir26b, { TIKTOK_SCAN_RATE_LIMIT_MS: "200" })
+      );
+      const out26b = json26(rate26);
+      const error1Text = String(out26b?.error1 || "");
+      const error4Text = String(out26b?.error4 || "");
+      check(
+        rate26.status === 0 && out26b &&
+          out26b.firstMissing === 1 && out26b.firstMs < 800 &&
+          out26b.rateLimited1 === true && out26b.rate1?.blocked === true &&
+          out26b.rate1?.strikes === 1 && out26b.error1 === error1Text &&
+          /TikTok limite temporairement la lecture de la bibliothèque \(code 10009\)\. Nouvel essai dans \d+ s\./.test(error1Text),
+        `Code 10009 : erreur claire et immédiate (${out26b?.firstMs} ms), pause enregistrée (strikes ${out26b?.rate1?.strikes}, ${out26b?.rate1?.retryAfterMs} ms)`
+      );
+      check(
+        out26b && out26b.secondMissing === 1 && out26b.secondMs < 500 &&
+          out26b.hits2 === out26b.hits1 &&
+          /code 10009/.test(String(out26b.error2 || "")),
+        `Code 10009 : aucun appel réseau pendant la pause (${out26b?.hits1} -> ${out26b?.hits2} requêtes, 2e essai en ${out26b?.secondMs} ms)`
+      );
+      check(
+        out26b && out26b.thirdFound === true && out26b.thirdRate === false &&
+          out26b.thirdError === "" && out26b.hits4 > out26b.hits2,
+        "Code 10009 : après la pause, le scan repart normalement et retrouve la cible"
+      );
+      check(
+        out26b && out26b.fourthMissing === 1 && out26b.rate2?.blocked === true &&
+          out26b.rate2?.strikes === 2 && out26b.rate2?.retryAfterMs === 400 &&
+          /code 10009/.test(error4Text),
+        `Code 10009 : un 2e refus rapproché double la pause (strikes ${out26b?.rate2?.strikes}, ${out26b?.rate2?.retryAfterMs} ms)`
+      );
+      check(
+        /\[tiktok\] limite de lecture TikTok \(code 10009\) : pause de \d+ s/.test(rate26.output || "") &&
+          /\[tiktok\] diagnostic scan URLs :/.test(rate26.output || "") &&
+          /page 1 non lue/.test(rate26.output || "") &&
+          /curseur suivant \d+/.test(rate26.output || "") &&
+          /hors fenêtre/.test(rate26.output || ""),
+        "Code 10009 : journal clair (pause, diagnostic des pages non lues, curseur, images hors fenêtre)"
+      );
+
+      // C) Un seul scan à la fois : listLibrary et résolution d'URLs simultanés
+      const dir26c = path.join(DIR26, "c");
+      fs.mkdirSync(dir26c, { recursive: true });
+      await mockConfig({ tiktokListDelayMs: 0, tiktokListRateLimit: false }).catch(() => {});
+      await mockCall("/__mock/reset", { method: "POST", json: {} }).catch(() => {});
+      const lock26 = await runCommand(
+        process.execPath,
+        [
+          "--import",
+          path.join(ROOT, "tests/full/hook.mjs"),
+          "--input-type=module",
+          "-e",
+          `${probePrelude26}await post("/__mock/reset", {});
+const images = Array.from({ length: 600 }, (_, i) => ({ webUri: "lock26_" + i, name: "lock26_" + i }));
+images[599] = { webUri: "lock26_target", name: "lock26_target" };
+await post("/__mock/seed-images", { images });
+await post("/__mock/config", { tiktokListDelayMs: 20 });
+const p1 = tk.listLibrary();
+await sleep(25);
+const p2 = tk.resolveImageUrlsBounded(["lock26_target"], { waitMs: 4000, scanKey: "lock26-job" });
+const [imgs, res] = await Promise.all([p1, p2]);
+out.images = imgs.length;
+out.found = res.urls.has("lock26_target") && res.missing.length === 0;
+const st = await state();
+out.maxConcurrent = st.hits.materialListMaxConcurrent;
+out.hits = st.hits.materialList;
+out.blocked = tk.getScanRateLimitState().blocked;
+console.log("PROBE_JSON=" + JSON.stringify(out));`,
+        ],
+        env26(dir26c, { TIKTOK_SCAN_TIMEOUT_MS: "4000" })
+      );
+      const out26c = json26(lock26);
+      check(
+        lock26.status === 0 && out26c &&
+          out26c.images === 600 && out26c.found === true &&
+          out26c.maxConcurrent === 1 && out26c.hits >= 13 && out26c.blocked === false,
+        `Un seul scan à la fois : listLibrary et résolution d'URLs lancés ensemble restent séquentiels (concurrence max ${out26c?.maxConcurrent}, ${out26c?.hits} requêtes)`
+      );
+
+      const tiktokSrc26 = fs.readFileSync(path.join(ROOT, "lib/tiktok.js"), "utf8");
+      const serverSrc26 = fs.readFileSync(path.join(ROOT, "server.js"), "utf8");
+      const configSrc26 = fs.readFileSync(path.join(ROOT, "lib/config.js"), "utf8");
+      check(
+        /sleepAbortable/.test(tiktokSrc26) &&
+          /acquireScanSlot/.test(tiktokSrc26) &&
+          /releaseScanSlot/.test(tiktokSrc26) &&
+          /registerRateLimit/.test(tiktokSrc26) &&
+          /getScanRateLimitState/.test(tiktokSrc26) &&
+          /blockedByRateLimitError/.test(tiktokSrc26) &&
+          /diagnostic scan URLs/.test(tiktokSrc26) &&
+          /hors fenêtre/.test(tiktokSrc26) &&
+          /curseur suivant/.test(tiktokSrc26) &&
+          /TIKTOK_SCAN_PAGE_DELAY_MS/.test(configSrc26) &&
+          /TIKTOK_SCAN_RATE_LIMIT_MS/.test(configSrc26) &&
+          (serverSrc26.match(/TikTok limite temporairement la lecture de la bibliothèque \(code 10009\)\. Nouvel essai dans/g) || []).length >= 2,
+        "Code 10009 : source serveur et TikTok avec verrou de scan unique, backoff, pause de page, diagnostic et message 422 clair dans les deux chemins d'erreur"
+      );
+    } finally {
+      await mockConfig({ tiktokListDelayMs: 0, tiktokListRateLimit: false }).catch(() => {});
+    }
+  }
+
   console.log("7z. Playlist HLS corrompue : jamais servie, réparée depuis les segments");
   {
     const DIR23 = path.join(FULL_DIR, "run23");
@@ -11994,10 +12237,12 @@ console.log("PROBE_JSON=" + JSON.stringify(out));`,
     const idZ2 = crypto.randomUUID();
     const idZ3 = crypto.randomUUID();
     const idZ4 = crypto.randomUUID();
+    const idZ5 = crypto.randomUUID();
     const tokenZ = crypto.randomBytes(16).toString("base64url");
     const tokenZ2 = crypto.randomBytes(16).toString("base64url");
     const tokenZ3 = crypto.randomBytes(16).toString("base64url");
     const tokenZ4 = crypto.randomBytes(16).toString("base64url");
+    const tokenZ5 = crypto.randomBytes(16).toString("base64url");
     const makeJobZ = (id, token, name, segments) => ({
       id,
       token,
@@ -12033,11 +12278,15 @@ console.log("PROBE_JSON=" + JSON.stringify(out));`,
       { segment: "seg_00001.ts", name: `${idZ4}-seg_00001`, webUri: "partialuriZ4_1", fileId: "933001" },
       { segment: "seg_00002.ts", name: `${idZ4}-seg_00002`, webUri: "partialuriZ4_2", fileId: "933002" },
     ]);
+    const jobZ5 = makeJobZ(idZ5, tokenZ5, "Playlist 502 limite TikTok", [
+      { segment: "seg_00000.ts", name: `${idZ5}-seg_00000`, webUri: "rateZ5uri", fileId: "934000" },
+    ]);
     const keyZ = crypto.randomBytes(16);
     const keyZ2 = crypto.randomBytes(16);
     const keyZ3 = crypto.randomBytes(16);
     const keyZ4 = crypto.randomBytes(16);
-    for (const [job, key] of [[jobZ, keyZ], [jobZ2, keyZ2], [jobZ3, keyZ3], [jobZ4, keyZ4]]) {
+    const keyZ5 = crypto.randomBytes(16);
+    for (const [job, key] of [[jobZ, keyZ], [jobZ2, keyZ2], [jobZ3, keyZ3], [jobZ4, keyZ4], [jobZ5, keyZ5]]) {
       const dir = path.join(DIR23, "outputs", job.id);
       fs.mkdirSync(dir, { recursive: true });
       fs.writeFileSync(path.join(dir, "job.json"), JSON.stringify(job), { mode: 0o600 });
@@ -12067,12 +12316,15 @@ console.log("PROBE_JSON=" + JSON.stringify(out));`,
       const itemZ2 = (contentsZ.data?.contents || []).find((item) => item.id === idZ2);
       const itemZ3 = (contentsZ.data?.contents || []).find((item) => item.id === idZ3);
       const itemZ4 = (contentsZ.data?.contents || []).find((item) => item.id === idZ4);
+      const itemZ5 = (contentsZ.data?.contents || []).find((item) => item.id === idZ5);
       const stableTokenZ = /[?&]t=([^&]+)/.exec(itemZ?.publicPlayerUrl || "")?.[1] || "";
       const stableTokenZ2 = /[?&]t=([^&]+)/.exec(itemZ2?.publicPlayerUrl || "")?.[1] || "";
       const stableTokenZ3 = /[?&]t=([^&]+)/.exec(itemZ3?.publicPlayerUrl || "")?.[1] || "";
       const stableTokenZ4 = /[?&]t=([^&]+)/.exec(itemZ4?.publicPlayerUrl || "")?.[1] || "";
+      const stableTokenZ5 = /[?&]t=([^&]+)/.exec(itemZ5?.publicPlayerUrl || "")?.[1] || "";
       check(
-        Boolean(stableTokenZ) && Boolean(stableTokenZ2) && Boolean(stableTokenZ3) && Boolean(stableTokenZ4),
+        Boolean(stableTokenZ) && Boolean(stableTokenZ2) && Boolean(stableTokenZ3) &&
+          Boolean(stableTokenZ4) && Boolean(stableTokenZ5),
         "Médias de test : liens publics stables disponibles"
       );
 
@@ -12237,6 +12489,43 @@ console.log("PROBE_JSON=" + JSON.stringify(out));`,
           !fs.readFileSync(playlistFileZ4, "utf8").includes("error code: 502"),
         "URLs partielles (2 images sur 3) : 422 JSON clair « pour 1 segment(s) sur 3 », 2 correspondances, aucun manifeste partiel servi, playlist stockée réparée"
       );
+
+      // Limite TikTok 10009 : 422 clair avec durée d'attente, jamais de faux manifeste, journal diagnostic.
+      await mockCall("/__mock/reset", { method: "POST", json: {} });
+      await mockConfig({ tiktokListRateLimit: true, tiktokListDelayMs: 0 });
+      const rateStartZ5 = Date.now();
+      const visitZ5 = await openPublicPlayer(anon23, idZ5, stableTokenZ5);
+      const playZ5 = visitZ5.play || {};
+      const pubZ5 = await anon23.request(
+        "GET",
+        `/api/public/player/${idZ5}/master.m3u8?t=${encodeURIComponent(playZ5.token || "")}`
+      );
+      const rateMsZ5 = Date.now() - rateStartZ5;
+      const pubTextZ5 = String(pubZ5.data?.error || "");
+      const playlistFileZ5 = path.join(DIR23, "outputs", idZ5, "master.m3u8");
+      check(
+        visitZ5.res.status === 200 && Boolean(playZ5.token) &&
+          pubZ5.status === 422 &&
+          /application\/json/i.test(pubZ5.headers.get("content-type") || "") &&
+          pubZ5.data?.code === "URLS_UNAVAILABLE" &&
+          /TikTok limite temporairement la lecture de la bibliothèque \(code 10009\)\. Nouvel essai dans \d+ s\./.test(pubTextZ5) &&
+          !pubTextZ5.startsWith("#EXTM3U") && !pubTextZ5.includes("error code: 502") &&
+          /no-store/i.test(pubZ5.headers.get("cache-control") || "") &&
+          fs.readFileSync(playlistFileZ5, "utf8").startsWith("#EXTM3U\n") &&
+          !fs.readFileSync(playlistFileZ5, "utf8").includes("error code: 502"),
+        `Lecture publique sous code 10009 : 422 JSON clair avec durée d'attente (${rateMsZ5} ms), sans cache, playlist stockée réparée, jamais le corps d'erreur servi`
+      );
+      const logsRateZ5 = await admin23.request("GET", "/api/logs");
+      const rateLogsZ5 = Array.isArray(logsRateZ5.data?.logs) ? logsRateZ5.data.logs : [];
+      check(
+        logsRateZ5.status === 200 &&
+          rateLogsZ5.some((entry) => /\[tiktok\] limite de lecture TikTok \(code 10009\) : pause de \d+ s/.test(entry.text)) &&
+          rateLogsZ5.some((entry) => /\[tiktok\] diagnostic scan URLs :/.test(entry.text)) &&
+          rateLogsZ5.some((entry) => /page 1 non lue/.test(entry.text)) &&
+          rateLogsZ5.some((entry) => /hors fenêtre \d+/.test(entry.text)),
+        "Journal du Dashboard : la limitation 10009, la pause et le diagnostic de scan sont visibles dans l'onglet Journaux"
+      );
+      await mockConfig({ tiktokListRateLimit: false }).catch(() => {});
 
       // Contrôles statiques : validation avant écriture et réparation sur toutes les routes.
       const serverSrc23 = fs.readFileSync(path.join(ROOT, "server.js"), "utf8");

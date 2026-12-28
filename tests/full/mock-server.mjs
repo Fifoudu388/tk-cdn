@@ -21,6 +21,7 @@ const hits = {
 const config = {
   tiktokUploadFail: false,
   tiktokListFail: false,
+  tiktokListRateLimit: false,
   tiktokSessionExpired: false,
   tiktokDeleteFail: false,
   dropboxFail: false,
@@ -160,6 +161,7 @@ const server = http.createServer(async (req, res) => {
       Object.assign(config, {
         tiktokUploadFail: false,
         tiktokListFail: false,
+        tiktokListRateLimit: false,
         tiktokSessionExpired: false,
         tiktokDeleteFail: false,
         dropboxFail: false,
@@ -238,6 +240,9 @@ const server = http.createServer(async (req, res) => {
         }
         if (config.tiktokListFail) {
           return json(res, 200, { code: 40002, msg: "Bibliothèque indisponible (simulation)" });
+        }
+        if (config.tiktokListRateLimit) {
+          return json(res, 200, { code: 10009, msg: "System error, please wait" });
         }
         if (config.tiktokListEmpty) {
           return json(res, 200, { code: 0, data: { material_infos: [] } });
