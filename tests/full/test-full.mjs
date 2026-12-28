@@ -11842,6 +11842,148 @@ console.log("PROBE_JSON=" + JSON.stringify(out));`
     );
   }
 
+  console.log("7y5. Recherche des URLs : reprise du scan page par page, plafond 1000 pages, fenêtre de dates élargie");
+  {
+    const scopeLib25b = await import("../../lib/library-scope.js");
+    const scopeDay25b = (value) => Date.parse(`${value}T12:00:00Z`);
+    const scopeImport25b = scopeLib25b.jobLibraryDateScope({
+      finishedAt: scopeDay25b("2026-12-19"),
+      createdAt: scopeDay25b("2026-12-19"),
+      importedAt: scopeDay25b("2026-12-22"),
+    });
+    const scopeUpload25b = scopeLib25b.jobLibraryDateScope({
+      createdAt: scopeDay25b("2026-12-21"),
+      uploadStartedAt: scopeDay25b("2026-12-22"),
+      finishedAt: scopeDay25b("2026-12-22"),
+    });
+    const scopeOldImport25b = scopeLib25b.jobLibraryDateScope({
+      finishedAt: scopeDay25b("2026-12-19"),
+      importedAt: scopeDay25b("2027-02-15"),
+    });
+    check(
+      scopeImport25b?.st === "2026-12-18" && scopeImport25b?.et === "2026-12-23" &&
+        scopeUpload25b?.st === "2026-12-20" && scopeUpload25b?.et === "2026-12-23",
+      "Fenêtre de dates : prend en compte la date d'import proche des autres dates du job (envoi 19/12 + import 22/12 -> 18/12..23/12) et le début d'envoi"
+    );
+    check(
+      scopeOldImport25b?.st === "2026-12-18" && scopeOldImport25b?.et === "2026-12-20" &&
+        scopeLib25b.jobLibraryDateScope({}) === null &&
+        scopeLib25b.jobLibraryDateScope(null) === null,
+      "Fenêtre de dates : un import très ancien n'élargit pas la fenêtre à toute la bibliothèque, absence de dates -> aucune fenêtre"
+    );
+
+    const DIR25b = path.join(FULL_DIR, "run25b");
+    const probeDir25b = path.join(DIR25b, "probe");
+    fs.rmSync(DIR25b, { recursive: true, force: true });
+    fs.mkdirSync(probeDir25b, { recursive: true });
+    const tiktokModuleUrl25b = `file://${path.join(ROOT, "lib", "tiktok.js")}`;
+    await mockConfig({ tiktokListDelayMs: 0 }).catch(() => {});
+    await mockCall("/__mock/reset", { method: "POST", json: {} }).catch(() => {});
+    try {
+      const resumeProbe25b = await runCommand(
+        process.execPath,
+        [
+          "--import",
+          path.join(ROOT, "tests/full/hook.mjs"),
+          "--input-type=module",
+          "-e",
+          `const tk = await import(${JSON.stringify(tiktokModuleUrl25b)});
+const mock = process.env.MOCK_BASE;
+const post = (p, body) => fetch(mock + p, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body || {}) }).then((r) => r.json());
+const state = () => fetch(mock + "/__mock/state").then((r) => r.json());
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const out = {};
+await post("/__mock/reset", {});
+const images = Array.from({ length: 1200 }, (_, i) => ({ webUri: "scan25b_" + i, name: "scan25b-" + i }));
+images[10] = { webUri: "deep25b_target", name: "deep25b_target" };
+await post("/__mock/seed-images", { images });
+await post("/__mock/config", { tiktokListDelayMs: 200 });
+const first = await tk.resolveImageUrlsBounded(["missing25b_resume"], { waitMs: 900, scanKey: "job-resume-25b" });
+out.firstMissing = first.missing.length;
+out.firstResolving = first.resolving;
+const firstState = tk.getUrlResolutionState();
+out.firstTimedOut = firstState.timedOut === true;
+out.firstMatched = firstState.matched;
+out.firstScanned = firstState.scannedPages;
+const st1 = await state();
+const firstPages = st1.hits.materialListPages.slice();
+out.firstHasPage1 = firstPages.includes(1);
+out.firstPages = firstPages.length;
+const secondStart = Date.now();
+const second = await tk.resolveImageUrlsBounded(["deep25b_target"], { waitMs: 2500, scanKey: "job-resume-25b" });
+out.secondMs = Date.now() - secondStart;
+out.secondFound = second.urls.has("deep25b_target") && Boolean(second.urls.get("deep25b_target")) && second.missing.length === 0 && second.resolving === false;
+const st2 = await state();
+const secondPages = st2.hits.materialListPages.slice(firstPages.length);
+out.secondPages = secondPages.length;
+out.secondMinPage = secondPages.length ? Math.min(...secondPages) : 0;
+out.secondHasPage1 = secondPages.includes(1);
+out.secondMaxPage = secondPages.length ? Math.max(...secondPages) : 0;
+console.log("PROBE_JSON=" + JSON.stringify(out));`,
+        ],
+        {
+          cwd: ROOT,
+          env: {
+            ...process.env,
+            DATA_DIR: probeDir25b,
+            TIKTOK_ORG_ID: "org_test_integration",
+            TIKTOK_COOKIE: "csrftoken=x; sessionid=y",
+            TIKTOK_SCAN_TIMEOUT_MS: "500",
+            MOCK_BASE,
+          },
+          timeoutMs: 30_000,
+        }
+      );
+      const match25b = /PROBE_JSON=(\{.*\})/.exec(resumeProbe25b.output || "");
+      let out25b = null;
+      try {
+        out25b = match25b ? JSON.parse(match25b[1]) : null;
+      } catch {
+        out25b = null;
+      }
+      check(
+        resumeProbe25b.status === 0 && out25b &&
+          out25b.firstMissing === 1 && out25b.firstResolving === false &&
+          out25b.firstTimedOut === true && out25b.firstMatched === 0 &&
+          out25b.firstHasPage1 === true && out25b.firstScanned > 0 && out25b.firstScanned < 24 &&
+          out25b.secondFound === true && out25b.secondPages > 0 &&
+          out25b.secondHasPage1 === false && out25b.secondMinPage >= 10 && out25b.secondMaxPage >= 24,
+        `Reprise du scan : le 1er essai lit le début puis s'arrête (${out25b?.firstScanned} page(s)), le 2e reprend à la page ${out25b?.secondMinPage} sans relire la page 1 et trouve la cible profonde (page 24) en ${out25b?.secondMs} ms`
+      );
+      check(
+        !/Unhandled|ERR_UNHANDLED/i.test(resumeProbe25b.output || ""),
+        "Reprise du scan : aucun rejet non géré pendant l'interruption et la reprise"
+      );
+    } finally {
+      await mockConfig({ tiktokListDelayMs: 0 }).catch(() => {});
+      await mockCall("/__mock/reset", { method: "POST", json: {} }).catch(() => {});
+    }
+
+    const tiktokSrc25b = fs.readFileSync(path.join(ROOT, "lib", "tiktok.js"), "utf8");
+    const serverSrc25b = fs.readFileSync(path.join(ROOT, "server.js"), "utf8");
+    const scopeSrc25b = fs.readFileSync(path.join(ROOT, "lib", "library-scope.js"), "utf8");
+    check(
+      /const MAX_LOOKUP_PAGES = 1000/.test(tiktokSrc25b) &&
+        /lastProcessedPage/.test(tiktokSrc25b) &&
+        /scanCursors/.test(tiktokSrc25b) &&
+        /urlScanKeys/.test(tiktokSrc25b) &&
+        /saveScanCursor/.test(tiktokSrc25b) &&
+        /cursorKey/.test(tiktokSrc25b) &&
+        /exhaustedAt/.test(tiktokSrc25b) &&
+        /nextPage/.test(tiktokSrc25b) &&
+        /scanKey = null/.test(tiktokSrc25b) &&
+        /scopeDone/.test(tiktokSrc25b) &&
+        /importedAt/.test(scopeSrc25b) &&
+        /uploadStartedAt/.test(scopeSrc25b) &&
+        /finalizingStartedAt/.test(scopeSrc25b) &&
+        /IMPORTED_AT_MAX_GAP_MS/.test(scopeSrc25b) &&
+        /jobLibraryDateScope as computeJobLibraryDateScope/.test(serverSrc25b) &&
+        /function jobLibraryDateScope\(job\)[\s\S]{0,120}computeJobLibraryDateScope\(job\)/.test(serverSrc25b) &&
+        (serverSrc25b.match(/scanKey: job\.id/g) || []).length >= 6,
+      "Recherche des URLs : plafond porté à 1000 pages (50 000 images), curseur de page repris par média (scanKey), fenêtre de dates du job élargie (envoi, fin, import proche)"
+    );
+  }
+
   console.log("7z. Playlist HLS corrompue : jamais servie, réparée depuis les segments");
   {
     const DIR23 = path.join(FULL_DIR, "run23");
@@ -11851,9 +11993,11 @@ console.log("PROBE_JSON=" + JSON.stringify(out));`
     const idZ = crypto.randomUUID();
     const idZ2 = crypto.randomUUID();
     const idZ3 = crypto.randomUUID();
+    const idZ4 = crypto.randomUUID();
     const tokenZ = crypto.randomBytes(16).toString("base64url");
     const tokenZ2 = crypto.randomBytes(16).toString("base64url");
     const tokenZ3 = crypto.randomBytes(16).toString("base64url");
+    const tokenZ4 = crypto.randomBytes(16).toString("base64url");
     const makeJobZ = (id, token, name, segments) => ({
       id,
       token,
@@ -11884,10 +12028,16 @@ console.log("PROBE_JSON=" + JSON.stringify(out));`
     const jobZ3 = makeJobZ(idZ3, tokenZ3, "Playlist 502 bibliothèque vide", [
       { segment: "seg_00000.ts", name: `${idZ3}-seg_00000`, webUri: "missinguriZ3", fileId: "932000" },
     ]);
+    const jobZ4 = makeJobZ(idZ4, tokenZ4, "Playlist partielle 2 segments sur 3", [
+      { segment: "seg_00000.ts", name: `${idZ4}-seg_00000`, webUri: "partialuriZ4_0", fileId: "933000" },
+      { segment: "seg_00001.ts", name: `${idZ4}-seg_00001`, webUri: "partialuriZ4_1", fileId: "933001" },
+      { segment: "seg_00002.ts", name: `${idZ4}-seg_00002`, webUri: "partialuriZ4_2", fileId: "933002" },
+    ]);
     const keyZ = crypto.randomBytes(16);
     const keyZ2 = crypto.randomBytes(16);
     const keyZ3 = crypto.randomBytes(16);
-    for (const [job, key] of [[jobZ, keyZ], [jobZ2, keyZ2], [jobZ3, keyZ3]]) {
+    const keyZ4 = crypto.randomBytes(16);
+    for (const [job, key] of [[jobZ, keyZ], [jobZ2, keyZ2], [jobZ3, keyZ3], [jobZ4, keyZ4]]) {
       const dir = path.join(DIR23, "outputs", job.id);
       fs.mkdirSync(dir, { recursive: true });
       fs.writeFileSync(path.join(dir, "job.json"), JSON.stringify(job), { mode: 0o600 });
@@ -11916,11 +12066,13 @@ console.log("PROBE_JSON=" + JSON.stringify(out));`
       const itemZ = (contentsZ.data?.contents || []).find((item) => item.id === idZ);
       const itemZ2 = (contentsZ.data?.contents || []).find((item) => item.id === idZ2);
       const itemZ3 = (contentsZ.data?.contents || []).find((item) => item.id === idZ3);
+      const itemZ4 = (contentsZ.data?.contents || []).find((item) => item.id === idZ4);
       const stableTokenZ = /[?&]t=([^&]+)/.exec(itemZ?.publicPlayerUrl || "")?.[1] || "";
       const stableTokenZ2 = /[?&]t=([^&]+)/.exec(itemZ2?.publicPlayerUrl || "")?.[1] || "";
       const stableTokenZ3 = /[?&]t=([^&]+)/.exec(itemZ3?.publicPlayerUrl || "")?.[1] || "";
+      const stableTokenZ4 = /[?&]t=([^&]+)/.exec(itemZ4?.publicPlayerUrl || "")?.[1] || "";
       check(
-        Boolean(stableTokenZ) && Boolean(stableTokenZ2) && Boolean(stableTokenZ3),
+        Boolean(stableTokenZ) && Boolean(stableTokenZ2) && Boolean(stableTokenZ3) && Boolean(stableTokenZ4),
         "Médias de test : liens publics stables disponibles"
       );
 
@@ -12052,6 +12204,40 @@ console.log("PROBE_JSON=" + JSON.stringify(out));`
         "Bibliothèque TikTok vide : 422 JSON explicite (« Bibliothèque TikTok vide »), sans attendre le délai, playlist stockée réparée"
       );
 
+      // URLs partielles : 2 images sur 3 trouvées -> 422 clair, aucun faux manifeste.
+      await mockCall("/__mock/reset", { method: "POST", json: {} });
+      await mockCall("/__mock/seed-images", {
+        method: "POST",
+        json: {
+          images: [
+            { name: `${idZ4}-seg_00000`, webUri: "partialuriZ4_0", fileId: "933000" },
+            { name: `${idZ4}-seg_00001`, webUri: "partialuriZ4_1", fileId: "933001" },
+          ],
+        },
+      });
+      const visitZ4 = await openPublicPlayer(anon23, idZ4, stableTokenZ4);
+      const playZ4 = visitZ4.play || {};
+      const pubZ4 = await anon23.request(
+        "GET",
+        `/api/public/player/${idZ4}/master.m3u8?t=${encodeURIComponent(playZ4.token || "")}`
+      );
+      const pubTextZ4 = String(pubZ4.data?.error || "");
+      const playlistFileZ4 = path.join(DIR23, "outputs", idZ4, "master.m3u8");
+      check(
+        visitZ4.res.status === 200 && Boolean(playZ4.token) &&
+          pubZ4.status === 422 &&
+          /application\/json/i.test(pubZ4.headers.get("content-type") || "") &&
+          pubZ4.data?.code === "URLS_UNAVAILABLE" &&
+          /pour 1 segment\(s\) sur 3/.test(pubTextZ4) &&
+          /2 correspondance\(s\)/.test(pubTextZ4) &&
+          /Recherche des URLs dans la bibliothèque TikTok arrêtée après|Recherche dans la bibliothèque TikTok terminée sans trouver ces images/.test(pubTextZ4) &&
+          !pubTextZ4.startsWith("#EXTM3U") && !pubTextZ4.includes("error code: 502") &&
+          /no-store/i.test(pubZ4.headers.get("cache-control") || "") &&
+          fs.readFileSync(playlistFileZ4, "utf8").startsWith("#EXTM3U\n") &&
+          !fs.readFileSync(playlistFileZ4, "utf8").includes("error code: 502"),
+        "URLs partielles (2 images sur 3) : 422 JSON clair « pour 1 segment(s) sur 3 », 2 correspondances, aucun manifeste partiel servi, playlist stockée réparée"
+      );
+
       // Contrôles statiques : validation avant écriture et réparation sur toutes les routes.
       const serverSrc23 = fs.readFileSync(path.join(ROOT, "server.js"), "utf8");
       const pipelineSrc23 = fs.readFileSync(path.join(ROOT, "lib", "pipeline.js"), "utf8");
@@ -12124,6 +12310,7 @@ console.log("PROBE_JSON=" + JSON.stringify(out));`
         tokenZ,
         tokenZ2,
         tokenZ3,
+        tokenZ4,
       ];
       check(
         forbiddenLogs23.every((secret) => !logsText23.includes(secret)),

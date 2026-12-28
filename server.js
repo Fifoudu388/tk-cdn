@@ -28,6 +28,7 @@ import {
 } from "./lib/auth.js";
 import { config } from "./lib/config.js";
 import { fetchCoverImage } from "./lib/covers.js";
+import { jobLibraryDateScope as computeJobLibraryDateScope } from "./lib/library-scope.js";
 import {
   backupSignature,
   downloadRemoteArchive,
@@ -1425,6 +1426,7 @@ async function refreshMediaUrlsForJob(candidate) {
     await resolveImageUrls(uris, {
       timeoutMs: config.tiktokScanTimeoutMs + 2000,
       scope: jobLibraryDateScope(job),
+      scanKey: job.id,
     });
     return { ok: true };
   } catch (err) {
@@ -1458,10 +1460,10 @@ function warmJobPlayback(job) {
     entries
       .filter((segment) => segment.webUri && !localSegments.has(segment.segment))
       .map((segment) => segment.webUri);
-  prefetchImageUrls(remoteUris(), { scope });
+  prefetchImageUrls(remoteUris(), { scope, scanKey: job.id });
   if (entries.some((segment) => !segment.webUri && !localSegments.has(segment.segment))) {
     void resolveJobSegments(job)
-      .then(() => prefetchImageUrls(remoteUris(), { scope }))
+      .then(() => prefetchImageUrls(remoteUris(), { scope, scanKey: job.id }))
       .catch(() => {});
   }
 }
@@ -1509,12 +1511,11 @@ function missingSegmentIssue(job) {
 
 // Fenêtre de dates (st/et) du jour d'envoi du média : les images TikTok d'un
 // média ancien sont retrouvées sans parcourir les milliers d'images plus
-// récentes de la bibliothèque.
+// récentes de la bibliothèque. Toutes les dates du job sont prises en compte
+// (conversion, envoi, fin, import d'archive proche) pour ne pas rater une
+// partie des images quand l'envoi ou l'import s'étale sur plusieurs jours.
 function jobLibraryDateScope(job) {
-  const stamp = Number(job?.finishedAt || job?.createdAt || job?.convertStartedAt || 0);
-  if (!Number.isFinite(stamp) || stamp <= 0) return null;
-  const isoDay = (offsetMs) => new Date(stamp + offsetMs).toISOString().slice(0, 10);
-  return { st: isoDay(-24 * 3600 * 1000), et: isoDay(24 * 3600 * 1000) };
+  return computeJobLibraryDateScope(job);
 }
 
 // Message court et précis quand les segments ont un web_uri mais que TikTok ne
@@ -2584,7 +2585,10 @@ app.post("/api/media/:id/cover/from-tiktok", express.json(), async (req, res) =>
   const { id } = req.params;
   const oldCover = getMediaState(req.user.username).items[id]?.cover || null;
   try {
-    const urls = await resolveImageUrls([segment.webUri]);
+    const urls = await resolveImageUrls([segment.webUri], {
+      scope: jobLibraryDateScope(job),
+      scanKey: job.id,
+    });
     const cdnUrl = urls.get(segment.webUri);
     if (!cdnUrl) throw new Error("Image TikTok indisponible.");
     const upstream = await fetch(cdnUrl, { signal: AbortSignal.timeout(30_000) });
@@ -4199,7 +4203,10 @@ app.get("/hls/:jobId/:file", async (req, res) => {
       .map((segment) => segment.webUri);
     const urls =
       remoteUris.length > 0
-        ? await resolveImageUrls(remoteUris, { scope: jobLibraryDateScope(job) })
+        ? await resolveImageUrls(remoteUris, {
+            scope: jobLibraryDateScope(job),
+            scanKey: job.id,
+          })
         : new Map();
     const segmentUrls = {};
     for (const segment of job.segments) {
@@ -4322,7 +4329,10 @@ app.get("/hls-direct/:jobId/:file", async (req, res) => {
   }
 
   try {
-    const urls = await resolveImageUrls([entry.webUri], { scope: jobLibraryDateScope(job) });
+    const urls = await resolveImageUrls([entry.webUri], {
+      scope: jobLibraryDateScope(job),
+      scanKey: job.id,
+    });
     const cdnUrl = urls.get(entry.webUri);
     if (!cdnUrl) return res.status(502).end("Segment indisponible.");
     const upstream = await fetch(cdnUrl);
@@ -4497,6 +4507,7 @@ app.get("/api/public/player/:jobId/master.m3u8", async (req, res) => {
         ? await resolveImageUrlsBounded(remoteUris, {
             waitMs,
             scope: jobLibraryDateScope(job),
+            scanKey: job.id,
           })
         : { urls: new Map(), missing: [], resolving: false };
     if (resolution.missing.length > 0) {
