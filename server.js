@@ -151,6 +151,7 @@ import {
 import { getWorkerPackage, workerPackageInfo } from "./lib/worker-package.js";
 import {
   deleteImages,
+  getCatalogSweepState,
   getLibrarySnapshot,
   getScanRateLimitState,
   getUrlResolutionState,
@@ -167,6 +168,7 @@ import {
   resolveImageUrlsBounded,
   restoreCachedUrls,
   snapshotCachedUrls,
+  startCatalogSweep,
   subscribeLibrary,
   uploadPng,
   webUriFromImageUrl,
@@ -800,13 +802,21 @@ function sendPublicTextError(res, status, message) {
 // n'est pas remplacé par le proxy/Cloudflare (contrairement aux 5xx dont le
 // corps devient « error code: 502 »), la raison exacte reste donc lisible par
 // le player et par curl.
-function sendPlaylistJsonError(res, status, message, code = "PLAYLIST_UNAVAILABLE") {
+function sendPlaylistJsonError(
+  res,
+  status,
+  message,
+  code = "PLAYLIST_UNAVAILABLE",
+  extra = null
+) {
   res.status(status);
   res.setHeader("Cache-Control", "no-store, max-age=0");
   res.setHeader("Pragma", "no-cache");
   res.setHeader("X-Robots-Tag", "noindex, nofollow");
   res.setHeader("Content-Type", "application/json; charset=utf-8");
-  res.end(JSON.stringify({ error: String(message || ""), code }));
+  const payload = { error: String(message || ""), code };
+  if (extra && typeof extra === "object") Object.assign(payload, extra);
+  res.end(JSON.stringify(payload));
 }
 
 // URL publiques stables d'un média (lecteur avec attente + page de suivi).
@@ -1399,6 +1409,38 @@ function mediaUrlRefreshCandidates() {
   });
 }
 
+// Médias prêts (non à la corbeille) avec leurs segments distants : source du
+// scan complet du catalogue TikTok (bouton « Scan manuel » et scan
+// automatique au démarrage). Le libellé sert à l'affichage de l'état.
+function catalogSweepTargets() {
+  const targets = [];
+  for (const job of listJobs()) {
+    if (!job || job.status !== "done" || !Array.isArray(job.segments) || job.segments.length === 0) {
+      continue;
+    }
+    const found = findMediaEntryById(job.id);
+    if (found?.entry && Number.isFinite(found.entry.trashedAt)) continue;
+    const uris = [];
+    const seen = new Set();
+    for (const segment of job.segments) {
+      if (!segment || !segment.segment || !segment.webUri) continue;
+      if (hasLocalSegment(job.id, segment.segment)) continue;
+      const uri = String(segment.webUri);
+      if (!uri || seen.has(uri)) continue;
+      seen.add(uri);
+      uris.push(uri);
+    }
+    if (uris.length === 0) continue;
+    targets.push({
+      id: String(job.id),
+      label: typeof job.name === "string" && job.name.trim() ? job.name.trim() : null,
+      uris,
+      scope: jobLibraryDateScope(job),
+    });
+  }
+  return targets;
+}
+
 function mediaUrlRefreshFailureReason(err, startedAt) {
   const clean = (value) => String(value || "").replace(/[.\s]+$/, "");
   const state = getUrlResolutionState();
@@ -1657,7 +1699,16 @@ function jobLibraryDateScope(job) {
 // fournit pas d'URL signée fraîche : délai global dépassé, bibliothèque vide,
 // pagination bloquée, réponse incomplète, recherche sans résultat ou erreur
 // réelle de l'API TikTok.
-function urlResolutionIssue(missingCount, totalCount, diag) {
+function urlResolutionIssue(missingCount, totalCount, diag, jobId = null) {
+  const sweep = getCatalogSweepState();
+  const mediaEntry = jobId
+    ? (sweep.media || []).find((entry) => entry.id === String(jobId))
+    : null;
+  const coverageFresh =
+    sweep.libraryComplete &&
+    sweep.coverageAt &&
+    Date.now() - sweep.coverageAt < 24 * 3600_000 &&
+    (sweep.remainingSegments > 0 || (mediaEntry && mediaEntry.remaining > 0));
   const scopeNote =
     diag?.scopeSt && diag?.scopeEt
       ? `, envoi ${diag.scopeSt}..${diag.scopeEt}${
@@ -1679,6 +1730,16 @@ function urlResolutionIssue(missingCount, totalCount, diag) {
     reason = String(diag.shapeIssue).slice(0, 130);
   } else if (diag?.duplicatePage) {
     reason = `Pagination TikTok bloquée : la page ${diag.duplicatePage} renvoie les mêmes images que la page ${diag.duplicateOfPage} (${diag.scannedPages || 0} page(s) utile(s) lue(s)).`;
+  } else if (coverageFresh) {
+    const remainingCount = Math.max(
+      missingCount,
+      Number(mediaEntry?.remaining) || 0,
+      Number(sweep.remainingSegments) || 0
+    );
+    const namedPart = mediaEntry
+      ? ` : ${mediaEntry.namedImages} image(s) nommée(s) vue(s) sur ${mediaEntry.total} segment(s), ${remainingCount} introuvable(s)`
+      : ` : ${remainingCount} segment(s) restant(s) introuvable(s)`;
+    reason = `Bibliothèque TikTok entièrement parcourue (${sweep.pagesRead} page(s) lue(s)${sweep.truncated ? ", limite de pagination atteinte" : ""})${namedPart} — ces images ne sont plus dans la bibliothèque TikTok (disparues ou supprimées).`;
   } else if (diag?.images > 0 && diag?.withWebUri === 0) {
     reason = `Aucune image avec web_uri exploitable sur ${diag.images} image(s) reçue(s) (champ web_uri absent de la réponse TikTok).`;
   } else if (diag?.timedOut) {
@@ -3140,6 +3201,42 @@ app.get("/api/logs", (req, res) => {
   res.json({ ok: true, ...result, level, q });
 });
 
+// ---------- Scan complet du catalogue TikTok (administrateur) ----------
+
+// État du scan continu : en cours ou terminé, passages, pages lues, curseur,
+// segments restants, pause éventuelle (10009), dernière erreur et détail par
+// média (images nommées vues). Le scan continue même si le Dashboard est
+// rechargé ou fermé.
+app.get("/api/tiktok/sweep", (req, res) => {
+  res.setHeader("Cache-Control", "no-store, max-age=0");
+  res.setHeader("Pragma", "no-cache");
+  if (!isAdminUser(req.user)) {
+    return res.status(403).json({ error: "Le scan du catalogue est réservé à l'administrateur." });
+  }
+  res.json({ ok: true, ...getCatalogSweepState() });
+});
+
+// Bouton « Scan manuel » : relance un balayage complet de la bibliothèque
+// depuis la page 1, sans attendre qu'une requête arrive sur un média.
+app.post("/api/tiktok/sweep", express.json(), (req, res) => {
+  res.setHeader("Cache-Control", "no-store, max-age=0");
+  res.setHeader("Pragma", "no-cache");
+  if (!isAdminUser(req.user)) {
+    return res.status(403).json({ error: "Le scan du catalogue est réservé à l'administrateur." });
+  }
+  if (!config.tiktokConfigured) {
+    return res.status(503).json({
+      error: "TikTok n'est pas configuré (TIKTOK_ORG_ID, TIKTOK_COOKIE).",
+    });
+  }
+  const state = startCatalogSweep({
+    reason: "manual",
+    restart: true,
+    getTargets: catalogSweepTargets,
+  });
+  res.json({ ok: true, ...state });
+});
+
 // ---------- Stockage du Dashboard (administrateur) ----------
 
 // Rapport d'occupation du disque : tailles, utilité de chaque élément et
@@ -4587,9 +4684,93 @@ function waitAtMost(promise, ms) {
   });
 }
 
-function sendPlaylistPreparing(res) {
+// Progression lisible pour le 422 « préparation en cours » : pages lues,
+// segments restants, curseur, pause éventuelle (code 10009) et compteurs du
+// média demandé. Utilisée par le JSON et par le message affiché au player.
+function playlistProgressInfo({ mediaMissing = null, mediaTotal = null, jobId = null } = {}) {
+  const sweep = getCatalogSweepState();
+  const diag = getUrlResolutionState();
+  const rate = getScanRateLimitState();
+  const now = Date.now();
+  const pagesRead = Math.max(Number(sweep.pagesRead) || 0, Number(diag.scannedPages) || 0);
+  const mediaEntry = jobId
+    ? (sweep.media || []).find((entry) => entry.id === String(jobId))
+    : null;
+  const remainingSegments = Math.max(
+    Number(sweep.remainingSegments) || 0,
+    mediaMissing != null ? Number(mediaMissing) || 0 : 0,
+    Number(diag.missing) || 0
+  );
+  const totalSegments = Math.max(
+    Number(sweep.totalSegments) || 0,
+    mediaTotal != null ? Number(mediaTotal) || 0 : 0
+  );
+  const pausedUntil = Math.max(
+    Number(sweep.pausedUntil) || 0,
+    rate.blocked ? now + rate.remainingMs : 0
+  );
+  const pauseSeconds = pausedUntil > now ? Math.max(1, Math.ceil((pausedUntil - now) / 1000)) : 0;
+  const sweepCursor = Number.isFinite(Number(sweep.cursor)) ? Number(sweep.cursor) : 1;
+  // Hors scan catalogue (simple requête du player), le curseur du passage en
+  // cours est estimé d'après les pages déjà lues par le worker.
+  const cursor = sweep.running
+    ? sweepCursor
+    : Math.max(sweepCursor, (Number(diag.scannedPages) || 0) + 1);
+  return {
+    sweepRunning: Boolean(sweep.running),
+    pagesRead,
+    cursor,
+    lastPage: sweep.lastPage || null,
+    passes: sweep.passes || 0,
+    remainingSegments,
+    totalSegments,
+    mediaRemaining: mediaMissing != null ? Number(mediaMissing) || 0 : mediaEntry?.remaining ?? null,
+    mediaTotal: mediaTotal != null ? Number(mediaTotal) || 0 : mediaEntry?.total ?? null,
+    mediaNamedImages: mediaEntry?.namedImages ?? null,
+    libraryComplete: Boolean(sweep.libraryComplete),
+    paused: pauseSeconds > 0,
+    pauseSeconds,
+    pauseReason: pauseSeconds > 0 ? sweep.pauseReason || "limite TikTok temporaire (code 10009)" : null,
+    pausedUntil: pauseSeconds > 0 ? pausedUntil : 0,
+    lastError: sweep.lastError || diag.error || null,
+  };
+}
+
+// Remplace le 503 muet « Préparation de la vidéo en cours » : un 422 JSON
+// clair avec la progression (pages lues, curseur, segments restants, pause
+// éventuelle) pour que le player et l'utilisateur sachent ce qui tourne.
+function sendPlaylistPreparing(res, jobOrId = null, extra = {}) {
+  const jobId =
+    typeof jobOrId === "string" ? jobOrId : jobOrId?.id ? String(jobOrId.id) : null;
+  const progress = playlistProgressInfo({ ...extra, jobId });
+  const parts = [];
+  parts.push(
+    progress.pagesRead > 0
+      ? `${progress.pagesRead} page(s) lue(s)`
+      : "scan pas encore commencé"
+  );
+  if (progress.cursor != null) parts.push(`curseur page ${progress.cursor}`);
+  if (progress.remainingSegments > 0) {
+    parts.push(
+      `${progress.remainingSegments} segment(s) restant(s)${
+        progress.totalSegments ? ` sur ${progress.totalSegments}` : ""
+      }`
+    );
+  }
+  if (extra.missing != null) {
+    parts.push(`${Number(extra.missing) || 0} segment(s) de ce média attendent leur URL`);
+  }
+  const pauseText = progress.paused
+    ? ` Pause ${progress.pauseReason || "TikTok"} : nouvel essai dans ${progress.pauseSeconds} s.`
+    : "";
+  const message = `Préparation de la vidéo en cours : la couverture de la bibliothèque TikTok n'est pas encore complète (${parts.join(
+    ", "
+  )}).${pauseText} Nouvelle tentative automatique…`;
   res.setHeader("Retry-After", "2");
-  sendPublicTextError(res, 503, "Préparation de la vidéo en cours. Nouvelle tentative automatique…");
+  sendPlaylistJsonError(res, 422, message.slice(0, 480), "URLS_PENDING", {
+    progress,
+    retryAfterSeconds: 2,
+  });
 }
 
 // Playlist publique éphémère : la clé porte le jeton de lecture éphémère
@@ -4633,7 +4814,7 @@ app.get("/api/public/player/:jobId/master.m3u8", async (req, res) => {
   }
   const issue = missingSegmentIssue(job);
   if (issue) {
-    if (segmentLookupPending.has(job.id)) return sendPlaylistPreparing(res);
+    if (segmentLookupPending.has(job.id)) return sendPlaylistPreparing(res, job);
     console.warn(`[public player ${jobId}] ${issue}`);
     return sendPlaylistJsonError(res, 422, issue, "SEGMENTS_UNAVAILABLE");
   }
@@ -4652,11 +4833,17 @@ app.get("/api/public/player/:jobId/master.m3u8", async (req, res) => {
           })
         : { urls: new Map(), missing: [], resolving: false };
     if (resolution.missing.length > 0) {
-      if (resolution.resolving) return sendPlaylistPreparing(res);
+      if (resolution.resolving) {
+        return sendPlaylistPreparing(res, job, {
+          mediaMissing: resolution.missing.length,
+          mediaTotal: remoteUris.length,
+        });
+      }
       const message = urlResolutionIssue(
         resolution.missing.length,
         remoteUris.length,
-        getUrlResolutionState()
+        getUrlResolutionState(),
+        jobId
       );
       console.warn(`[public player ${jobId}] ${message}`);
       return sendPlaylistJsonError(res, 422, message, "URLS_UNAVAILABLE");
@@ -5106,8 +5293,19 @@ httpServer.listen(config.port, config.host, () => {
   // Précompression gzip/brotli des assets en arrière-plan (sans bloquer le
   // démarrage ni les premières requêtes).
   void assets.warm();
+  // Scan complet du catalogue en arrière-plan : enchaîne les passages (avec
+  // pause entre deux et backoff 10009) jusqu'à couvrir toute la bibliothèque
+  // ou résoudre tous les segments en attente, sans attendre une requête sur
+  // un média. TIKTOK_CATALOG_SWEEP_AUTO=off le désactive (bouton manuel).
+  // Lancé avant la lecture de bibliothèque : quand il tourne, il garde la
+  // priorité sur le verrou de lecture (sinon une relecture de 445 pages
+  // prendrait le verrou entre deux passages et bloquerait le scan).
+  if (config.tiktokConfigured && config.tiktokCatalogSweepAuto) {
+    startCatalogSweep({ reason: "auto", getTargets: catalogSweepTargets });
+  }
   // Première lecture TikTok en arrière-plan : le premier Dashboard trouve un
-  // instantané prêt sans attendre TikTok dans les routes de liste.
+  // instantané prêt sans attendre TikTok dans les routes de liste (sautée
+  // tant que le scan catalogue prioritaire est en cours).
   void refreshLibraryInBackground();
 });
 // Un envoi de 5 à 8 Go peut dépasser 5 minutes. Le délai maximal de réception

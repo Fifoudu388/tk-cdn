@@ -126,6 +126,8 @@ function activateTab(name, updateHash = true) {
   else window.TkStorage?.deactivate();
   if (name === "logs") window.TkLogs?.activate();
   else window.TkLogs?.deactivate();
+  if (name === "logs") window.TkSweep?.activate();
+  else window.TkSweep?.deactivate();
 }
 
 function tabFromHash() {

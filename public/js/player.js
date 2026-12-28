@@ -261,25 +261,51 @@ async function main() {
     () => null,
     (err) => err
   );
-  // Le serveur peut répondre 503 pendant qu'il prépare les URLs des segments
-  // (scan TikTok en arrière-plan) : on réessaie avec un délai court au lieu
-  // d'afficher une erreur ou de laisser hls.js dépasser son timeout de 8 s.
+  // Le serveur peut répondre 422 URLS_PENDING (couverture TikTok incomplète :
+  // pages lues, segments restants, pause éventuelle) ou 503/502 pendant qu'il
+  // prépare les URLs : on affiche la progression et on réessaie avec un délai
+  // court au lieu d'afficher une erreur sèche ou de laisser hls.js expirer.
   const MANIFEST_RETRY_DELAYS_MS = [1000, 1500, 2000, 2500, 3000, 3000, 3000, 3000, 3000, 3000];
+  const PENDING_RETRY_DELAY_MS = 2500;
+  const PENDING_MAX_RETRIES = 120;
   const manifestCheck = (async () => {
     let last = { ok: false, network: true };
-    for (let attempt = 0; attempt <= MANIFEST_RETRY_DELAYS_MS.length; attempt++) {
+    let pendingRetries = 0;
+    for (let attempt = 0; ; attempt++) {
+      let pending = false;
       try {
         const response = await fetch(manifestUrl, { cache: "no-store" });
         if (response.ok) return { ok: true };
         const text = await response.text().catch(() => "");
         last = { ok: false, status: response.status, text };
-        if (![502, 503, 504].includes(response.status)) return last;
+        if (response.status === 422) {
+          let payload = null;
+          try {
+            payload = JSON.parse(text);
+          } catch {
+            payload = null;
+          }
+          if (payload?.code === "URLS_PENDING") {
+            pending = true;
+            pendingRetries += 1;
+            overlayText.textContent =
+              (typeof payload.error === "string" && payload.error.trim()) ||
+              "Préparation de la vidéo en cours…";
+          }
+        }
+        if (!pending && ![502, 503, 504].includes(response.status)) return last;
+        if (pending && pendingRetries > PENDING_MAX_RETRIES) return last;
       } catch {
         last = { ok: false, network: true };
       }
-      const delay = MANIFEST_RETRY_DELAYS_MS[attempt];
-      if (delay === undefined) break;
-      if (attempt === 0) overlayText.textContent = "Préparation de la vidéo…";
+      let delay;
+      if (pending) {
+        delay = PENDING_RETRY_DELAY_MS;
+      } else {
+        delay = MANIFEST_RETRY_DELAYS_MS[attempt];
+        if (delay === undefined) break;
+        if (attempt === 0) overlayText.textContent = "Préparation de la vidéo…";
+      }
       await new Promise((resolve) => setTimeout(resolve, delay));
     }
     return last;

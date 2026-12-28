@@ -6264,3 +6264,121 @@ body.is-waiting.player-page video {
     grid-column: 1 / -1;
   }
 }
+
+/* ---------- Scan complet du catalogue TikTok (onglet Journaux) ---------- */
+
+.sweep-card {
+  margin-bottom: 1rem;
+  padding: 1rem 1.15rem;
+  display: grid;
+  gap: 0.85rem;
+}
+
+.sweep-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 1rem;
+  flex-wrap: wrap;
+}
+
+.sweep-head h2 {
+  margin: 0 0 0.25rem;
+  font-family: var(--font-display);
+  font-size: 1.05rem;
+}
+
+.sweep-head p {
+  margin: 0;
+  max-width: 56ch;
+  font-size: 0.9rem;
+}
+
+.sweep-actions {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+}
+
+.sweep-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.25rem 0.6rem;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  font-size: 0.78rem;
+  font-weight: 600;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.sweep-badge.is-running {
+  color: var(--accent-soft);
+  border-color: rgba(139, 124, 255, 0.45);
+  background: rgba(139, 124, 255, 0.12);
+}
+
+.sweep-badge.is-done {
+  color: var(--accent-2);
+  border-color: rgba(61, 219, 180, 0.45);
+  background: rgba(61, 219, 180, 0.1);
+}
+
+.sweep-badge.is-error {
+  color: var(--danger);
+  border-color: var(--danger-border);
+  background: var(--danger-bg);
+}
+
+.sweep-stats {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 0.6rem 1rem;
+  margin: 0;
+}
+
+.sweep-stats > div {
+  min-width: 0;
+}
+
+.sweep-stats .sweep-stat-wide {
+  grid-column: 1 / -1;
+}
+
+.sweep-stats dt {
+  font-size: 0.72rem;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--faint);
+}
+
+.sweep-stats dd {
+  margin: 0.15rem 0 0;
+  font-size: 0.92rem;
+  overflow-wrap: anywhere;
+}
+
+.sweep-media {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: grid;
+  gap: 0.3rem;
+  font-size: 0.86rem;
+  color: var(--muted);
+}
+
+.sweep-media li {
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 640px) {
+  .sweep-head {
+    flex-direction: column;
+  }
+
+  .sweep-actions {
+    width: 100%;
+  }
+}

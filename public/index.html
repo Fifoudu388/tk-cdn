@@ -736,6 +736,62 @@
           </p>
         </div>
 
+        <div class="sweep-card card" id="sweepCard">
+          <div class="sweep-head">
+            <div>
+              <h2>Scan complet du catalogue TikTok</h2>
+              <p class="muted">
+                Parcourt toute la bibliothèque TikTok pour retrouver les URLs signées des
+                segments en attente. Le scan continue même si tu recharges la page ou
+                quittes le Dashboard.
+              </p>
+            </div>
+            <div class="sweep-actions">
+              <span id="sweepState" class="sweep-badge" aria-live="polite">Inactif</span>
+              <button
+                type="button"
+                id="sweepStartBtn"
+                class="btn primary btn-sm"
+                title="Lancer ou relancer un balayage complet du catalogue TikTok"
+              >
+                Scan manuel
+              </button>
+              <button
+                type="button"
+                id="sweepRefreshBtn"
+                class="btn ghost btn-sm"
+                title="Actualiser l'état du scan"
+              >
+                Actualiser
+              </button>
+            </div>
+          </div>
+          <p id="sweepMessage" class="callout error" hidden></p>
+          <dl class="sweep-stats">
+            <div>
+              <dt>Pages lues</dt>
+              <dd id="sweepPages">—</dd>
+            </div>
+            <div>
+              <dt>Curseur</dt>
+              <dd id="sweepCursor">—</dd>
+            </div>
+            <div>
+              <dt>Segments restants</dt>
+              <dd id="sweepRemaining">—</dd>
+            </div>
+            <div>
+              <dt>Passages</dt>
+              <dd id="sweepPasses">—</dd>
+            </div>
+            <div class="sweep-stat-wide">
+              <dt>Pause / dernière erreur</dt>
+              <dd id="sweepError">—</dd>
+            </div>
+          </dl>
+          <ul id="sweepMedia" class="sweep-media" aria-label="Médias en attente"></ul>
+        </div>
+
         <div class="logs-toolbar card">
           <div class="logs-filters">
             <label class="logs-search-label">
@@ -1037,6 +1093,7 @@
     <script src="/js/workers.js"></script>
     <script src="/js/storage.js"></script>
     <script src="/js/logs.js"></script>
+    <script src="/js/sweep.js"></script>
     <script src="/js/app.js"></script>
   </body>
 </html>

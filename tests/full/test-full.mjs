@@ -152,6 +152,9 @@ function makeServerEnv(dir, port, extra = {}) {
     // Délai sans données court pour tester un lien bloqué sans attendre 60 s.
     REMOTE_IDLE_TIMEOUT_MS: "1500",
     TIKTOK_SCAN_PAGE_DELAY_MS: "0",
+    // Le scan continu du catalogue est testé dans son bloc dédié (7y8) :
+    // désactivé ici pour ne pas modifier les compteurs des autres tests.
+    TIKTOK_CATALOG_SWEEP_AUTO: "0",
     // Les serveurs de test téléchargent depuis le mock sur 127.0.0.1.
     REMOTE_ALLOW_PRIVATE_HOSTS: "1",
     MOCK_BASE,
@@ -12363,7 +12366,7 @@ console.log("PROBE_JSON=" + JSON.stringify(out));`,
           out27b.slowFound === true && out27b.slowHasPage1 === false &&
           out27b.slowMinPage > out27b.fastMinPage && out27b.slowMinPage >= 2 &&
           out27b.slowMaxPage >= 16 && out27b.maxConcurrent === 1,
-        `Curseur général : après l'échec puis la réussite d'un autre média (pages ${out27b?.fastMinPage}..5), la recherche reprend page ${out27b?.slowMinPage}..${out27b?.slowMaxPage} sans relire la page 1 (${out27b?.slowPages} page(s))`
+        `Curseur général : après l'échec puis la réussite d'un autre média (pages ${out27b?.fastMinPage}..${out27b?.fastMinPage != null ? out27b.fastMinPage + (out27b.fastPages || 0) - 1 : "?"}), la recherche reprend page ${out27b?.slowMinPage}..${out27b?.slowMaxPage} sans relire la page 1 (${out27b?.slowPages} page(s), concurrence ${out27b?.maxConcurrent}, 1er=${out27b?.firstMissing}/${out27b?.firstResolving}, rapide=${out27b?.fastFound}, lent=${out27b?.slowFound})`
       );
 
       // C) Un média arrivé pendant un scan n'échoue pas et avance avec le curseur partagé.
@@ -12501,6 +12504,408 @@ console.log("PROBE_JSON=" + JSON.stringify(out));`,
       );
     } finally {
       await mockConfig({ tiktokListDelayMs: 0, tiktokListRateLimit: false }).catch(() => {});
+    }
+  }
+
+  console.log("7y8. Scan catalogue continu, bouton Scan manuel, 422 progression");
+  {
+    const DIR28 = path.join(FULL_DIR, "run28");
+    fs.rmSync(DIR28, { recursive: true, force: true });
+    const tiktokModuleUrl28 = `file://${path.join(ROOT, "lib", "tiktok.js")}`;
+    const probePrelude28 = `const tk = await import(${JSON.stringify(tiktokModuleUrl28)});
+const mock = process.env.MOCK_BASE;
+const post = (p, body) => fetch(mock + p, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body || {}) }).then((r) => r.json());
+const get = (p) => fetch(mock + p).then((r) => r.json());
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const out = {};
+const waitDone = async (limit = 20000) => {
+  const t0 = Date.now();
+  while (Date.now() - t0 < limit) {
+    const st = tk.getCatalogSweepState();
+    if (!st.running && st.done) return st;
+    await sleep(50);
+  }
+  return tk.getCatalogSweepState();
+};
+`;
+    const env28 = (dataDir, extra = {}) => ({
+      cwd: ROOT,
+      env: {
+        ...process.env,
+        DATA_DIR: dataDir,
+        TIKTOK_ORG_ID: "org_test_integration",
+        TIKTOK_COOKIE: "csrftoken=x; sessionid=y",
+        TIKTOK_SCAN_TIMEOUT_MS: "250",
+        TIKTOK_SCAN_PAGE_DELAY_MS: "0",
+        MOCK_BASE,
+        ...extra,
+      },
+      timeoutMs: 40_000,
+    });
+    const json28 = (result) => {
+      const m = /PROBE_JSON=(\{.*\})/.exec(result.output || "");
+      try {
+        return m ? JSON.parse(m[1]) : null;
+      } catch {
+        return null;
+      }
+    };
+    const makeJob28 = (id, token, name, segments) => ({
+      id,
+      token,
+      name,
+      owner: ADMIN_USER,
+      status: "done",
+      stage: "done",
+      createdAt: Date.now() - 60_000,
+      finishedAt: Date.now() - 30_000,
+      duration: 6,
+      segDuration: 6,
+      segments,
+      segmentsTotal: segments.length,
+      segmentsGenerated: segments.length,
+      segmentsUploaded: segments.length,
+    });
+    let server28a = null;
+    let server28b = null;
+    try {
+      // A) Module : le scan auto enchaîne les passages jusqu'à la dernière page,
+      // compte les images nommées, mémorise les disparues et le scan manuel repart page 1.
+      const dir28a = path.join(DIR28, "sweep");
+      fs.mkdirSync(dir28a, { recursive: true });
+      await mockConfig({ tiktokListDelayMs: 0, tiktokListRateLimit: false }).catch(() => {});
+      const sweepProbe28 = await runCommand(
+        process.execPath,
+        [
+          "--import",
+          path.join(ROOT, "tests/full/hook.mjs"),
+          "--input-type=module",
+          "-e",
+          `${probePrelude28}await post("/__mock/reset", {});
+const id = "4b83b8cc-eed8-4d95-a67e-b9dcb82589c8";
+const images = Array.from({ length: 600 }, (_, i) => ({ webUri: "sw28_" + i, name: "other28-" + i }));
+const uris = [];
+for (let i = 0; i < 8; i++) {
+  const idx = 20 + i * 60;
+  const uri = "sw28_target_" + i;
+  images[idx] = { webUri: uri, name: id + "-seg_" + String(i).padStart(5, "0") };
+  uris.push(uri);
+}
+for (let i = 8; i < 15; i++) uris.push("sw28_missing_" + i);
+await post("/__mock/seed-images", { images });
+await post("/__mock/config", { tiktokListDelayMs: 40, tiktokListRateLimit: false });
+const provider = () => [{ id, label: "Kirikou", uris }];
+const st0 = tk.startCatalogSweep({ reason: "auto", getTargets: provider });
+out.started = st0.running === true && st0.remainingSegments === 15;
+const fin = await waitDone();
+out.done = fin.done === true && fin.running === false;
+out.complete = fin.libraryComplete === true;
+out.remaining = fin.remainingSegments;
+out.resolved = fin.resolvedSegments;
+out.named = fin.media && fin.media[0] ? fin.media[0].namedImages : null;
+out.passes = fin.passes;
+out.pagesRead = fin.pagesRead;
+out.lastPage = fin.lastPage;
+const st1 = await get("/__mock/state");
+const pages1 = st1.hits.materialListPages.slice();
+out.coversAll = Array.from({ length: 13 }, (_, i) => i + 1).every((p) => pages1.includes(p));
+out.maxConcurrent = st1.hits.materialListMaxConcurrent;
+const before = st1.hits.materialList;
+const tMiss = Date.now();
+const miss = await tk.resolveImageUrlsBounded(["sw28_missing_8"], { waitMs: 1000 });
+const after = (await get("/__mock/state")).hits.materialList;
+out.missMissing = miss.missing.length === 1 && miss.resolving === false;
+out.missFast = Date.now() - tMiss < 500 && after === before;
+const restart = tk.startCatalogSweep({ reason: "manual", restart: true, getTargets: provider });
+out.restartRunning = restart.running === true && restart.passes === 0;
+const fin2 = await waitDone();
+const st2 = await get("/__mock/state");
+const pages2 = st2.hits.materialListPages.slice(pages1.length);
+out.restartDone = fin2.done === true && fin2.libraryComplete === true && fin2.remainingSegments === 7;
+out.restartPage1 = pages2.includes(1);
+console.log("PROBE_JSON=" + JSON.stringify(out));`,
+        ],
+        env28(dir28a)
+      );
+      const out28a = json28(sweepProbe28);
+      const logs28a = sweepProbe28.output || "";
+      check(
+        sweepProbe28.status === 0 && out28a &&
+          out28a.started === true && out28a.done === true && out28a.complete === true &&
+          out28a.remaining === 7 && out28a.resolved === 8 && out28a.named === 8 &&
+          out28a.passes >= 2 && out28a.pagesRead >= 13 && out28a.lastPage >= 13 &&
+          out28a.coversAll === true && out28a.maxConcurrent === 1 &&
+          out28a.missMissing === true && out28a.missFast === true &&
+          out28a.restartRunning === true && out28a.restartDone === true && out28a.restartPage1 === true,
+        `Scan catalogue continu : passages enchaînés jusqu'à la dernière page (${out28a?.passes} passages, ${out28a?.pagesRead} pages, dernière page ${out28a?.lastPage}), 8/15 segments résolus, 8 images nommées, 7 introuvables mémorisés, relance manuelle depuis la page 1`
+      );
+      check(
+        /\[tiktok\] scan catalogue \(auto\) passage 1/.test(logs28a) &&
+          /8 image\(s\) nommée\(s\) vue\(s\)/.test(logs28a) &&
+          /couverture complète/.test(logs28a) &&
+          /7 introuvable\(s\)/.test(logs28a) &&
+          /disparues ou supprimées/.test(logs28a) &&
+          /\[tiktok\] scan manuel du catalogue démarré/.test(logs28a) &&
+          /\[tiktok\] scan catalogue \(manual\) passage 1/.test(logs28a),
+        "Scan catalogue : journal à chaque passage, images nommées par média, couverture complète avec images disparues, journal du scan manuel"
+      );
+
+      // B) Module : le backoff 10009 est respecté et le scan reprend seul ensuite.
+      const dir28b = path.join(DIR28, "rate");
+      fs.mkdirSync(dir28b, { recursive: true });
+      await mockConfig({ tiktokListDelayMs: 0, tiktokListRateLimit: false }).catch(() => {});
+      const rateProbe28 = await runCommand(
+        process.execPath,
+        [
+          "--import",
+          path.join(ROOT, "tests/full/hook.mjs"),
+          "--input-type=module",
+          "-e",
+          `${probePrelude28}await post("/__mock/reset", {});
+const images = Array.from({ length: 300 }, (_, i) => ({ webUri: "rate28_" + i, name: "rate28-" + i }));
+images[260] = { webUri: "rate28_target", name: "rate28-sweep-seg_00000" };
+await post("/__mock/seed-images", { images });
+await post("/__mock/config", { tiktokListDelayMs: 20, tiktokListRateLimit: true });
+const st0 = tk.startCatalogSweep({ reason: "auto", getTargets: () => [{ id: "rate28-sweep", uris: ["rate28_missing"] }] });
+out.started = st0.running === true;
+let pausedSeen = false;
+const tSeen = Date.now();
+while (Date.now() - tSeen < 1500) {
+  const mid = tk.getCatalogSweepState();
+  if (mid.paused === true || tk.getScanRateLimitState().blocked === true) {
+    pausedSeen = true;
+    break;
+  }
+  await sleep(20);
+}
+out.stillRunning = tk.getCatalogSweepState().running === true;
+out.pausedSeen = pausedSeen;
+await post("/__mock/config", { tiktokListDelayMs: 0, tiktokListRateLimit: false });
+const fin = await waitDone(20000);
+out.done = fin.done === true && fin.libraryComplete === true && fin.remainingSegments === 1;
+out.passes = fin.passes;
+console.log("PROBE_JSON=" + JSON.stringify(out));`,
+        ],
+        env28(dir28b, { TIKTOK_SCAN_RATE_LIMIT_MS: "180" })
+      );
+      const out28b = json28(rateProbe28);
+      const logs28b = rateProbe28.output || "";
+      check(
+        rateProbe28.status === 0 && out28b &&
+          out28b.started === true && out28b.stillRunning === true &&
+          out28b.pausedSeen === true &&
+          out28b.done === true && out28b.passes >= 2 &&
+          /limite de lecture TikTok \(code 10009\) : pause de \d+ s/.test(logs28b) &&
+          /scan catalogue : (limite TikTok 10009, pause de \d+ s|pause de \d+ s \(limite TikTok 10009\))/.test(logs28b) &&
+          /scan catalogue \(auto\) terminé : couverture complète/.test(logs28b),
+        "Scan catalogue et code 10009 : pause respectée, reprise automatique après le délai puis couverture complète"
+      );
+
+      // C) Serveur : scan auto au démarrage, API admin, bouton manuel et 422 explicite.
+      const DIR28S = path.join(DIR28, "server");
+      fs.mkdirSync(DIR28S, { recursive: true });
+      const idS = crypto.randomUUID();
+      const tokenS = crypto.randomBytes(16).toString("base64url");
+      const segsS = [
+        { segment: "seg_00000.ts", name: `${idS}-seg_00000`, webUri: "sweep28_uri0", fileId: "981000" },
+        { segment: "seg_00001.ts", name: `${idS}-seg_00001`, webUri: "sweep28_uri1", fileId: "981001" },
+        { segment: "seg_00002.ts", name: `${idS}-seg_00002`, webUri: "sweep28_missing", fileId: "981002" },
+      ];
+      const jobS = makeJob28(idS, tokenS, "Scan catalogue Kirikou", segsS);
+      const jobDirS = path.join(DIR28S, "outputs", idS);
+      fs.mkdirSync(jobDirS, { recursive: true });
+      fs.writeFileSync(path.join(jobDirS, "job.json"), JSON.stringify(jobS), { mode: 0o600 });
+      fs.writeFileSync(path.join(jobDirS, "enc.key"), crypto.randomBytes(16), { mode: 0o600 });
+      fs.writeFileSync(path.join(jobDirS, "master.m3u8"), "error code: 502\n", { mode: 0o600 });
+      const seedS = Array.from({ length: 120 }, (_, i) => ({
+        webUri: `sweep28_seed_${i}`,
+        name: `sweep28_seed-${i}`,
+      }));
+      seedS[40] = { webUri: "sweep28_uri0", name: `${idS}-seg_00000`, fileId: "981000" };
+      seedS[90] = { webUri: "sweep28_uri1", name: `${idS}-seg_00001`, fileId: "981001" };
+      await mockCall("/__mock/reset", { method: "POST", json: {} });
+      await mockCall("/__mock/seed-images", { method: "POST", json: { images: seedS } });
+      await mockConfig({ tiktokListDelayMs: 70, tiktokListRateLimit: false });
+      createUserInDir(DIR28S, BOB_USER, BOB_PASS);
+      server28a = await startServer(DIR28S, 3332, {
+        TIKTOK_SCAN_TIMEOUT_MS: "180",
+        TIKTOK_CATALOG_SWEEP_AUTO: "1",
+      });
+      const admin28 = makeClient(server28a.base);
+      const anon28 = makeClient(server28a.base);
+      const bob28 = makeClient(server28a.base);
+      eq((await admin28.login(ADMIN_USER, ADMIN_PASS)).status, 200, "Connexion admin sur le serveur 28 (scan catalogue)");
+      eq((await bob28.login(BOB_USER, BOB_PASS)).status, 200, "Connexion utilisateur non-admin sur le serveur 28");
+      const sweepFinal28 = await waitFor(
+        async () => {
+          const res = await admin28.request("GET", "/api/tiktok/sweep");
+          return res.status === 200 && res.data?.done && !res.data?.running ? res.data : null;
+        },
+        15000,
+        "scan catalogue automatique terminé"
+      );
+      const mediaS28 = sweepFinal28.media?.find((entry) => entry.id === idS);
+      check(
+        sweepFinal28.libraryComplete === true &&
+          sweepFinal28.remainingSegments === 1 && sweepFinal28.totalSegments === 3 &&
+          sweepFinal28.resolvedSegments === 2 &&
+          mediaS28 && mediaS28.namedImages === 2 && mediaS28.remaining === 1 &&
+          Number(sweepFinal28.passes) >= 1 &&
+          /\[tiktok\] scan catalogue \(auto\) passage 1/.test(server28a.logs.join("")),
+        "Serveur : le scan automatique démarre seul au démarrage, couvre la bibliothèque et expose l'état (pages lues, curseur, 1 segment restant, 2 images nommées)"
+      );
+      const logsAdmin28 = await admin28.request("GET", "/api/logs");
+      const logTexts28 = (logsAdmin28.data?.logs || []).map((entry) => String(entry.text || "")).join("\n");
+      check(
+        logsAdmin28.status === 200 &&
+          /\[tiktok\] scan catalogue \(auto\) passage 1/.test(logTexts28) &&
+          new RegExp(`${idS.slice(0, 8)} : 2 image\\(s\\) nommée\\(s\\) vue\\(s\\)`).test(logTexts28) &&
+          /couverture complète/.test(logTexts28) &&
+          /disparues ou supprimées/.test(logTexts28),
+        "Onglet Journaux : passages du scan auto, images nommées du média en attente et conclusion « images disparues » visibles"
+      );
+      const sweepNoAuth28 = await anon28.request("GET", "/api/tiktok/sweep");
+      const sweepBobGet28 = await bob28.request("GET", "/api/tiktok/sweep");
+      const sweepBobPost28 = await bob28.request("POST", "/api/tiktok/sweep", { json: {} });
+      check(
+        sweepNoAuth28.status === 401 && sweepBobGet28.status === 403 && sweepBobPost28.status === 403,
+        "Scan catalogue : API réservée à l'administrateur (401 sans session, 403 pour un compte non-admin)"
+      );
+      const manual28 = await admin28.request("POST", "/api/tiktok/sweep", { json: {} });
+      check(
+        manual28.status === 200 && manual28.data?.ok === true && manual28.data?.running === true &&
+          /scan manuel du catalogue démarré/.test(server28a.logs.join("")),
+        "Bouton Scan manuel : POST /api/tiktok/sweep relance un scan complet depuis la page 1"
+      );
+      const manualDone28 = await waitFor(
+        async () => {
+          const res = await admin28.request("GET", "/api/tiktok/sweep");
+          return res.status === 200 && res.data?.done && !res.data?.running && res.data?.reason === "manual"
+            ? res.data
+            : null;
+        },
+        15000,
+        "scan manuel terminé"
+      );
+      const mediaList28 = await admin28.request("GET", "/api/media");
+      const itemS28 = (mediaList28.data?.items || []).find((item) => item.id === idS);
+      const shareS28 = new URL(itemS28?.publicPlayerUrl || "http://x/", "http://x").searchParams.get("t") || "";
+      const visitS28 = await openPublicPlayer(anon28, idS, shareS28);
+      const playS28 = await anon28.request(
+        "GET",
+        `/api/public/player/${idS}/master.m3u8?t=${encodeURIComponent(visitS28.play?.token || "")}`
+      );
+      const textS28 = String(playS28.data?.error || "");
+      check(
+        manualDone28.libraryComplete === true && manualDone28.remainingSegments === 1 &&
+          Boolean(shareS28) && visitS28.res.status === 200 &&
+          playS28.status === 422 && playS28.data?.code === "URLS_UNAVAILABLE" &&
+          /entièrement parcourue/.test(textS28) &&
+          /2 image\(s\) nommée\(s\) vue\(s\) sur 3 segment\(s\), 1 introuvable\(s\)/.test(textS28) &&
+          /disparues ou supprimées/.test(textS28),
+        "Après couverture complète : 422 JSON clair (bibliothèque entièrement parcourue, 2 images nommées sur 3, 1 introuvable, images disparues de TikTok), jamais de 503"
+      );
+      await stopServer(server28a);
+      server28a = null;
+
+      // D) Serveur : pendant la couverture, un 422 URLS_PENDING donne la progression.
+      const DIR28P = path.join(DIR28, "pending");
+      fs.mkdirSync(DIR28P, { recursive: true });
+      const idP = crypto.randomUUID();
+      const tokenP = crypto.randomBytes(16).toString("base64url");
+      const jobP = makeJob28(idP, tokenP, "Scan en cours progression", [
+        { segment: "seg_00000.ts", name: `${idP}-seg_00000`, webUri: "pend28_missing", fileId: "982000" },
+      ]);
+      const jobDirP = path.join(DIR28P, "outputs", idP);
+      fs.mkdirSync(jobDirP, { recursive: true });
+      fs.writeFileSync(path.join(jobDirP, "job.json"), JSON.stringify(jobP), { mode: 0o600 });
+      fs.writeFileSync(path.join(jobDirP, "enc.key"), crypto.randomBytes(16), { mode: 0o600 });
+      fs.writeFileSync(path.join(jobDirP, "master.m3u8"), "error code: 502\n", { mode: 0o600 });
+      const seedP = Array.from({ length: 350 }, (_, i) => ({
+        webUri: `pend28_seed_${i}`,
+        name: `pend28_seed-${i}`,
+      }));
+      await mockCall("/__mock/reset", { method: "POST", json: {} });
+      await mockCall("/__mock/seed-images", { method: "POST", json: { images: seedP } });
+      await mockConfig({ tiktokListDelayMs: 600, tiktokListRateLimit: false });
+      server28b = await startServer(DIR28P, 3333, {
+        TIKTOK_SCAN_TIMEOUT_MS: "12000",
+        TIKTOK_CATALOG_SWEEP_AUTO: "0",
+      });
+      const admin28p = makeClient(server28b.base);
+      const anon28p = makeClient(server28b.base);
+      eq((await admin28p.login(ADMIN_USER, ADMIN_PASS)).status, 200, "Connexion admin sur le serveur 28 (progression 422)");
+      const mediaListP = await admin28p.request("GET", "/api/media");
+      const itemP = (mediaListP.data?.items || []).find((item) => item.id === idP);
+      const shareP = new URL(itemP?.publicPlayerUrl || "http://x/", "http://x").searchParams.get("t") || "";
+      const visitP = await openPublicPlayer(anon28p, idP, shareP);
+      const startP = Date.now();
+      const pendingRes28 = await anon28p.request(
+        "GET",
+        `/api/public/player/${idP}/master.m3u8?t=${encodeURIComponent(visitP.play?.token || "")}`
+      );
+      const elapsedP = Date.now() - startP;
+      const textP = String(pendingRes28.data?.error || "");
+      const progressP = pendingRes28.data?.progress || {};
+      check(
+        Boolean(shareP) && visitP.res.status === 200 &&
+          pendingRes28.status === 422 &&
+          /application\/json/i.test(pendingRes28.headers.get("content-type") || "") &&
+          pendingRes28.data?.code === "URLS_PENDING" &&
+          /Préparation de la vidéo en cours/.test(textP) &&
+          /page\(s\) lue\(s\)/.test(textP) &&
+          /segment\(s\) restant\(s\)/.test(textP) &&
+          pendingRes28.headers.get("retry-after") === "2" &&
+          /no-store/i.test(pendingRes28.headers.get("cache-control") || "") &&
+          Number(progressP.pagesRead) >= 1 &&
+          Number(progressP.remainingSegments) >= 1 &&
+          Number(progressP.totalSegments) >= 1 &&
+          progressP.mediaRemaining === 1 &&
+          elapsedP >= 5500 && elapsedP < 8500,
+        `Pendant la couverture : 422 JSON URLS_PENDING avec progression (${progressP.pagesRead} page(s) lue(s), curseur ${progressP.cursor}, ${progressP.remainingSegments} restant(s), ${elapsedP} ms) au lieu d'un 503 muet`
+      );
+
+      const html28 = fs.readFileSync(path.join(ROOT, "public", "index.html"), "utf8");
+      const sweepUi28 = fs.readFileSync(path.join(ROOT, "public", "js", "sweep.js"), "utf8");
+      const appUi28 = fs.readFileSync(path.join(ROOT, "public", "js", "app.js"), "utf8");
+      const playerUi28 = fs.readFileSync(path.join(ROOT, "public", "js", "player.js"), "utf8");
+      const style28 = fs.readFileSync(path.join(ROOT, "public", "style.css"), "utf8");
+      const serverSrc28 = fs.readFileSync(path.join(ROOT, "server.js"), "utf8");
+      const tiktokSrc28 = fs.readFileSync(path.join(ROOT, "lib", "tiktok.js"), "utf8");
+      const configSrc28 = fs.readFileSync(path.join(ROOT, "lib", "config.js"), "utf8");
+      check(
+        /id="panel-logs"/.test(html28) &&
+          /id="sweepCard"/.test(html28) &&
+          /id="sweepStartBtn"/.test(html28) &&
+          /Scan manuel/.test(html28) &&
+          /src="\/js\/sweep\.js"/.test(html28) &&
+          /\/api\/tiktok\/sweep/.test(sweepUi28) &&
+          /TkSweep/.test(sweepUi28) &&
+          /TkSweep\?\.activate\(\)/.test(appUi28) &&
+          /\.sweep-card/.test(style28) &&
+          /\.sweep-badge/.test(style28),
+        "Dashboard admin : bouton « Scan manuel » et état du scan dans l'onglet Journaux (styles, sondage et arrêt quand l'onglet est quitté)"
+      );
+      check(
+        /app\.get\("\/api\/tiktok\/sweep"/.test(serverSrc28) &&
+          /app\.post\("\/api\/tiktok\/sweep"/.test(serverSrc28) &&
+          /startCatalogSweep\(\{ reason: "auto", getTargets: catalogSweepTargets \}\)/.test(serverSrc28) &&
+          /TIKTOK_CATALOG_SWEEP_AUTO/.test(configSrc28) &&
+          /sendPlaylistJsonError\(res, 422, message\.slice\(0, 480\), "URLS_PENDING"/.test(serverSrc28) &&
+          /function playlistProgressInfo/.test(serverSrc28) &&
+          !/sendPublicTextError\(res, 503, "Préparation/.test(serverSrc28) &&
+          /export function startCatalogSweep/.test(tiktokSrc28) &&
+          /export function getCatalogSweepState/.test(tiktokSrc28) &&
+          /CATALOG_SWEEP_PASS_PAUSE_MS = 800/.test(tiktokSrc28) &&
+          /URLS_PENDING/.test(playerUi28) &&
+          /PENDING_RETRY_DELAY_MS = 2500/.test(playerUi28),
+        "Scan catalogue : API admin, démarrage automatique, backoff, 422 URLS_PENDING avec progression et player qui réessaie en affichant l'avancement"
+      );
+    } finally {
+      await mockConfig({ tiktokListDelayMs: 0, tiktokListRateLimit: false }).catch(() => {});
+      await stopServer(server28a);
+      await stopServer(server28b);
+      await mockCall("/__mock/reset", { method: "POST", json: {} }).catch(() => {});
     }
   }
 
