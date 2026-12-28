@@ -29,6 +29,29 @@ function fail(message) {
   showOverlay(message, true);
 }
 
+// Extrait un message lisible d'un corps d'erreur du serveur : JSON { error }
+// (statut 422), texte court du serveur, ou rien si le proxy a remplacé le
+// corps par « error code: 502 ».
+function readableManifestError(text) {
+  const raw = String(text || "").trim();
+  if (!raw) return "";
+  if (raw.startsWith("{")) {
+    try {
+      const data = JSON.parse(raw);
+      const message =
+        typeof data?.error === "string"
+          ? data.error
+          : typeof data?.message === "string"
+            ? data.message
+            : "";
+      if (message.trim()) return message.trim().slice(0, 500);
+    } catch {
+      // Corps JSON illisible : on continue avec le texte brut.
+    }
+  }
+  return raw.length < 400 && !/^error code:\s*\d+\s*$/i.test(raw) ? raw : "";
+}
+
 function formatEta(seconds) {
   if (!Number.isFinite(seconds) || seconds < 0) return null;
   if (seconds < 60) return `${Math.round(seconds)} s`;
@@ -285,9 +308,9 @@ async function main() {
     const text = check.text;
     // Cloudflare et certains proxys remplacent le corps des réponses 5xx par
     // « error code: 502 » : ce n'est pas un message lisible, on préfère le
-    // message clair ci-dessous au lieu d'afficher ce corps brut.
-    const readable =
-      text && text.length < 400 && !/^error code:\s*\d+\s*$/i.test(text.trim()) ? text : "";
+    // message clair ci-dessous au lieu d'afficher ce corps brut. Les erreurs
+    // de playlist du serveur (422 JSON { error }) restent lisibles en entier.
+    const readable = readableManifestError(text);
     if (check.status === 401) {
       return fail(
         isPublic
@@ -319,6 +342,12 @@ async function main() {
       // côté serveur (préparation ou recherche des segments en cours).
       return fail(
         "La vidéo n'est pas encore prête sur le serveur (HTTP 503). Réessaie dans quelques instants."
+      );
+    }
+    if (check.status === 422) {
+      return fail(
+        readable ||
+          "Le serveur n'a pas pu préparer la vidéo (statut 422). Réessaie dans quelques instants."
       );
     }
     if (check.status === 502 || check.status === 504) {

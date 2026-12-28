@@ -150,6 +150,7 @@ import { getWorkerPackage, workerPackageInfo } from "./lib/worker-package.js";
 import {
   deleteImages,
   getLibrarySnapshot,
+  getUrlResolutionState,
   invalidateLibraryCache,
   listLibrary,
   listLibraryCached,
@@ -778,6 +779,19 @@ function sendPublicTextError(res, status, message) {
   res.type("text/plain").send(message);
 }
 
+// Erreur de playlist : statut 422 et JSON { error } en no-store. Un statut 4xx
+// n'est pas remplacé par le proxy/Cloudflare (contrairement aux 5xx dont le
+// corps devient « error code: 502 »), la raison exacte reste donc lisible par
+// le player et par curl.
+function sendPlaylistJsonError(res, status, message, code = "PLAYLIST_UNAVAILABLE") {
+  res.status(status);
+  res.setHeader("Cache-Control", "no-store, max-age=0");
+  res.setHeader("Pragma", "no-cache");
+  res.setHeader("X-Robots-Tag", "noindex, nofollow");
+  res.setHeader("Content-Type", "application/json; charset=utf-8");
+  res.end(JSON.stringify({ error: String(message || ""), code }));
+}
+
 // URL publiques stables d'un média (lecteur avec attente + page de suivi).
 // Le jeton est créé dès la création du job ; à défaut (ancien job), il est
 // créé ici à la demande. Aucune de ces URL n'expose le reste du site.
@@ -1392,6 +1406,24 @@ function missingSegmentIssue(job) {
     reason = "Aucune recherche TikTok effectuée.";
   }
   const text = `Lecture impossible : ${missing.length} segment(s) sur ${segments.length} sans image TikTok (ex. ${samples}${more}). ${reason} Vérifie TIKTOK_ORG_ID et TIKTOK_COOKIE.`;
+  return text.length > 390 ? `${text.slice(0, 387)}…` : text;
+}
+
+// Message court et précis quand les segments ont un web_uri mais que TikTok ne
+// fournit pas d'URL signée fraîche : délai global dépassé, recherche terminée
+// sans trouver les images, ou erreur réelle de l'API TikTok.
+function urlResolutionIssue(missingCount, totalCount, diag) {
+  let reason;
+  if (diag?.error) {
+    reason = `Recherche TikTok impossible (${String(diag.error).slice(0, 110)}).`;
+  } else if (diag?.timedOut) {
+    reason = `Recherche des URLs dans la bibliothèque TikTok arrêtée après ${Math.round(config.tiktokScanTimeoutMs / 1000)} s (${diag.scannedPages || 0} page(s) lue(s), ${diag.missing || missingCount} URL(s) manquante(s)).`;
+  } else if (diag?.at) {
+    reason = `Recherche dans la bibliothèque TikTok terminée sans trouver ces images (${diag.scannedPages || 0} page(s) lue(s)${diag.truncated ? ", limite de pagination atteinte" : ""}).`;
+  } else {
+    reason = "Aucune recherche TikTok n'a abouti.";
+  }
+  const text = `Segment indisponible : URLs TikTok introuvables ou expirées pour ${missingCount} segment(s) sur ${totalCount}. ${reason} Vérifie TIKTOK_COOKIE puis recharge la page.`;
   return text.length > 390 ? `${text.slice(0, 387)}…` : text;
 }
 
@@ -2630,7 +2662,10 @@ app.post("/api/contents/:id/repair-playlist", async (req, res) => {
     });
   } catch (err) {
     console.error(`[repair-playlist ${id}]`, err.message);
-    res.status(502).json({ error: `Playlist impossible à reconstruire : ${err.message}` });
+    res.status(422).json({
+      error: `Playlist impossible à reconstruire : ${err.message}`,
+      code: "PLAYLIST_REPAIR_FAILED",
+    });
   }
 });
 
@@ -3990,7 +4025,10 @@ app.get("/hls/:jobId/:file", async (req, res) => {
   try {
     await resolveJobSegments(job);
     const issue = missingSegmentIssue(job);
-    if (issue) return res.status(502).type("text/plain").end(issue);
+    if (issue) {
+      console.warn(`[hls ${jobId}] ${issue}`);
+      return sendPlaylistJsonError(res, 422, issue, "SEGMENTS_UNAVAILABLE");
+    }
     const localSegments = localSegmentSet(job.id);
     const remoteUris = job.segments
       .filter((segment) => !localSegments.has(segment.segment))
@@ -4016,8 +4054,8 @@ app.get("/hls/:jobId/:file", async (req, res) => {
     res.setHeader("Pragma", "no-cache");
     res.send(playlist);
   } catch (err) {
-    console.error(`[hls ${jobId}]`, err);
-    res.status(502).end(`Impossible de préparer la playlist : ${err.message}`);
+    console.error(`[hls ${jobId}] playlist indisponible :`, err.message);
+    sendPlaylistJsonError(res, 422, `Impossible de préparer la playlist : ${err.message}`);
   }
 });
 
@@ -4070,9 +4108,9 @@ app.get("/hls-direct/:jobId/master.m3u8", async (req, res) => {
     res.setHeader("Content-Type", "application/vnd.apple.mpegurl");
     res.setHeader("Cache-Control", "no-store");
     res.send(playlist);
-  } catch {
-    console.error(`[hls-direct ${jobId}] playlist indisponible`);
-    res.status(502).end("Impossible de préparer la playlist.");
+  } catch (err) {
+    console.error(`[hls-direct ${jobId}] playlist indisponible :`, err?.message || err);
+    sendPlaylistJsonError(res, 422, "Impossible de préparer la playlist.");
   }
 });
 
@@ -4255,6 +4293,17 @@ app.get("/api/public/player/:jobId/master.m3u8", async (req, res) => {
   if (entries.length === 0) {
     return sendPublicTextError(res, 404, "Vidéo introuvable ou retirée.");
   }
+  // La playlist stockée est lue et réparée AVANT la résolution des URLs
+  // TikTok : un master.m3u8 corrompu est réécrit même si TikTok échoue
+  // ensuite, et les deux causes d'erreur restent distinctes.
+  let storedPlaylist;
+  try {
+    ({ playlist: storedPlaylist } = await loadOrRepairStoredPlaylist(job, jobDir));
+  } catch (repairErr) {
+    const message = `Playlist du média illisible et impossible à reconstruire depuis les segments : ${repairErr.message}`;
+    console.error(`[public player ${jobId}] ${message}`);
+    return sendPlaylistJsonError(res, 422, message, "PLAYLIST_REPAIR_FAILED");
+  }
   // Le player hls.js abandonne au bout de 8 s : on répond toujours avant.
   // Si les URLs TikTok ne sont pas encore prêtes, le serveur répond 503
   // aussitôt (le scan continue en arrière-plan) au lieu de laisser la requête
@@ -4267,7 +4316,8 @@ app.get("/api/public/player/:jobId/master.m3u8", async (req, res) => {
   const issue = missingSegmentIssue(job);
   if (issue) {
     if (segmentLookupPending.has(job.id)) return sendPlaylistPreparing(res);
-    return sendPublicTextError(res, 502, issue);
+    console.warn(`[public player ${jobId}] ${issue}`);
+    return sendPlaylistJsonError(res, 422, issue, "SEGMENTS_UNAVAILABLE");
   }
 
   try {
@@ -4281,11 +4331,13 @@ app.get("/api/public/player/:jobId/master.m3u8", async (req, res) => {
         : { urls: new Map(), missing: [], resolving: false };
     if (resolution.missing.length > 0) {
       if (resolution.resolving) return sendPlaylistPreparing(res);
-      return sendPublicTextError(
-        res,
-        502,
-        `Segment indisponible : URLs TikTok introuvables ou expirées pour ${resolution.missing.length} segment(s) sur ${remoteUris.length}. Vérifie TIKTOK_COOKIE puis recharge la page.`
+      const message = urlResolutionIssue(
+        resolution.missing.length,
+        remoteUris.length,
+        getUrlResolutionState()
       );
+      console.warn(`[public player ${jobId}] ${message}`);
+      return sendPlaylistJsonError(res, 422, message, "URLS_UNAVAILABLE");
     }
     const urls = resolution.urls;
     const query = encodeURIComponent(token);
@@ -4297,19 +4349,12 @@ app.get("/api/public/player/:jobId/master.m3u8", async (req, res) => {
         continue;
       }
       const cdnUrl = urls.get(segment.webUri);
-      if (!cdnUrl) return sendPublicTextError(res, 502, "Segment indisponible.");
+      if (!cdnUrl) {
+        const message = `Segment indisponible : URL TikTok absente pour ${segment.segment}. Recharge la page.`;
+        console.warn(`[public player ${jobId}] ${message}`);
+        return sendPlaylistJsonError(res, 422, message, "URLS_UNAVAILABLE");
+      }
       segmentUrls[segment.segment] = cdnUrl;
-    }
-    let storedPlaylist;
-    try {
-      ({ playlist: storedPlaylist } = await loadOrRepairStoredPlaylist(job, jobDir));
-    } catch (repairErr) {
-      console.error(`[public player ${jobId}] playlist stockée invalide :`, repairErr.message);
-      return sendPublicTextError(
-        res,
-        502,
-        "Playlist du média illisible et reconstruction impossible depuis les segments. Vérifie que les segments sont toujours dans la bibliothèque TikTok puis recharge la page."
-      );
     }
     const playlist = rewritePlaylist(storedPlaylist, job, {
       keyUri: `/api/public/player/${jobId}/key?t=${query}`,
@@ -4321,7 +4366,12 @@ app.get("/api/public/player/:jobId/master.m3u8", async (req, res) => {
     res.send(playlist);
   } catch (err) {
     console.error(`[public player ${jobId}] playlist indisponible :`, err.message);
-    sendPublicTextError(res, 502, "Impossible de préparer la playlist.");
+    sendPlaylistJsonError(
+      res,
+      422,
+      `Impossible de préparer la playlist : ${err.message}`,
+      "PLAYLIST_UNAVAILABLE"
+    );
   }
 });
 

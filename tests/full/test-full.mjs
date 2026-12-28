@@ -10086,13 +10086,16 @@ console.log(JSON.stringify({
       );
 
       const playlistD16 = await admin16.request("GET", `/hls/${idD}/master.m3u8`);
+      const playlistD16Error = String(playlistD16.data?.error || "");
       check(
-        playlistD16.status === 502 &&
-          /1 segment\(s\) sur 1 sans image TikTok/.test(String(playlistD16.data)) &&
-          /seg_00000/.test(String(playlistD16.data)) &&
-          /sans lien web_uri exploitable/.test(String(playlistD16.data)) &&
-          String(playlistD16.data).length < 400,
-        "Lecture D : message précis (segment concerné, nombre, raison image sans lien), moins de 400 caractères"
+        playlistD16.status === 422 &&
+          /application\/json/i.test(playlistD16.headers.get("content-type") || "") &&
+          playlistD16.data?.code === "SEGMENTS_UNAVAILABLE" &&
+          /1 segment\(s\) sur 1 sans image TikTok/.test(playlistD16Error) &&
+          /seg_00000/.test(playlistD16Error) &&
+          /sans lien web_uri exploitable/.test(playlistD16Error) &&
+          playlistD16Error.length < 400,
+        "Lecture D : erreur 422 JSON précise (segment concerné, nombre, raison image sans lien), moins de 400 caractères"
       );
 
       const playlistE16 = await admin16.request("GET", `/hls/${idE}/master.m3u8`);
@@ -10979,13 +10982,15 @@ console.log("PROBE_JSON=" + JSON.stringify(out));`
         `/api/public/player/${stuckMedia20.id}/master.m3u8?t=${encodeURIComponent(visit20.play?.token || "")}`
       );
       const elapsedFirst20 = Date.now() - startedFirst20;
-      const text20 = String(playlist20.data || "");
+      const text20 = String(playlist20.data?.error || "");
       check(
-        playlist20.status === 502 &&
+        playlist20.status === 422 &&
+          /application\/json/i.test(playlist20.headers.get("content-type") || "") &&
+          playlist20.data?.code === "SEGMENTS_UNAVAILABLE" &&
           /Recherche dans la bibliothèque TikTok arrêtée/.test(text20) &&
           /sans image TikTok/.test(text20) &&
           elapsedFirst20 < 4000,
-        `Serveur 20 : recherche TikTok bornée (502 clair en ${elapsedFirst20} ms, pas de 503 en boucle)`
+        `Serveur 20 : recherche TikTok bornée (422 JSON clair en ${elapsedFirst20} ms, pas de 503 en boucle)`
       );
       await mockConfig({ tiktokListDelayMs: 0 });
       // Le serveur lit la bibliothèque en arrière-plan au démarrage : attendre
@@ -11010,11 +11015,11 @@ console.log("PROBE_JSON=" + JSON.stringify(out));`
       const elapsedSecond20 = Date.now() - startedSecond20;
       const hitsAfterSecond20 = (await mockState()).hits.materialList;
       check(
-        again20.status === 502 &&
-          /Recherche dans la bibliothèque TikTok arrêtée/.test(String(again20.data || "")) &&
+        again20.status === 422 &&
+          /Recherche dans la bibliothèque TikTok arrêtée/.test(String(again20.data?.error || "")) &&
           elapsedSecond20 < 1500 &&
           hitsAfterSecond20 === hitsBeforeSecond20,
-        "Serveur 20 : aucun nouveau scan TikTok pendant le délai de reprise (502 immédiat)"
+        "Serveur 20 : aucun nouveau scan TikTok pendant le délai de reprise (422 immédiat)"
       );
       const serverLogs20 = (server20.logs || []).join("");
       check(
@@ -11034,7 +11039,7 @@ console.log("PROBE_JSON=" + JSON.stringify(out));`
           path.join(ROOT, "tests/full/hook.mjs"),
           "--input-type=module",
           "-e",
-          `const tk = await import(${JSON.stringify(tiktokModuleUrl20)});\nconst out = {};\nconst t0 = Date.now();\nconst first = await tk.resolveImageUrlsBounded(["missing-uri-20a", "missing-uri-20b"], { waitMs: 5000 });\nout.firstMs = Date.now() - t0;\nout.firstMissing = first.missing.length;\nout.firstResolving = first.resolving;\nconst t1 = Date.now();\nconst second = await tk.resolveImageUrlsBounded(["missing-uri-20a", "missing-uri-20b"], { waitMs: 5000 });\nout.secondMs = Date.now() - t1;\nout.secondMissing = second.missing.length;\nout.secondResolving = second.resolving;\nlet threw = false;\ntry { await tk.resolveImageUrls(["missing-uri-20a", "missing-uri-20b"], { timeoutMs: 1000 }); } catch (err) { threw = /URLs TikTok introuvables/.test(err.message); }\nout.threw = threw;\nconsole.log("PROBE_JSON=" + JSON.stringify(out));`,
+          `const tk = await import(${JSON.stringify(tiktokModuleUrl20)});\nconst out = {};\nconst t0 = Date.now();\nconst first = await tk.resolveImageUrlsBounded(["missing-uri-20a", "missing-uri-20b"], { waitMs: 5000 });\nout.firstMs = Date.now() - t0;\nout.firstMissing = first.missing.length;\nout.firstResolving = first.resolving;\nconst t1 = Date.now();\nconst second = await tk.resolveImageUrlsBounded(["missing-uri-20a", "missing-uri-20b"], { waitMs: 5000 });\nout.secondMs = Date.now() - t1;\nout.secondMissing = second.missing.length;\nout.secondResolving = second.resolving;\nout.stateTimedOut = tk.getUrlResolutionState().timedOut === true;\nlet threw = false;\ntry { await tk.resolveImageUrls(["missing-uri-20a", "missing-uri-20b"], { timeoutMs: 1000 }); } catch (err) { threw = /URLs TikTok introuvables/.test(err.message); }\nout.threw = threw;\nconsole.log("PROBE_JSON=" + JSON.stringify(out));`,
         ],
         {
           cwd: ROOT,
@@ -11062,6 +11067,7 @@ console.log("PROBE_JSON=" + JSON.stringify(out));`
           urlOut20.firstMs < 3000 &&
           urlOut20.secondMissing === 2 && urlOut20.secondResolving === false &&
           urlOut20.secondMs < 500 &&
+          urlOut20.stateTimedOut === true &&
           urlOut20.threw === true &&
           !/Unhandled|ERR_UNHANDLED/i.test(urlProbe20.output || ""),
         "Module TikTok : résolution d'URLs bornée dans le temps, échec mémorisé et nouvel essai différé"
@@ -11079,9 +11085,11 @@ console.log("PROBE_JSON=" + JSON.stringify(out));`
           /TIKTOK_SCAN_TIMEOUT_MS/.test(configSrc20) &&
           /SEGMENT_LOOKUP_FAILED_COOLDOWN_MS = 60_000/.test(serverSrc20) &&
           /previousLookup\?\.at/.test(serverSrc20) &&
+          /sendPlaylistJsonError\(res, 422/.test(serverSrc20) &&
+          /getUrlResolutionState/.test(tiktokLib20) &&
           /pas encore prête sur le serveur \(HTTP 503\)/.test(playerUi20) &&
           /Le serveur n'a pas pu préparer la vidéo \(HTTP \$\{check\.status\}\)/.test(playerUi20),
-        "Lecture : scans TikTok bornés dans le temps, délais de reprise, 502 clair et message 503 lisible dans le player"
+        "Lecture : scans TikTok bornés dans le temps, délais de reprise, 422 JSON clair et message 503 lisible dans le player"
       );
     } finally {
       await mockConfig({ tiktokListDelayMs: 0 }).catch(() => {});
@@ -11392,14 +11400,21 @@ console.log("PROBE_JSON=" + JSON.stringify(out));`
         "GET",
         `/api/public/player/${idZ2}/master.m3u8?t=${encodeURIComponent(playZ2.token || "")}`
       );
-      const pubTextZ2 = String(pubZ2.data || "");
+      const pubTextZ2 = String(pubZ2.data?.error || "");
+      const playlistFileZ2 = path.join(DIR23, "outputs", idZ2, "master.m3u8");
+      const storedZ2 = fs.readFileSync(playlistFileZ2, "utf8");
       check(
         visitZ2.res.status === 200 && Boolean(playZ2.token) &&
-          pubZ2.status === 502 &&
+          pubZ2.status === 422 &&
+          /application\/json/i.test(pubZ2.headers.get("content-type") || "") &&
+          pubZ2.data?.code === "URLS_UNAVAILABLE" &&
           /Segment indisponible|URLs TikTok introuvables|recherche/i.test(pubTextZ2) &&
+          /Recherche des URLs dans la bibliothèque TikTok arrêtée après|Recherche dans la bibliothèque TikTok terminée sans trouver ces images/.test(pubTextZ2) &&
           !pubTextZ2.startsWith("#EXTM3U") && !pubTextZ2.includes("error code: 502") &&
-          /no-store/i.test(pubZ2.headers.get("cache-control") || ""),
-        "TikTok indisponible : erreur 502 claire et sans cache, jamais le corps d'erreur servi comme playlist"
+          /no-store/i.test(pubZ2.headers.get("cache-control") || "") &&
+          storedZ2.startsWith("#EXTM3U\n") &&
+          !storedZ2.includes("error code: 502"),
+        "TikTok indisponible : erreur 422 JSON claire et sans cache, playlist stockée réparée, jamais le corps d'erreur servi comme playlist"
       );
 
       // Contrôles statiques : validation avant écriture et réparation sur toutes les routes.
@@ -11416,22 +11431,31 @@ console.log("PROBE_JSON=" + JSON.stringify(out));`
           /loadOrRepairStoredPlaylist\(\s*job,\s*path\.join\(config\.outputsDir, jobId\)\s*\)/.test(serverSrc23) &&
           /loadOrRepairStoredPlaylist\(job, path\.dirname\(playlistPath\)\)/.test(serverSrc23) &&
           /ensureJobPlaylist\(jobDir, playlistPath/.test(pipelineSrc23) &&
-          /validateWorkerPlaylist\(masterData\.toString\("utf8"\)/.test(archiveSrc23),
-        "Playlist : contenu validé avant écriture (worker, archive, pipeline) et réparé avant service sur toutes les routes"
+          /validateWorkerPlaylist\(masterData\.toString\("utf8"\)/.test(archiveSrc23) &&
+          /function sendPlaylistJsonError/.test(serverSrc23) &&
+          /sendPlaylistJsonError\(res, 422, issue, "SEGMENTS_UNAVAILABLE"\)/.test(serverSrc23) &&
+          /sendPlaylistJsonError\(res, 422, message, "URLS_UNAVAILABLE"\)/.test(serverSrc23) &&
+          /function urlResolutionIssue/.test(serverSrc23) &&
+          /getUrlResolutionState\(\)/.test(serverSrc23),
+        "Playlist : contenu validé avant écriture (worker, archive, pipeline), réparé avant service, erreurs en 422 JSON no-store"
       );
       const playerSrc23 = fs.readFileSync(path.join(ROOT, "public", "js", "player.js"), "utf8");
       check(
         /const readable =/.test(playerSrc23) &&
+          /function readableManifestError/.test(playerSrc23) &&
+          /JSON\.parse\(raw\)/.test(playerSrc23) &&
+          /check\.status === 422/.test(playerSrc23) &&
           /\^error code:\\s\*\\d\+\\s\*\$/.test(playerSrc23) &&
           /Le serveur n'a pas pu préparer la vidéo \(HTTP \$\{check\.status\}\)/.test(playerSrc23),
-        "Player : le corps d'erreur brut de Cloudflare (« error code: 502 ») n'est plus affiché, le message HTTP clair est utilisé"
+        "Player : le corps d'erreur brut de Cloudflare (« error code: 502 ») n'est plus affiché, le message clair du serveur (422 JSON) est utilisé"
       );
       const logs23 = (server23.logs || []).join("");
       check(
         !/Unhandled|ERR_UNHANDLED/i.test(logs23) &&
           /playlist stockée absente ou invalide : reconstruite/.test(logs23) &&
+          /\[public player /.test(logs23) &&
           !logs23.includes(tokenZ) && !logs23.includes(tokenZ2),
-        "Réparation : journal clair, aucune erreur non gérée, jetons stables absents des journaux"
+        "Réparation : journal clair (ligne [public player …] avec la raison exacte), aucune erreur non gérée, jetons stables absents des journaux"
       );
     } finally {
       await stopServer(server23);
