@@ -12963,6 +12963,110 @@ console.log("PROBE_JSON=" + JSON.stringify(out));`,
         `Après redémarrage : curseur épuisé relu du disque (page ${out28er?.loadedCursor}), Scan manuel « terminé — couverture complète » sans aucune requête TikTok (${out28er?.hits} appel(s))`
       );
 
+      // B4) Retour réel après déploiement : serveur redémarré avec le curseur
+      // persistant à la page 201 et scan manuel neuf (pagesRead = 0). Un 10009
+      // dès la page 201 doit compter comme page refusée même sans page lue dans
+      // cette session : 3 passages, puis fin de couverture.
+      const dir28f = path.join(DIR28, "end-fresh");
+      fs.mkdirSync(path.join(dir28f, "data"), { recursive: true });
+      const cursorFile28f = path.join(dir28f, "data", "scan-cursors.json");
+      fs.writeFileSync(
+        cursorFile28f,
+        JSON.stringify({
+          version: 1,
+          savedAt: Date.now(),
+          cursors: {
+            __library_sweep__: { nextPage: 201, exhaustedAt: 0, updatedAt: Date.now() },
+          },
+        }),
+        { mode: 0o600 }
+      );
+      await mockCall("/__mock/reset", { method: "POST", json: {} });
+      await mockCall("/__mock/seed-images", {
+        method: "POST",
+        json: {
+          images: Array.from({ length: 10000 }, (_, i) => ({
+            webUri: "fresh28_" + i,
+            name: "fresh28-" + i,
+          })),
+        },
+      });
+      await mockConfig({
+        tiktokListDelayMs: 0,
+        tiktokListRateLimit: true,
+        tiktokListRateLimitFromPage: 201,
+      });
+      const freshEnd28 = await runCommand(
+        process.execPath,
+        [
+          "--import",
+          path.join(ROOT, "tests/full/hook.mjs"),
+          "--input-type=module",
+          "-e",
+          `${probePrelude28}const provider = () => [{ id: "4b83b8cc-eed8-4d95-a67e-b9dcb82589c8", label: "Kirikou", uris: ["fresh28_missing_a", "fresh28_missing_b"] }];
+out.loadedCursor = tk.getCatalogSweepState().cursor;
+out.initialPages = tk.getCatalogSweepState().pagesRead;
+const st0 = tk.startCatalogSweep({ reason: "manual", getTargets: provider });
+out.started = st0.running === true && st0.pagesRead === 0;
+const fin = await waitDone(8000);
+out.done = fin.done === true && fin.running === false;
+out.complete = fin.libraryComplete === true;
+out.refusedPage = fin.endRefusedPage;
+out.remaining = fin.remainingSegments;
+out.passes = fin.passes;
+out.pagesRead = fin.pagesRead;
+out.pausedAfter = fin.paused === false;
+const st1 = await get("/__mock/state");
+const pages = st1.hits.materialListPages.slice();
+out.firstPage = pages[0] || 0;
+out.page201Count = pages.filter((p) => p === 201).length;
+out.maxPage = Math.max(...pages);
+const before = st1.hits.materialList;
+const again = tk.startCatalogSweep({ reason: "manual", getTargets: provider });
+out.againDone = again.done === true && again.running === false && again.libraryComplete === true;
+out.againRefused = again.endRefusedPage;
+out.againNoHit = (await get("/__mock/state")).hits.materialList === before;
+console.log("PROBE_JSON=" + JSON.stringify(out));
+process.exit(0);`,
+        ],
+        env28(dir28f, {
+          TIKTOK_SCAN_RATE_LIMIT_MS: "100",
+          TIKTOK_CATALOG_SWEEP_PAUSE_MS: "150",
+          TIKTOK_CATALOG_SWEEP_STALL_LIMIT: "3",
+        })
+      );
+      const out28f = json28(freshEnd28);
+      const logs28f = freshEnd28.output || "";
+      let disk28f = {};
+      try {
+        disk28f =
+          JSON.parse(fs.readFileSync(cursorFile28f, "utf8")).cursors?.__library_sweep__ || {};
+      } catch {
+        disk28f = {};
+      }
+      check(
+        freshEnd28.status === 0 && out28f &&
+          out28f.loadedCursor === 201 && out28f.initialPages === 0 &&
+          out28f.started === true && out28f.done === true && out28f.complete === true &&
+          out28f.refusedPage === 201 && out28f.remaining === 2 &&
+          out28f.passes === 3 && out28f.pagesRead === 200 &&
+          out28f.pausedAfter === true && out28f.firstPage === 201 &&
+          out28f.page201Count === 3 && out28f.maxPage === 201 &&
+          out28f.againDone === true && out28f.againRefused === 201 &&
+          out28f.againNoHit === true &&
+          disk28f.nextPage === 201 && Number(disk28f.exhaustedAt) > 0,
+        `Scan neuf (pagesRead = 0) avec curseur persistant à 201 : page 201 refusée 3 fois puis fin de couverture (${out28f?.passes} passages, ${out28f?.pagesRead} pages couvertes, curseur épuisé sur disque, aucune pause résiduelle)`
+      );
+      check(
+        /page 201 refusée par TikTok \(code 10009\) : fin de bibliothèque atteinte \(pages 1\.\.200 lues, 200 page\(s\) lue\(s\), 3 passage\(s\)\)/.test(logs28f) &&
+          /4b83b8cc : 0 image\(s\) nommée\(s\) vue\(s\) sur les 200 page\(s\) lues \(2 segment\(s\), 2 introuvable\(s\)\)/.test(logs28f) &&
+          /page 201 refusée, essai 1\/3/.test(logs28f) &&
+          /page 201 refusée, essai 2\/3/.test(logs28f) &&
+          !/essai 3\/3/.test(logs28f) &&
+          /scan manuel du catalogue : couverture déjà complète/.test(logs28f),
+        "Retour réel : journal clair page 201 refusée (fin de bibliothèque atteinte, 200 pages couvertes), essais 1/3 et 2/3 puis arrêt, Scan manuel ensuite « couverture déjà complète »"
+      );
+
       // C) Serveur : aucun scan au démarrage, API admin, Scan manuel (reprise au
       // curseur), Repartir de zéro, et 422 explicite après couverture.
       const DIR28S = path.join(DIR28, "server");
