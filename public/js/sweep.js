@@ -63,7 +63,7 @@
     if (payload.done) {
       if (payload.libraryComplete) {
         return payload.remainingSegments > 0
-          ? { label: "Couverture complète", cls: "is-done" }
+          ? { label: "Terminé — couverture complète", cls: "is-done" }
           : { label: "Terminé", cls: "is-done" };
       }
       if (payload.lastError) return { label: "Arrêté (erreur)", cls: "is-error" };
@@ -135,8 +135,14 @@
 
     if (startBtn) {
       const running = Boolean(payload.running);
-      startBtn.disabled = running || state.busy;
-      startBtn.textContent = running ? "Scan en cours…" : "Scan manuel";
+      const complete =
+        !running && Boolean(payload.done) && Boolean(payload.libraryComplete);
+      startBtn.disabled = running || complete || state.busy;
+      startBtn.textContent = running
+        ? "Scan en cours…"
+        : complete
+          ? "Terminé — couverture complète"
+          : "Scan manuel";
       if (restartBtn) restartBtn.disabled = running || state.busy;
     }
   }
@@ -185,7 +191,10 @@
       showError(`Lancement du scan impossible : ${err.message || "erreur inconnue"}`);
     } finally {
       state.busy = false;
-      if (startBtn) startBtn.disabled = Boolean(state.last?.running);
+      const busyNow =
+        Boolean(state.last?.running) ||
+        (!state.last?.running && Boolean(state.last?.done) && Boolean(state.last?.libraryComplete));
+      if (startBtn) startBtn.disabled = busyNow;
       if (restartBtn) restartBtn.disabled = Boolean(state.last?.running);
     }
   }

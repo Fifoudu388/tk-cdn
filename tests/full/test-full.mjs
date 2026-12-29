@@ -12852,6 +12852,117 @@ console.log("PROBE_JSON=" + JSON.stringify(out));`,
         "10009 en cours de balayage : après la pause, reprise au curseur page 7 (page 1 lue une seule fois) puis passages de 6 pages 7..12 et 13..18"
       );
 
+      // B3) Fin de bibliothèque : 10009 sur la première page d'un passage alors
+      // que le curseur a déjà avancé (pages 1..6 lues, page 7 refusée comme la
+      // page 201 réelle). Après 3 essais sans progresser, le scan conclut
+      // « fin de bibliothèque atteinte » et s'arrête proprement ; un nouveau
+      // Scan manuel reste « terminé, couverture complète » sans nouvelle requête.
+      const dir28e = path.join(DIR28, "end");
+      fs.mkdirSync(dir28e, { recursive: true });
+      await mockConfig({ tiktokListDelayMs: 0, tiktokListRateLimit: false, tiktokListRateLimitFromPage: 0 }).catch(() => {});
+      const endProbe28 = await runCommand(
+        process.execPath,
+        [
+          "--import",
+          path.join(ROOT, "tests/full/hook.mjs"),
+          "--input-type=module",
+          "-e",
+          `${probePrelude28}await post("/__mock/reset", {});
+await post("/__mock/seed-images", { images: Array.from({ length: 300 }, (_, i) => ({ webUri: "end28_" + i, name: "end28-" + i })) });
+await post("/__mock/config", { tiktokListDelayMs: 0, tiktokListRateLimit: false, tiktokListRateLimitFromPage: 0 });
+const provider = () => [{ id: "4b83b8cc-eed8-4d95-a67e-b9dcb82589c8", label: "Kirikou", uris: ["end28_missing_a", "end28_missing_b"] }];
+const st0 = tk.startCatalogSweep({ reason: "manual", getTargets: provider });
+out.started = st0.running === true;
+let t0 = Date.now();
+while (Date.now() - t0 < 3000) {
+  const st = tk.getCatalogSweepState();
+  if (st.passes >= 1 && st.cursor >= 7) break;
+  await sleep(5);
+}
+out.afterFirstPass = tk.getCatalogSweepState().cursor;
+out.afterFirstPages = tk.getCatalogSweepState().pagesRead;
+await post("/__mock/config", { tiktokListRateLimit: true, tiktokListRateLimitFromPage: 7 });
+const fin = await waitDone(8000);
+out.done = fin.done === true && fin.running === false;
+out.complete = fin.libraryComplete === true;
+out.refusedPage = fin.endRefusedPage;
+out.remaining = fin.remainingSegments;
+out.passes = fin.passes;
+out.pagesRead = fin.pagesRead;
+out.pausedAfter = fin.paused === false;
+const st1 = await get("/__mock/state");
+const pages = st1.hits.materialListPages.slice();
+out.page7Count = pages.filter((p) => p === 7).length;
+out.maxPage = Math.max(...pages);
+const before = st1.hits.materialList;
+const again = tk.startCatalogSweep({ reason: "manual", getTargets: provider });
+out.againDone = again.done === true && again.running === false && again.libraryComplete === true;
+out.againCursor = again.cursor;
+out.againNoHit = (await get("/__mock/state")).hits.materialList === before;
+console.log("PROBE_JSON=" + JSON.stringify(out));
+process.exit(0);`,
+        ],
+        env28(dir28e, {
+          TIKTOK_SCAN_RATE_LIMIT_MS: "100",
+          TIKTOK_CATALOG_SWEEP_PAUSE_MS: "400",
+          TIKTOK_CATALOG_SWEEP_STALL_LIMIT: "3",
+        })
+      );
+      const out28e = json28(endProbe28);
+      const logs28e = endProbe28.output || "";
+      check(
+        endProbe28.status === 0 && out28e &&
+          out28e.started === true && out28e.afterFirstPass === 7 && out28e.afterFirstPages === 6 &&
+          out28e.done === true && out28e.complete === true && out28e.refusedPage === 7 &&
+          out28e.remaining === 2 && out28e.passes === 4 && out28e.pagesRead === 6 &&
+          out28e.pausedAfter === true && out28e.page7Count === 3 && out28e.maxPage === 7 &&
+          out28e.againDone === true && out28e.againCursor === 7 && out28e.againNoHit === true,
+        `Fin de bibliothèque sur 10009 répété : page 7 refusée 3 fois puis scan terminé (couverture complète, aucune pause résiduelle, 2 segments introuvables), nouveau Scan manuel sans nouvelle requête`
+      );
+      check(
+        /page 7 refusée par TikTok \(code 10009\) : fin de bibliothèque atteinte/.test(logs28e) &&
+          /4b83b8cc : 0 image\(s\) nommée\(s\) vue\(s\) sur les 6 page\(s\) lues/.test(logs28e) &&
+          /ces images ne sont plus dans la bibliothèque TikTok/.test(logs28e) &&
+          /page 7 refusée, essai 1\/3/.test(logs28e) &&
+          /page 7 refusée, essai 2\/3/.test(logs28e) &&
+          !/essai 3\/3/.test(logs28e) &&
+          /scan manuel du catalogue : couverture déjà complète/.test(logs28e),
+        "Fin de bibliothèque : journal clair (page 7 refusée, fin de bibliothèque atteinte, images nommées sur les 6 pages lues, disparues de TikTok), 2 pauses puis arrêt, Scan manuel ensuite « couverture déjà complète »"
+      );
+      // Après un redémarrage, le curseur épuisé relu du disque suffit : le Scan
+      // manuel reste « terminé — couverture complète » sans redemander la page
+      // refusée ni relancer de pauses 10009.
+      await mockCall("/__mock/reset", { method: "POST", json: {} });
+      const endAfterRestart28 = await runCommand(
+        process.execPath,
+        [
+          "--import",
+          path.join(ROOT, "tests/full/hook.mjs"),
+          "--input-type=module",
+          "-e",
+          `${probePrelude28}const provider = () => [{ id: "4b83b8cc-eed8-4d95-a67e-b9dcb82589c8", uris: ["end28_missing_a", "end28_missing_b"] }];
+out.loadedCursor = tk.getCatalogSweepState().cursor;
+const started = tk.startCatalogSweep({ reason: "manual", getTargets: provider });
+out.running = started.running === true;
+out.done = started.done === true && started.libraryComplete === true;
+out.refused = started.endRefusedPage;
+out.cursor = started.cursor;
+await sleep(150);
+const st = await get("/__mock/state");
+out.hits = st.hits.materialList;
+console.log("PROBE_JSON=" + JSON.stringify(out));`,
+        ],
+        env28(dir28e, { TIKTOK_SCAN_RATE_LIMIT_MS: "100" })
+      );
+      const out28er = json28(endAfterRestart28);
+      check(
+        endAfterRestart28.status === 0 && out28er &&
+          out28er.loadedCursor === 7 && out28er.running === false &&
+          out28er.done === true && out28er.refused === 7 && out28er.cursor === 7 &&
+          out28er.hits === 0,
+        `Après redémarrage : curseur épuisé relu du disque (page ${out28er?.loadedCursor}), Scan manuel « terminé — couverture complète » sans aucune requête TikTok (${out28er?.hits} appel(s))`
+      );
+
       // C) Serveur : aucun scan au démarrage, API admin, Scan manuel (reprise au
       // curseur), Repartir de zéro, et 422 explicite après couverture.
       const DIR28S = path.join(DIR28, "server");
@@ -13086,6 +13197,7 @@ console.log("PROBE_JSON=" + JSON.stringify(out));`,
           !/TIKTOK_CATALOG_SWEEP_AUTO/.test(configSrc28) &&
           /tiktokCatalogSweepPages: intEnv\("TIKTOK_CATALOG_SWEEP_PAGES", 6, 1, 50\)/.test(configSrc28) &&
           /tiktokCatalogSweepPauseMs: intEnv\("TIKTOK_CATALOG_SWEEP_PAUSE_MS", 8000, 0, 300_000\)/.test(configSrc28) &&
+          /tiktokCatalogSweepStallLimit: intEnv\("TIKTOK_CATALOG_SWEEP_STALL_LIMIT", 3, 1, 10\)/.test(configSrc28) &&
           /tiktokScanPageDelayMs: intEnv\("TIKTOK_SCAN_PAGE_DELAY_MS", 600, 0, 5000\)/.test(configSrc28) &&
           /sendPlaylistJsonError\(res, 422, message\.slice\(0, 480\), "URLS_PENDING"/.test(serverSrc28) &&
           /function playlistProgressInfo/.test(serverSrc28) &&
@@ -13096,6 +13208,8 @@ console.log("PROBE_JSON=" + JSON.stringify(out));`,
           /SCAN_CURSORS_FILE/.test(tiktokSrc28) &&
           /saveScanCursorsToDisk/.test(tiktokSrc28) &&
           /!cappedByMaxPages/.test(tiktokSrc28) &&
+          /fin de bibliothèque atteinte/.test(tiktokSrc28) &&
+          /endRefusedPage/.test(tiktokSrc28) &&
           /URLS_PENDING/.test(playerUi28) &&
           /PENDING_RETRY_DELAY_MS = 2500/.test(playerUi28),
         "Scan catalogue : API admin, aucun scan au démarrage, nécessité, curseur persistant, passages de 6 pages, backoff, 422 URLS_PENDING avec progression et player qui réessaie en affichant l'avancement"
@@ -13186,7 +13300,12 @@ console.log("PROBE_JSON=" + JSON.stringify(out));`,
       },
     });
     createUserInDir(DIR23, BOB_USER, BOB_PASS);
-    const server23 = await startServer(DIR23, 3331, { TIKTOK_SCAN_TIMEOUT_MS: "800" });
+    const server23 = await startServer(DIR23, 3331, {
+      TIKTOK_SCAN_TIMEOUT_MS: "800",
+      // Le test 10009 placé avant les autres laisse une pause courte qui expire
+      // avant les lectures suivantes (pas de limite résiduelle de 60 s).
+      TIKTOK_SCAN_RATE_LIMIT_MS: "600",
+    });
     try {
       const admin23 = makeClient(server23.base);
       eq((await admin23.login(ADMIN_USER, ADMIN_PASS)).status, 200, "Connexion admin sur le serveur 23 (playlist corrompue)");
@@ -13292,6 +13411,58 @@ console.log("PROBE_JSON=" + JSON.stringify(out));`,
         "Lien direct admin : playlist corrompue remplacée par un manifeste valide pointant sur tk-cdn"
       );
 
+      // Limite TikTok 10009 : 422 clair avec durée d'attente, jamais de faux manifeste, journal diagnostic.
+      await mockCall("/__mock/reset", { method: "POST", json: {} });
+      await mockConfig({ tiktokListRateLimit: true, tiktokListDelayMs: 0 });
+      const rateStartZ5 = Date.now();
+      const visitZ5 = await openPublicPlayer(anon23, idZ5, stableTokenZ5);
+      const playZ5 = visitZ5.play || {};
+      const pubZ5 = await anon23.request(
+        "GET",
+        `/api/public/player/${idZ5}/master.m3u8?t=${encodeURIComponent(playZ5.token || "")}`
+      );
+      const rateMsZ5 = Date.now() - rateStartZ5;
+      const pubTextZ5 = String(pubZ5.data?.error || "");
+      const playlistFileZ5 = path.join(DIR23, "outputs", idZ5, "master.m3u8");
+      check(
+        visitZ5.res.status === 200 && Boolean(playZ5.token) &&
+          pubZ5.status === 422 &&
+          /application\/json/i.test(pubZ5.headers.get("content-type") || "") &&
+          pubZ5.data?.code === "URLS_UNAVAILABLE" &&
+          /TikTok limite temporairement la lecture de la bibliothèque \(code 10009\)\. Nouvel essai dans \d+ s\./.test(pubTextZ5) &&
+          !pubTextZ5.startsWith("#EXTM3U") && !pubTextZ5.includes("error code: 502") &&
+          /no-store/i.test(pubZ5.headers.get("cache-control") || "") &&
+          fs.readFileSync(playlistFileZ5, "utf8").startsWith("#EXTM3U\n") &&
+          !fs.readFileSync(playlistFileZ5, "utf8").includes("error code: 502"),
+        `Lecture publique sous code 10009 : 422 JSON clair avec durée d'attente (${rateMsZ5} ms), sans cache, playlist stockée réparée, jamais le corps d'erreur servi`
+      );
+      const logsRateZ5 = await admin23.request("GET", "/api/logs");
+      const rateLogsZ5 = Array.isArray(logsRateZ5.data?.logs) ? logsRateZ5.data.logs : [];
+      check(
+        logsRateZ5.status === 200 &&
+          rateLogsZ5.some((entry) => /\[tiktok\] limite de lecture TikTok \(code 10009\) : pause de \d+ s/.test(entry.text)) &&
+          rateLogsZ5.some((entry) => /\[tiktok\] diagnostic scan URLs :/.test(entry.text)) &&
+          rateLogsZ5.some((entry) => /page 1 non lue/.test(entry.text)) &&
+          rateLogsZ5.some((entry) => /hors fenêtre \d+/.test(entry.text)),
+        "Journal du Dashboard : la limitation 10009, la pause et le diagnostic de scan sont visibles dans l'onglet Journaux"
+      );
+      await mockConfig({ tiktokListRateLimit: false }).catch(() => {});
+      // Laisse expirer la pause 10009 (600 ms) avant les lectures suivantes.
+      await sleep(750);
+      // Remise en place de la bibliothèque de départ pour les tests suivants.
+      await mockCall("/__mock/reset", { method: "POST", json: {} });
+      await mockConfig({ tiktokListRateLimit: false, tiktokListDelayMs: 0 });
+      await mockCall("/__mock/seed-images", {
+        method: "POST",
+        json: {
+          images: [
+            { name: `${idZ}-seg_00000`, webUri: "uriZ0", fileId: "930000" },
+            { name: `${idZ}-seg_00001`, webUri: "uriZ1", fileId: "930001" },
+            { name: `${idZ}-seg_00002`, webUri: "uriZ2", fileId: "930002" },
+          ],
+        },
+      });
+
       // TikTok indisponible : erreur claire, non cachée, jamais de faux manifeste.
       const visitZ2 = await openPublicPlayer(anon23, idZ2, stableTokenZ2);
       const playZ2 = visitZ2.play || {};
@@ -13371,41 +13542,6 @@ console.log("PROBE_JSON=" + JSON.stringify(out));`,
         "URLs partielles (2 images sur 3) : 422 JSON clair « pour 1 segment(s) sur 3 », 2 correspondances, aucun manifeste partiel servi, playlist stockée réparée"
       );
 
-      // Limite TikTok 10009 : 422 clair avec durée d'attente, jamais de faux manifeste, journal diagnostic.
-      await mockCall("/__mock/reset", { method: "POST", json: {} });
-      await mockConfig({ tiktokListRateLimit: true, tiktokListDelayMs: 0 });
-      const rateStartZ5 = Date.now();
-      const visitZ5 = await openPublicPlayer(anon23, idZ5, stableTokenZ5);
-      const playZ5 = visitZ5.play || {};
-      const pubZ5 = await anon23.request(
-        "GET",
-        `/api/public/player/${idZ5}/master.m3u8?t=${encodeURIComponent(playZ5.token || "")}`
-      );
-      const rateMsZ5 = Date.now() - rateStartZ5;
-      const pubTextZ5 = String(pubZ5.data?.error || "");
-      const playlistFileZ5 = path.join(DIR23, "outputs", idZ5, "master.m3u8");
-      check(
-        visitZ5.res.status === 200 && Boolean(playZ5.token) &&
-          pubZ5.status === 422 &&
-          /application\/json/i.test(pubZ5.headers.get("content-type") || "") &&
-          pubZ5.data?.code === "URLS_UNAVAILABLE" &&
-          /TikTok limite temporairement la lecture de la bibliothèque \(code 10009\)\. Nouvel essai dans \d+ s\./.test(pubTextZ5) &&
-          !pubTextZ5.startsWith("#EXTM3U") && !pubTextZ5.includes("error code: 502") &&
-          /no-store/i.test(pubZ5.headers.get("cache-control") || "") &&
-          fs.readFileSync(playlistFileZ5, "utf8").startsWith("#EXTM3U\n") &&
-          !fs.readFileSync(playlistFileZ5, "utf8").includes("error code: 502"),
-        `Lecture publique sous code 10009 : 422 JSON clair avec durée d'attente (${rateMsZ5} ms), sans cache, playlist stockée réparée, jamais le corps d'erreur servi`
-      );
-      const logsRateZ5 = await admin23.request("GET", "/api/logs");
-      const rateLogsZ5 = Array.isArray(logsRateZ5.data?.logs) ? logsRateZ5.data.logs : [];
-      check(
-        logsRateZ5.status === 200 &&
-          rateLogsZ5.some((entry) => /\[tiktok\] limite de lecture TikTok \(code 10009\) : pause de \d+ s/.test(entry.text)) &&
-          rateLogsZ5.some((entry) => /\[tiktok\] diagnostic scan URLs :/.test(entry.text)) &&
-          rateLogsZ5.some((entry) => /page 1 non lue/.test(entry.text)) &&
-          rateLogsZ5.some((entry) => /hors fenêtre \d+/.test(entry.text)),
-        "Journal du Dashboard : la limitation 10009, la pause et le diagnostic de scan sont visibles dans l'onglet Journaux"
-      );
       await mockConfig({ tiktokListRateLimit: false }).catch(() => {});
 
       // Contrôles statiques : validation avant écriture et réparation sur toutes les routes.

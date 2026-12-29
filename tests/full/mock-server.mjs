@@ -22,6 +22,9 @@ const config = {
   tiktokUploadFail: false,
   tiktokListFail: false,
   tiktokListRateLimit: false,
+  // Limite 10009 à partir de cette page (0 = toutes les pages) : simule TikTok
+  // qui refuse toute pagination au-delà de la fin de la bibliothèque.
+  tiktokListRateLimitFromPage: 0,
   tiktokSessionExpired: false,
   tiktokDeleteFail: false,
   dropboxFail: false,
@@ -162,6 +165,7 @@ const server = http.createServer(async (req, res) => {
         tiktokUploadFail: false,
         tiktokListFail: false,
         tiktokListRateLimit: false,
+        tiktokListRateLimitFromPage: 0,
         tiktokSessionExpired: false,
         tiktokDeleteFail: false,
         dropboxFail: false,
@@ -241,7 +245,11 @@ const server = http.createServer(async (req, res) => {
         if (config.tiktokListFail) {
           return json(res, 200, { code: 40002, msg: "Bibliothèque indisponible (simulation)" });
         }
-        if (config.tiktokListRateLimit) {
+        if (
+          config.tiktokListRateLimit &&
+          (Number(config.tiktokListRateLimitFromPage) <= 0 ||
+            page >= Number(config.tiktokListRateLimitFromPage))
+        ) {
           return json(res, 200, { code: 10009, msg: "System error, please wait" });
         }
         if (config.tiktokListEmpty) {
