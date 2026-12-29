@@ -13,6 +13,14 @@ import { createPublicPlayToken } from "../../lib/media.js";
 import { extractSegment } from "../../lib/png.js";
 import { parseEnvContent } from "../../lib/env.js";
 import { validateWorkerPlaylist } from "../../lib/workers.js";
+import { buildBundlePlaylist, SegmentBundler } from "../../lib/bundle.js";
+import {
+  buildFallbackPlaylist,
+  isBundleJob,
+  rewritePlaylist,
+} from "../../lib/playlist.js";
+import { adSiteUrlExpiresAt } from "../../lib/tiktok.js";
+import { collectMediaUrlRefreshCandidates } from "../../lib/url-refresh.js";
 import {
   LOW_CPU_MAX_OUTPUT_EDGE,
   MAX_OUTPUT_EDGE,
@@ -13769,6 +13777,465 @@ process.exit(0);`,
     } finally {
       await stopServer(server23);
       await mockConfig({ tiktokListDelayMs: 0 }).catch(() => {});
+      await mockCall("/__mock/reset", { method: "POST", json: {} }).catch(() => {});
+    }
+  }
+
+  console.log("7z-adsite. Regroupement des segments en fichiers .image ad-site (#EXT-X-BYTERANGE)");
+  {
+    // ----- A) Tests unitaires : regroupement, playlist BYTERANGE, réécriture -----
+    const unitId = crypto.randomUUID();
+    const unitToken = "jeton-adsite-unitaire-0123456789";
+    const unitJob = { id: unitId, token: unitToken, segDuration: 2 };
+    const s0 = Buffer.alloc(400, 0x47);
+    const s1 = Buffer.alloc(350, 0x48);
+    const bundler = new SegmentBundler({ jobId: unitId, maxBytes: 1000, maxSegments: 8 });
+    bundler.push("seg_00000.ts", s0);
+    check(
+      bundler.count === 1 && bundler.currentBytes === 400 && !bundler.wouldOverflow(600) && bundler.wouldOverflow(601) && !bundler.shouldFlush(),
+      "Bundler ad-site : un segment suivant qui dépasse la taille cible déclenche l'envoi du bundle courant"
+    );
+    bundler.push("seg_00001.ts", s1);
+    const b0 = bundler.take();
+    check(
+      b0 &&
+        b0.id === "bundle_00000" &&
+        b0.name === `${unitId}-bundle_00000.image` &&
+        b0.bytes === 750 &&
+        b0.segments.length === 2 &&
+        b0.segments[0].offset === 0 &&
+        b0.segments[1].offset === 400 &&
+        b0.buffer.equals(Buffer.concat([s0, s1])) &&
+        bundler.take() === null,
+      "Bundler ad-site : deux segments contigus dans un seul fichier .image (offsets 0 et 400, octets identiques)"
+    );
+    const bundler2 = new SegmentBundler({ jobId: unitId, maxBytes: 10_000_000, maxSegments: 2 });
+    bundler2.push("seg_00000.ts", s0);
+    const beforeSecond = bundler2.shouldFlush();
+    bundler2.push("seg_00001.ts", s1);
+    const afterSecond = bundler2.shouldFlush();
+    const b1 = bundler2.take();
+    check(
+      beforeSecond === false && afterSecond === true && b1?.segments.length === 2 && b1.id === "bundle_00000",
+      "Bundler ad-site : le nombre maximal de segments par fichier est respecté"
+    );
+    const rawPlaylist = [
+      "#EXTM3U",
+      "#EXT-X-VERSION:3",
+      "#EXT-X-TARGETDURATION:2",
+      "#EXT-X-MEDIA-SEQUENCE:0",
+      "#EXT-X-PLAYLIST-TYPE:VOD",
+      `#EXT-X-KEY:METHOD=AES-128,URI="/key/${unitId}?k=${unitToken}"`,
+      `#EXT-X-MAP:URI="https://exemple.invalid/init.mp4",BYTERANGE="922@0"`,
+      "#EXTINF:2.000000,",
+      "seg_00000.ts",
+      "#EXTINF:2.000000,",
+      "seg_00001.ts",
+      "#EXT-X-ENDLIST",
+      "",
+    ].join("\n");
+    const entries = [
+      { segment: "seg_00000.ts", bundle: b0.id, offset: 0, length: 400 },
+      { segment: "seg_00001.ts", bundle: b0.id, offset: 400, length: 350 },
+    ];
+    const signed1 =
+      "https://p16-ad-site-sign-sg.tiktok.test/ad-site-i18n-sg/aaa~tplv-d5opwmad15-ttam-origin.image?lk3s=6d71dd51&x-expires=1829907429&x-signature=aaa";
+    const signed2 =
+      "https://p19-ad-site-sign-sg.tiktok.test/ad-site-i18n-sg/bbb~tplv-d5opwmad15-ttam-origin.image?lk3s=6d71dd51&x-expires=1829907429&x-signature=bbb";
+    const bundleJob = {
+      ...unitJob,
+      bundles: [{ id: b0.id, url: signed1, expiresAt: 1829907429000, bytes: 750 }],
+      segments: entries,
+    };
+    const built = buildBundlePlaylist(rawPlaylist, { jobId: unitId, segments: entries });
+    check(
+      built.startsWith("#EXTM3U\n#EXT-X-VERSION:7\n") &&
+        !/EXT-X-MAP/.test(built) &&
+        built.includes(`#EXT-X-BYTERANGE:400@0\n${unitId}-bundle_00000.image`) &&
+        built.includes(`#EXT-X-BYTERANGE:350@400\n${unitId}-bundle_00000.image`) &&
+        !/https?:\/\//.test(built),
+      "Playlist bundle : version 7, #EXT-X-BYTERANGE par segment, même fichier .image réutilisé, aucune URL signée stockée"
+    );
+    check(
+      validateWorkerPlaylist(built, bundleJob) === null &&
+        isBundleJob(bundleJob) === true &&
+        isBundleJob({ ...unitJob, segments: [{ segment: "seg_00000.ts", webUri: "x" }] }) === false,
+      "Validateur strict : playlist bundle acceptée et job reconnu comme bundle ad-site"
+    );
+    check(
+      Boolean(validateWorkerPlaylist(built.replace("#EXT-X-BYTERANGE:350@400", "#EXT-X-BYTERANGE:350@401"), bundleJob)) &&
+        Boolean(validateWorkerPlaylist(built, { ...bundleJob, segments: [entries[0], { ...entries[1], offset: 399 }] })) &&
+        Boolean(validateWorkerPlaylist(built.replace(`${unitId}-bundle_00000.image`, "https://evil.example/x.image"), bundleJob)) &&
+        Boolean(validateWorkerPlaylist(built.replace("#EXT-X-BYTERANGE:400@0\n", ""), bundleJob)),
+      "Validateur strict : offset altéré, URL externe dans la playlist stockée ou BYTERANGE manquante refusés"
+    );
+    const keyUri = `/api/public/player/${unitId}/key?t=jeton`;
+    const served1 = rewritePlaylist(built, bundleJob, { keyUri, bundleUrls: { [b0.id]: signed1 } });
+    const served2 = rewritePlaylist(built, bundleJob, { keyUri, bundleUrls: { [b0.id]: signed2 } });
+    check(
+      served1.includes(`#EXT-X-BYTERANGE:400@0\n${signed1}`) &&
+        served1.includes(`#EXT-X-BYTERANGE:350@400\n${signed1}`) &&
+        served1.includes(`#EXT-X-KEY:METHOD=AES-128,URI="${keyUri}"`) &&
+        served1.includes("#EXT-X-VERSION:7") &&
+        !served1.includes(`${unitId}-bundle_00000.image`),
+      "Lecture : le nom interne du bundle devient l'URL ad-site signée, les plages #EXT-X-BYTERANGE restent intactes"
+    );
+    check(
+      served1.replaceAll(signed1, "URL") === served2.replaceAll(signed2, "URL"),
+      "Renouvellement de signature : changer l'URL du bundle ne change ni les plages ni la playlist stockée"
+    );
+    let missingErr = "";
+    try {
+      rewritePlaylist(built, bundleJob, { keyUri, bundleUrls: {} });
+    } catch (err) {
+      missingErr = err.message;
+    }
+    let insecureErr = "";
+    try {
+      rewritePlaylist(built, bundleJob, { keyUri, bundleUrls: { [b0.id]: "http://insecure.example/x.image" } });
+    } catch (err) {
+      insecureErr = err.message;
+    }
+    check(
+      /URL ad-site du bundle absente ou invalide/.test(missingErr) &&
+        /URL ad-site du bundle absente ou invalide/.test(insecureErr),
+      "Lecture : URL ad-site absente ou non https refusée clairement"
+    );
+    const fallbackBundle = buildFallbackPlaylist({ ...bundleJob, duration: 4 });
+    check(
+      fallbackBundle.includes("#EXT-X-VERSION:7") &&
+        fallbackBundle.includes("#EXT-X-BYTERANGE:400@0") &&
+        fallbackBundle.includes("#EXT-X-BYTERANGE:350@400") &&
+        validateWorkerPlaylist(fallbackBundle, bundleJob) === null,
+      "Playlist reconstruite (reprise, sans master.m3u8) : #EXT-X-BYTERANGE et bundle conservés"
+    );
+    check(
+      adSiteUrlExpiresAt(signed1) === 1829907429000 && adSiteUrlExpiresAt("https://cdn.example/x.image") === 0,
+      "Expiration d'un lien ad-site : x-expires lu en millisecondes, 0 si absent"
+    );
+    check(
+      collectMediaUrlRefreshCandidates([{ id: unitId, status: "done", segments: entries }]).length === 0,
+      "Renouvellement 30 min : un contenu en bundles ad-site n'est jamais candidat (aucun appel TikTok inutile)"
+    );
+
+    // ----- B) Intégration : worker réel + stockage ad-site simulé + lecture par morceaux -----
+    const adsiteSample = path.join(FULL_DIR, "sample-adsite.mp4");
+    const genAds = spawnSync(
+      FFMPEG,
+      [
+        "-y", "-v", "error",
+        "-f", "lavfi", "-i", "testsrc=size=320x180:rate=15",
+        "-f", "lavfi", "-i", "sine=frequency=440",
+        "-t", "6", "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-b:a", "64k", "-movflags", "+faststart",
+        adsiteSample,
+      ],
+      { encoding: "utf8" }
+    );
+    check(genAds.status === 0 && fs.existsSync(adsiteSample), "Vidéo de test de 6 s générée pour le regroupement ad-site");
+    await mockCall("/__mock/reset", { method: "POST", json: {} });
+    const DIR29 = path.join(FULL_DIR, "run29");
+    const DIR29_WORKER = path.join(FULL_DIR, "worker29");
+    fs.rmSync(DIR29, { recursive: true, force: true });
+    fs.rmSync(DIR29_WORKER, { recursive: true, force: true });
+    fs.mkdirSync(DIR29, { recursive: true });
+    fs.mkdirSync(DIR29_WORKER, { recursive: true });
+    const adsiteEnv = {
+      TIKTOK_ADSITE_UPLOAD_URL: "https://business.tiktok.com/api/v3/bm/adsite/upload/?org_id=org_test_integration",
+      TIKTOK_ADSITE_COOKIE: "sessionid=adsite-session; csrftoken=adsitecsrf",
+      TIKTOK_ADSITE_CSRF_TOKEN: "adsitecsrf",
+      TIKTOK_ADSITE_ADVERTISER_ID: "adv_test_123",
+      TIKTOK_ADSITE_CDN_HOSTS: "mockcdn.tiktok.test",
+      TIKTOK_ADSITE_BUNDLE_SEGMENTS: "2",
+      TIKTOK_ADSITE_BUNDLE_MB: "1",
+    };
+    let server29 = null;
+    let worker29 = null;
+    try {
+      server29 = await startServer(DIR29, 3334, adsiteEnv);
+      let admin29 = makeClient(server29.base);
+      const anon29 = makeClient(server29.base);
+      eq((await admin29.login(ADMIN_USER, ADMIN_PASS)).status, 200, "Connexion admin sur le serveur ad-site");
+      const w29 = await admin29.request("POST", "/api/workers", { json: { name: "Worker ad-site", concurrency: 1 } });
+      const token29 = w29.data?.token || "";
+      const workerId29 = w29.data?.worker?.id || "";
+      check(w29.status === 201 && Boolean(token29), "Worker créé pour le mode ad-site");
+      worker29 = await startWorkerProcess(DIR29_WORKER, {
+        WORKER_SERVER_URL: server29.base,
+        WORKER_TOKEN: token29,
+        WORKER_NAME: "Worker ad-site",
+        WORKER_CONCURRENCY: "1",
+        WORKER_POLL_MS: "150",
+        WORKER_HEARTBEAT_MS: "400",
+      });
+      await waitFor(
+        async () => {
+          const view = (await admin29.request("GET", "/api/workers")).data?.workers?.find((w) => w.id === workerId29);
+          return view?.online;
+        },
+        10_000,
+        "connexion du worker ad-site"
+      );
+
+      const job29 = await uploadMedia(admin29, server29.base, adsiteSample, "Film ad-site.mp4", 1);
+      const id29 = job29.id;
+      const j29 = job29.job;
+      const state29 = await mockState();
+      check(
+        j29.status === "done" && j29.segmentsTotal >= 2 && j29.workerName === "Worker ad-site",
+        `Job ad-site terminé par le worker (${j29.segmentsTotal} segments)`
+      );
+      check(
+        state29.hits.adSiteUpload >= 1 &&
+          state29.hits.adSiteUpload < j29.segmentsTotal &&
+          state29.adSiteFiles.length === state29.hits.adSiteUpload,
+        `Regroupement ad-site : ${state29.hits.adSiteUpload} fichier(s) .image envoyé(s) pour ${j29.segmentsTotal} segment(s)`
+      );
+      check(
+        state29.hits.imageUpload === 0 &&
+          state29.hits.imageCreate === 0 &&
+          state29.hits.adSiteRange === 0,
+        "Mode ad-site : aucune image de la bibliothèque Creative envoyée, aucun téléchargement complet du bundle"
+      );
+      check(
+        state29.adSiteFiles.every(
+          (file) =>
+            file.size > 0 &&
+            file.orgId === "org_test_integration" &&
+            file.advertiserId === "adv_test_123" &&
+            /bundle_\d{5}/.test(file.name)
+        ),
+        "Fichiers .image ad-site : org_id, advertiser_id et nom de bundle transmis à l'endpoint d'envoi"
+      );
+      const dir29 = path.join(DIR29, "outputs", id29);
+      const disk29 = JSON.parse(fs.readFileSync(path.join(dir29, "job.json"), "utf8"));
+      check(
+        Array.isArray(disk29.bundles) &&
+          disk29.bundles.length === state29.hits.adSiteUpload &&
+          disk29.bundles.every(
+            (bundle) =>
+              /^bundle_\d{5}$/.test(bundle.id) &&
+              /^https:\/\/mockcdn\.tiktok\.test\/adsite-i18n-sg\/.*~tplv-.*-ttam-origin\.image\?/.test(bundle.url) &&
+              bundle.expiresAt > Date.now() + 300 * 86_400_000 &&
+              bundle.bytes > 0 &&
+              bundle.segmentCount >= 1
+          ),
+        "job.json : bundles ad-site avec URL signée (~1 an), expiration et taille"
+      );
+      check(
+        disk29.storage === "adsite" &&
+          disk29.segments.length === j29.segmentsTotal &&
+          disk29.segments.every(
+            (segment) =>
+              segment.storage === "adsite" &&
+              /^bundle_\d{5}$/.test(segment.bundle) &&
+              !segment.webUri &&
+              Number.isInteger(segment.offset) &&
+              segment.offset >= 0 &&
+              Number.isInteger(segment.length) &&
+              segment.length > 0
+          ),
+        "job.json : segments rangés en plages (storage adsite, bundle, offset, length), aucun webUri Creative"
+      );
+      const stored29 = fs.readFileSync(path.join(dir29, "master.m3u8"), "utf8");
+      check(
+        stored29.includes("#EXT-X-BYTERANGE:") &&
+          stored29.includes("#EXT-X-VERSION:7") &&
+          stored29.includes(`${id29}-bundle_`) &&
+          !/https?:\/\//.test(stored29),
+        "Playlist stockée : #EXT-X-BYTERANGE et noms internes des bundles, jamais l'URL signée"
+      );
+      const workerLogs29 = worker29.logs.join("");
+      check(/bundle ad-site/.test(workerLogs29), "Worker : journal d'envoi des bundles ad-site présent");
+
+      // Lecture publique : playlist réécrite avec les URLs signées, puis lecture
+      // par morceaux (Range) et déchiffrement AES de chaque plage.
+      const contents29 = await admin29.request("GET", "/api/contents");
+      const content29 = contents29.data?.contents?.find((content) => content.id === id29);
+      const link29 = content29?.publicPlayerUrl || "";
+      const share29 = new URL(link29, "http://x/").searchParams.get("t") || "";
+      check(
+        link29.startsWith(`/player.html?job=${id29}&t=`),
+        "Lien public stable créé pour le média ad-site"
+      );
+      const open29 = await openPublicPlayer(anon29, id29, share29);
+      check(
+        open29.res.status === 200 && open29.play?.state === "ready" && Boolean(open29.play?.token),
+        "Player public : média ad-site prêt avec jeton éphémère"
+      );
+      const playToken29 = open29.play?.token || "";
+      const served29 = await anon29.request(
+        "GET",
+        `/api/public/player/${id29}/master.m3u8?t=${encodeURIComponent(playToken29)}`
+      );
+      const servedText29 = String(served29.data || "");
+      const servedUrls29 = [...new Set(cdnSegmentUrls(servedText29))];
+      check(
+        served29.status === 200 &&
+          String(served29.headers.get("cache-control") || "").includes("no-store") &&
+          servedText29.includes("#EXT-X-BYTERANGE:") &&
+          servedText29.includes("#EXT-X-VERSION:7") &&
+          servedText29.includes(`#EXT-X-KEY:METHOD=AES-128,URI="/api/public/player/${id29}/key?t=${encodeURIComponent(playToken29)}"`) &&
+          servedUrls29.length === disk29.bundles.length &&
+          servedUrls29.every((url) =>
+            /^https:\/\/mockcdn\.tiktok\.test\/adsite-i18n-sg\/.*~tplv-d5opwmad15-ttam-origin\.image\?lk3s=6d71dd51&x-expires=\d+&x-signature=/.test(url)
+          ),
+        "Playlist publique : URLs ad-site signées (~1 an), #EXT-X-BYTERANGE et clé éphémère, aucun nom interne"
+      );
+      const rangeLines29 = [];
+      const plines29 = servedText29.split("\n");
+      for (let i = 0; i < plines29.length; i++) {
+        const match = /^#EXT-X-BYTERANGE:(\d+)@(\d+)$/.exec(plines29[i] || "");
+        if (match) {
+          rangeLines29.push({
+            length: Number(match[1]),
+            offset: Number(match[2]),
+            url: plines29[i + 1] || "",
+          });
+        }
+      }
+      check(
+        rangeLines29.length === j29.segmentsTotal &&
+          rangeLines29.every((range) => range.url.startsWith("https://mockcdn.tiktok.test/")),
+        "Playlist publique : une plage #EXT-X-BYTERANGE par segment, toutes sur les fichiers .image ad-site signés"
+      );
+      const publicKey29 = await anon29.request(
+        "GET",
+        `/api/public/player/${id29}/key?t=${encodeURIComponent(playToken29)}`
+      );
+      let rangesOk29 = rangeLines29.length > 0 && publicKey29.status === 200 && Buffer.isBuffer(publicKey29.data) && publicKey29.data.length === 16;
+      for (let i = 0; i < rangeLines29.length && rangesOk29; i++) {
+        const range = rangeLines29[i];
+        const parsed = new URL(range.url);
+        const response = await fetch(`${MOCK_BASE}/cdn${parsed.pathname}${parsed.search}`, {
+          headers: { Range: `bytes=${range.offset}-${range.offset + range.length - 1}` },
+        });
+        const part = Buffer.from(await response.arrayBuffer());
+        if (
+          response.status !== 206 ||
+          part.length !== range.length ||
+          !String(response.headers.get("content-range") || "").startsWith(`bytes ${range.offset}-${range.offset + range.length - 1}/`)
+        ) {
+          rangesOk29 = false;
+          break;
+        }
+        try {
+          const iv = Buffer.alloc(16);
+          iv.writeUInt32BE(i, 12);
+          const decipher = crypto.createDecipheriv("aes-128-cbc", publicKey29.data, iv);
+          const ts = Buffer.concat([decipher.update(part), decipher.final()]);
+          if (ts.length < 100 || ts[0] !== 0x47) rangesOk29 = false;
+        } catch {
+          rangesOk29 = false;
+        }
+      }
+      const stateAfterRanges29 = await mockState();
+      check(
+        rangesOk29 &&
+          stateAfterRanges29.hits.adSiteRange >= rangeLines29.length &&
+          stateAfterRanges29.hits.adSiteFull === 0,
+        `Lecture par morceaux : ${stateAfterRanges29.hits.adSiteRange} requêtes Range 206 sur le CDN ad-site, chaque plage donne un flux TS valide (AES déchiffré)`
+      );
+
+      // Reconstruction après corruption de la playlist stockée.
+      fs.writeFileSync(path.join(dir29, "master.m3u8"), "error code: 502\n", { mode: 0o600 });
+      const repair29 = await admin29.request("POST", `/api/contents/${id29}/repair-playlist`);
+      const repairedDisk29 = fs.readFileSync(path.join(dir29, "master.m3u8"), "utf8");
+      const open29b = await openPublicPlayer(anon29, id29, share29);
+      const servedAfterRepair29 = await anon29.request(
+        "GET",
+        `/api/public/player/${id29}/master.m3u8?t=${encodeURIComponent(open29b.play?.token || "")}`
+      );
+      const repairedServedText29 = String(servedAfterRepair29.data || "");
+      check(
+        repair29.status === 200 &&
+          repair29.data?.repaired === true &&
+          repairedDisk29.includes("#EXT-X-BYTERANGE:") &&
+          !/https?:\/\//.test(repairedDisk29) &&
+          servedAfterRepair29.status === 200 &&
+          repairedServedText29.includes("https://mockcdn.tiktok.test/adsite-i18n-sg/") &&
+          (repairedServedText29.match(/#EXT-X-BYTERANGE:/g) || []).length === j29.segmentsTotal,
+        "Playlist corrompue : reconstruction en playlist bundle valide (#EXT-X-BYTERANGE conservés) et lecture à nouveau possible"
+      );
+      // Expiration : lien signé déjà expiré → 422 clair, jamais de playlist morte.
+      await mockConfig({ adSiteExpiresSeconds: -120 });
+      const jobExp = await uploadMedia(admin29, server29.base, adsiteSample, "Film ad-site expiré.mp4", 1);
+      const contentsExp = await admin29.request("GET", "/api/contents");
+      const contentExp = contentsExp.data?.contents?.find((content) => content.id === jobExp.id);
+      const shareExp = new URL(contentExp?.publicPlayerUrl || "/", "http://x/").searchParams.get("t") || "";
+      const openExp = await openPublicPlayer(anon29, jobExp.id, shareExp);
+      const servedExp = await anon29.request(
+        "GET",
+        `/api/public/player/${jobExp.id}/master.m3u8?t=${encodeURIComponent(openExp.play?.token || shareExp)}`
+      );
+      check(
+        jobExp.job.status === "done" &&
+          servedExp.status === 422 &&
+          servedExp.data?.code === "ADSITE_URL_EXPIRED" &&
+          /Lien ad-site TikTok expiré/.test(servedExp.data?.error || "") &&
+          String(servedExp.headers.get("cache-control") || "").includes("no-store"),
+        "Lien ad-site expiré : erreur 422 JSON claire (ADSITE_URL_EXPIRED), pas de playlist morte servie"
+      );
+      await mockConfig({ adSiteExpiresSeconds: 365 * 24 * 3600 });
+
+      // Renouvellement de signature : mise à jour de job.bundles (sans toucher à
+      // la playlist stockée) puis redémarrage → la playlist publique sert les
+      // nouvelles URLs avec les mêmes plages BYTERANGE.
+      await stopProcess(worker29?.child);
+      worker29 = null;
+      await stopServer(server29);
+      const jobPath29 = path.join(dir29, "job.json");
+      const diskRenew29 = JSON.parse(fs.readFileSync(jobPath29, "utf8"));
+      const renewedExpires29 = Date.now() + 200 * 86_400_000;
+      diskRenew29.bundles = diskRenew29.bundles.map((bundle, index) => ({
+        ...bundle,
+        url: bundle.url.replace(/x-signature=[^&]+/, `x-signature=renouvele${index}`),
+        expiresAt: renewedExpires29,
+      }));
+      fs.writeFileSync(jobPath29, JSON.stringify(diskRenew29, null, 2), { mode: 0o600 });
+      const storedBeforeServe29 = fs.readFileSync(path.join(dir29, "master.m3u8"), "utf8");
+      server29 = await startServer(DIR29, 3334, adsiteEnv);
+      admin29 = makeClient(server29.base);
+      eq((await admin29.login(ADMIN_USER, ADMIN_PASS)).status, 200, "Connexion admin sur le serveur ad-site redémarré");
+      const anon29r = makeClient(server29.base);
+      const contentsRenew29 = await admin29.request("GET", "/api/contents");
+      const contentRenew29 = contentsRenew29.data?.contents?.find((content) => content.id === id29);
+      const shareRenew29 =
+        new URL(contentRenew29?.publicPlayerUrl || "/", "http://x/").searchParams.get("t") || share29;
+      const openRenew29 = await openPublicPlayer(anon29r, id29, shareRenew29);
+      const servedRenew29 = await anon29r.request(
+        "GET",
+        `/api/public/player/${id29}/master.m3u8?t=${encodeURIComponent(openRenew29.play?.token || "")}`
+      );
+      const servedRenewText29 = String(servedRenew29.data || "");
+      const renewedUrls29 = cdnSegmentUrls(servedRenewText29);
+      check(
+        servedRenew29.status === 200 &&
+          renewedUrls29.length === j29.segmentsTotal &&
+          renewedUrls29.every((url) => /x-signature=renouvele\d+/.test(url)) &&
+          servedRenewText29.replace(/https:\/\/[^\n]+/g, "URL").replace(/key\?t=[^"]+/g, "key?t=TOKEN") ===
+            repairedServedText29.replace(/https:\/\/[^\n]+/g, "URL").replace(/key\?t=[^"]+/g, "key?t=TOKEN") &&
+          fs.readFileSync(path.join(dir29, "master.m3u8"), "utf8") === storedBeforeServe29,
+        "Renouvellement des liens : la playlist publique suit job.bundles (nouvelles signatures), plages et playlist stockée inchangées"
+      );
+      const dir29After = path.join(dir29, "master.m3u8");
+      check(
+        fs.existsSync(dir29After) &&
+          !fs.existsSync(path.join(DIR29, "outputs", id29, "source")) &&
+          !fs.existsSync(path.join(DIR29_WORKER, "outputs", id29)),
+        "Mode ad-site : aucune copie locale des images ou de la vidéo source conservée"
+      );
+      const logs29 = `${server29.logs.join("")}\n${workerLogs29}`;
+      check(
+        !/Unhandled|ERR_UNHANDLED/i.test(logs29) &&
+          !logs29.includes(unitToken) &&
+          !logs29.includes("adsite-session"),
+        "Journaux ad-site : aucune erreur non gérée, aucun jeton ni cookie ad-site en clair"
+      );
+    } finally {
+      await stopProcess(worker29?.child);
+      await stopServer(server29);
+      await mockConfig({ adSiteExpiresSeconds: 365 * 24 * 3600 }).catch(() => {});
       await mockCall("/__mock/reset", { method: "POST", json: {} }).catch(() => {});
     }
   }

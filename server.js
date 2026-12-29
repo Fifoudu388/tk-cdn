@@ -97,7 +97,13 @@ import {
   updateMediaItem,
   verifyPublicPlayToken,
 } from "./lib/media.js";
-import { ensureValidPlaylist, rewritePlaylist, validateWorkerPlaylist } from "./lib/playlist.js";
+import {
+  ensureValidPlaylist,
+  isBundleJob,
+  isBundleSegment,
+  rewritePlaylist,
+  validateWorkerPlaylist,
+} from "./lib/playlist.js";
 import { renderPublicFolderError, renderPublicFolderPage } from "./lib/public-folder.js";
 import {
   buildPublicMediaList,
@@ -126,6 +132,7 @@ import {
 } from "./lib/pipeline.js";
 import { attachRelayHttp } from "./lib/upload-relay.js";
 import {
+  addWorkerBundle,
   addWorkerSegment,
   canAcceptDistributedUpload,
   claimWorkerJob,
@@ -595,6 +602,19 @@ app.post("/api/workers/jobs/:id/segment", express.json(), async (req, res) => {
     sendWorkerResult(res, result);
   } catch (err) {
     console.error(`[workers segment ${req.params.id}]`, err.message);
+    res.status(500).json({ error: "Erreur interne du serveur." });
+  }
+});
+
+app.post("/api/workers/jobs/:id/bundle", express.json({ limit: "2mb" }), async (req, res) => {
+  const auth = requireWorkerAuth(req, res);
+  if (!auth) return;
+  try {
+    const body = req.body && typeof req.body === "object" ? req.body : {};
+    const result = await addWorkerBundle(auth.workerId, req.params.id, body.leaseId, body);
+    sendWorkerResult(res, result);
+  } catch (err) {
+    console.error(`[workers bundle ${req.params.id}]`, err.message);
     res.status(500).json({ error: "Erreur interne du serveur." });
   }
 });
@@ -1237,6 +1257,40 @@ async function loadOrRepairStoredPlaylist(job, jobDir) {
   return { playlist, repaired: true };
 }
 
+// URLs signées des bundles ad-site d'un contenu et surveillance de leur date
+// d'expiration (liens ~1 an : aucun renouvellement toutes les 30 min n'est
+// nécessaire, contrairement aux images de la bibliothèque Creative).
+function bundleUrlsForJob(job, now = Date.now()) {
+  const urlMap = {};
+  const expired = [];
+  let earliestExpiresAt = 0;
+  for (const bundle of Array.isArray(job?.bundles) ? job.bundles : []) {
+    if (!bundle || typeof bundle.id !== "string" || typeof bundle.url !== "string") continue;
+    urlMap[bundle.id] = bundle.url;
+    const expiresAt = Number(bundle.expiresAt);
+    if (Number.isFinite(expiresAt) && expiresAt > 0) {
+      if (!earliestExpiresAt || expiresAt < earliestExpiresAt) earliestExpiresAt = expiresAt;
+      if (expiresAt <= now) expired.push(bundle.id);
+    }
+  }
+  return { urls: urlMap, earliestExpiresAt: earliestExpiresAt || null, expired };
+}
+
+function logAdSiteExpiryWarning(job, info) {
+  if (!info?.earliestExpiresAt) return;
+  const days = Math.ceil((info.earliestExpiresAt - Date.now()) / 86_400_000);
+  if (days <= 30 && days > 0) {
+    console.warn(
+      `[tiktok] bundle ad-site du contenu ${String(job.id).slice(0, 8)} : lien signé expirant dans ${days} jour(s).`
+    );
+  }
+}
+
+function adSiteExpiredMessage(job, info) {
+  const count = info.expired.length;
+  return `Lien ad-site TikTok expiré pour ${count} fichier(s) .image sur ${Array.isArray(job.bundles) ? job.bundles.length : 0}. Les segments ne sont plus signés côté CDN : reconvertis ou réimporte ce contenu avec une nouvelle signature.`;
+}
+
 function restoredSegmentNumber(value) {
   const match = /-?seg_(\d+)(?:\.ts)?$/i.exec(String(value || ""));
   return match ? Number(match[1]) : null;
@@ -1248,6 +1302,7 @@ async function resolveJobSegments(job, { force = false } = {}) {
       segment &&
       segment.segment &&
       !segment.webUri &&
+      !isBundleSegment(segment) &&
       !hasLocalSegment(job.id, segment.segment)
   );
   if (missing.length === 0) return job;
@@ -1650,6 +1705,9 @@ function startMediaUrlRefresh() {
 
 function warmJobPlayback(job) {
   if (!job || !Array.isArray(job.segments) || job.segments.length === 0) return;
+  // Bundles ad-site : les URLs signées (~1 an) sont déjà dans job.bundles,
+  // aucune recherche dans la bibliothèque TikTok n'est nécessaire.
+  if (isBundleJob(job)) return;
   const entries = job.segments.filter((segment) => segment?.segment);
   const localSegments = localSegmentSet(job.id);
   const scope = jobLibraryDateScope(job);
@@ -1673,7 +1731,8 @@ function missingSegmentIssue(job) {
     ? job.segments.filter((segment) => segment && segment.segment)
     : [];
   const missing = segments.filter(
-    (segment) => !segment.webUri && !hasLocalSegment(job.id, segment.segment)
+    (segment) =>
+      !segment.webUri && !isBundleSegment(segment) && !hasLocalSegment(job.id, segment.segment)
   );
   if (missing.length === 0) return null;
   const diag = segmentLookupResults.get(job.id) || null;
@@ -1888,8 +1947,8 @@ function assessJobResume(job, libraryImages = []) {
   const uploaded = (Array.isArray(job.segments) ? job.segments : []).filter(
     (entry) =>
       segmentNameForJob(job.id, entry) &&
-      typeof entry?.webUri === "string" &&
-      entry.webUri.trim()
+      (isBundleSegment(entry) ||
+        (typeof entry?.webUri === "string" && entry.webUri.trim()))
   ).length;
   let localCount = 0;
   try {
@@ -2124,7 +2183,8 @@ function contentFromJob(job, libraryByJob = new Map(), { includeSegments = true,
     segmentsTotal: job.segmentsTotal || countSegments() || null,
     segmentsUploaded: job.segmentsUploaded ?? countSegments(),
     segmentsWithoutImage: segments.filter(
-      (segment) => segment?.segment && !segment.webUri && !hasLocal(segment.segment)
+      (segment) =>
+        segment?.segment && !segment.webUri && !isBundleSegment(segment) && !hasLocal(segment.segment)
     ).length,
     localSegments: segments.filter(
       (segment) => segment?.segment && hasLocal(segment.segment)
@@ -4459,6 +4519,27 @@ app.get("/hls/:jobId/:file", async (req, res) => {
   const playlistPath = path.join(config.outputsDir, job.id, "master.m3u8");
 
   try {
+    if (isBundleJob(job)) {
+      const bundleInfo = bundleUrlsForJob(job);
+      if (bundleInfo.expired.length > 0) {
+        const message = adSiteExpiredMessage(job, bundleInfo);
+        console.warn(`[hls ${jobId}] ${message}`);
+        return sendPlaylistJsonError(res, 422, message, "ADSITE_URL_EXPIRED");
+      }
+      logAdSiteExpiryWarning(job, bundleInfo);
+      const { playlist: storedPlaylist } = await loadOrRepairStoredPlaylist(
+        job,
+        path.dirname(playlistPath)
+      );
+      const playlist = rewritePlaylist(storedPlaylist, job, {
+        keyUri: `/key/${jobId}?k=${encodeURIComponent(job.token)}`,
+        bundleUrls: bundleInfo.urls,
+      });
+      res.setHeader("Content-Type", "application/vnd.apple.mpegurl");
+      res.setHeader("Cache-Control", "no-store, max-age=0");
+      res.setHeader("Pragma", "no-cache");
+      return res.send(playlist);
+    }
     await resolveJobSegments(job);
     const issue = missingSegmentIssue(job);
     if (issue) {
@@ -4535,6 +4616,26 @@ app.get("/hls-direct/:jobId/master.m3u8", async (req, res) => {
   }
   try {
     const query = encodeURIComponent(token);
+    if (isBundleJob(job)) {
+      const bundleInfo = bundleUrlsForJob(job);
+      if (bundleInfo.expired.length > 0) {
+        const message = adSiteExpiredMessage(job, bundleInfo);
+        console.warn(`[hls-direct ${jobId}] ${message}`);
+        return sendPlaylistJsonError(res, 422, message, "ADSITE_URL_EXPIRED");
+      }
+      logAdSiteExpiryWarning(job, bundleInfo);
+      const { playlist: storedPlaylist } = await loadOrRepairStoredPlaylist(
+        job,
+        path.join(config.outputsDir, jobId)
+      );
+      const playlist = rewritePlaylist(storedPlaylist, job, {
+        keyUri: `/hls-direct/${jobId}/key?t=${query}`,
+        bundleUrls: bundleInfo.urls,
+      });
+      res.setHeader("Content-Type", "application/vnd.apple.mpegurl");
+      res.setHeader("Cache-Control", "no-store");
+      return res.send(playlist);
+    }
     const segmentUrls = {};
     for (const segment of job.segments) {
       segmentUrls[segment.segment] = `/hls-direct/${jobId}/${encodeURIComponent(segment.segment)}?t=${query}`;
@@ -4832,6 +4933,37 @@ app.get("/api/public/player/:jobId/master.m3u8", async (req, res) => {
     const message = `Playlist du média illisible et impossible à reconstruire depuis les segments : ${repairErr.message}`;
     console.error(`[public player ${jobId}] ${message}`);
     return sendPlaylistJsonError(res, 422, message, "PLAYLIST_REPAIR_FAILED");
+  }
+  // Bundles ad-site : les segments sont déjà dans des fichiers .image signés
+  // (~1 an) ; la playlist est réécrite avec leurs URLs sans aucune recherche
+  // dans la bibliothèque Creative, et les plages #EXT-X-BYTERANGE sont gardées.
+  if (isBundleJob(job)) {
+    const bundleInfo = bundleUrlsForJob(job);
+    if (bundleInfo.expired.length > 0) {
+      const message = adSiteExpiredMessage(job, bundleInfo);
+      console.warn(`[public player ${jobId}] ${message}`);
+      return sendPlaylistJsonError(res, 422, message, "ADSITE_URL_EXPIRED");
+    }
+    logAdSiteExpiryWarning(job, bundleInfo);
+    const queryBundle = encodeURIComponent(token);
+    try {
+      const playlist = rewritePlaylist(storedPlaylist, job, {
+        keyUri: `/api/public/player/${jobId}/key?t=${queryBundle}`,
+        bundleUrls: bundleInfo.urls,
+      });
+      res.setHeader("Content-Type", "application/vnd.apple.mpegurl");
+      res.setHeader("Cache-Control", "no-store, max-age=0");
+      res.setHeader("Pragma", "no-cache");
+      return res.send(playlist);
+    } catch (err) {
+      console.error(`[public player ${jobId}] bundle ad-site indisponible :`, err.message);
+      return sendPlaylistJsonError(
+        res,
+        422,
+        `Impossible de préparer la playlist : ${err.message}`,
+        "PLAYLIST_UNAVAILABLE"
+      );
+    }
   }
   // Le player hls.js abandonne au bout de 8 s : on répond toujours avant.
   // Si les URLs TikTok ne sont pas encore prêtes, le serveur répond 503

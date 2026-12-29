@@ -1,18 +1,25 @@
 // Mock local des API TikTok Business et Dropbox pour les tests d'intégration.
 // Aucun compte réel n'est utilisé : les requêtes du serveur sont redirigées ici.
+import crypto from "node:crypto";
 import http from "node:http";
 
 const PORT = Number(process.env.MOCK_PORT || 4599);
 const images = new Map(); // webUri -> { webUri, fileId, name, uploadName, bytes, createdAt }
 const files = new Map(); // remotePath -> { bytes, modified }
+// Fichiers .image du stockage ad-site simulé (p16/p19-ad-site-sign-*.tiktokcdn.com).
+const adSiteFiles = new Map(); // key -> { bytes, name, createdAt, orgId, advertiserId }
 let nextImage = 1;
 let nextFileId = 1001;
+let nextAdSite = 1;
 // Compteurs de requêtes pour les tests de performance (cache TikTok).
 const hits = {
   materialList: 0,
   imageUpload: 0,
   imageCreate: 0,
   imageDelete: 0,
+  adSiteUpload: 0,
+  adSiteRange: 0,
+  adSiteFull: 0,
   // Parallélisme de la liste TikTok : requêtes en cours au maximum et pages demandées.
   materialListInFlight: 0,
   materialListMaxConcurrent: 0,
@@ -39,6 +46,11 @@ const config = {
   tiktokListDuplicate: false,
   tiktokListShapeBroken: false,
   tiktokListIgnoreDates: false,
+  // Stockage ad-site simulé.
+  adSiteUploadFail: false,
+  adSiteCdnFail: false,
+  // Durée de validité des liens signés renvoyés (secondes ; négatif = expiré).
+  adSiteExpiresSeconds: 365 * 24 * 3600,
 };
 
 function readBody(req) {
@@ -106,6 +118,13 @@ const server = http.createServer(async (req, res) => {
           size: entry.bytes.length,
           modified: entry.modified,
         })),
+        adSiteFiles: [...adSiteFiles.entries()].map(([path, entry]) => ({
+          path,
+          size: entry.bytes.length,
+          name: entry.name,
+          orgId: entry.orgId,
+          advertiserId: entry.advertiserId,
+        })),
       });
     }
     if (pathname === "/__mock/seed-images" && req.method === "POST") {
@@ -152,12 +171,17 @@ const server = http.createServer(async (req, res) => {
     if (pathname === "/__mock/reset" && req.method === "POST") {
       images.clear();
       files.clear();
+      adSiteFiles.clear();
       nextImage = 1;
       nextFileId = 1001;
+      nextAdSite = 1;
       hits.materialList = 0;
       hits.imageUpload = 0;
       hits.imageCreate = 0;
       hits.imageDelete = 0;
+      hits.adSiteUpload = 0;
+      hits.adSiteRange = 0;
+      hits.adSiteFull = 0;
       hits.materialListInFlight = 0;
       hits.materialListMaxConcurrent = 0;
       hits.materialListPages = [];
@@ -176,6 +200,9 @@ const server = http.createServer(async (req, res) => {
         tiktokListDuplicate: false,
         tiktokListShapeBroken: false,
         tiktokListIgnoreDates: false,
+        adSiteUploadFail: false,
+        adSiteCdnFail: false,
+        adSiteExpiresSeconds: 365 * 24 * 3600,
       });
       return json(res, 200, { ok: true });
     }
@@ -304,9 +331,121 @@ const server = http.createServer(async (req, res) => {
       return json(res, 200, { code: 0, data: {} });
     }
 
+    // Envoi ad-site simulé : reçoit un fichier .image (plusieurs segments
+    // regroupés) et renvoie un lien signé ~1 an sur ad-site-i18n-sg.
+    if (pathname === "/tiktok/api/v3/bm/adsite/upload/" && req.method === "POST") {
+      hits.adSiteUpload++;
+      const raw = await readBody(req);
+      if (config.adSiteUploadFail) {
+        return json(res, 200, { code: 40010, msg: "Envoi ad-site refusé (simulation)" });
+      }
+      let uploadName = `bundle_${nextAdSite}`;
+      let fileBytes = raw;
+      let orgId = null;
+      let advertiserId = null;
+      try {
+        const contentType = req.headers["content-type"] || "";
+        const form = await new Response(raw, { headers: { "content-type": contentType } }).formData();
+        for (const key of ["Filedata", "file", "image_file"]) {
+          const file = form.get(key);
+          if (file && typeof file === "object") {
+            if (typeof file.name === "string") uploadName = file.name.replace(/\.image$/i, "");
+            if (typeof file.arrayBuffer === "function") {
+              fileBytes = Buffer.from(await file.arrayBuffer());
+            }
+            break;
+          }
+        }
+        if (form.get("org_id")) orgId = String(form.get("org_id"));
+        if (form.get("advertiser_id")) advertiserId = String(form.get("advertiser_id"));
+      } catch {
+        // corps non multipart : on garde les valeurs par défaut
+      }
+      const index = nextAdSite++;
+      const hash = crypto
+        .createHash("sha1")
+        .update(`${uploadName}:${index}:${Date.now()}`)
+        .digest("hex")
+        .slice(0, 16);
+      const key = `adsite-i18n-sg/20261227${hash}~tplv-d5opwmad15-ttam-origin.image`;
+      adSiteFiles.set(key, {
+        bytes: fileBytes,
+        name: uploadName,
+        createdAt: Date.now(),
+        orgId,
+        advertiserId,
+      });
+      const expires = Math.floor(Date.now() / 1000) + Number(config.adSiteExpiresSeconds || 0);
+      const url = `https://mockcdn.tiktok.test/${key}?lk3s=6d71dd51&x-expires=${expires}&x-signature=${hash}`;
+      return json(res, 200, {
+        code: 0,
+        data: {
+          url,
+          image_url: url,
+          web_uri: `adsite_${index}`,
+          name: uploadName,
+          size: fileBytes.length,
+        },
+      });
+    }
+
     // CDN d'images TikTok (simulation)
     if (pathname.startsWith("/cdn/")) {
       const rawName = decodeURIComponent(pathname.slice("/cdn/".length));
+      // Fichiers ad-site (.image) : réponse 206 Partial Content avec Range,
+      // comme le CDN TikTok lu par hls.js avec #EXT-X-BYTERANGE.
+      if (rawName.startsWith("adsite-i18n-sg/")) {
+        if (config.adSiteCdnFail) return text(res, 404, "Fichier ad-site introuvable");
+        const entry = adSiteFiles.get(rawName);
+        if (!entry) return text(res, 404, "Fichier ad-site introuvable");
+        const total = entry.bytes.length;
+        const common = {
+          "Content-Type": "application/octet-stream",
+          "Accept-Ranges": "bytes",
+          "Access-Control-Allow-Origin": "*",
+          "Cache-Control": "no-store",
+        };
+        const range = req.headers.range;
+        if (typeof range === "string" && range.trim()) {
+          const match = /^bytes=(\d*)-(\d*)$/.exec(range.trim());
+          let start = null;
+          let end = null;
+          if (match) {
+            if (match[1] === "") {
+              const suffix = Number(match[2]);
+              if (Number.isFinite(suffix) && suffix > 0) {
+                start = Math.max(0, total - suffix);
+                end = total - 1;
+              }
+            } else {
+              start = Number(match[1]);
+              end = match[2] === "" ? total - 1 : Math.min(total - 1, Number(match[2]));
+            }
+          }
+          if (
+            start === null ||
+            !Number.isSafeInteger(start) ||
+            !Number.isSafeInteger(end) ||
+            start < 0 ||
+            start > end ||
+            start >= total
+          ) {
+            res.writeHead(416, { "Content-Range": `bytes */${total}` });
+            return res.end();
+          }
+          hits.adSiteRange++;
+          const slice = entry.bytes.subarray(start, end + 1);
+          res.writeHead(206, {
+            ...common,
+            "Content-Range": `bytes ${start}-${end}/${total}`,
+            "Content-Length": slice.length,
+          });
+          return res.end(slice);
+        }
+        hits.adSiteFull++;
+        res.writeHead(200, { ...common, "Content-Length": total });
+        return res.end(entry.bytes);
+      }
       const webUri = rawName.split("~")[0];
       const image = images.get(webUri);
       if (!image || config.cdnFail) return text(res, 404, "Image CDN introuvable");

@@ -32,6 +32,17 @@ self.addEventListener("fetch", (event) => {
   if (event.request.method !== "GET") return;
   const url = new URL(event.request.url);
   if (!isTikTokCdnHost(url.hostname)) return;
+  // Fichiers ad-site (.image avec #EXT-X-BYTERANGE) : ce sont des octets TS
+  // bruts lus directement par hls.js avec l'en-tête Range. Le service worker
+  // ne doit ni les télécharger en entier ni les décoder comme un PNG : on
+  // laisse le navigateur gérer la requête (et sa réponse 206 Partial Content).
+  if (
+    event.request.headers.get("range") ||
+    url.pathname.includes("/ad-site") ||
+    /\.image$/i.test(url.pathname)
+  ) {
+    return;
+  }
   event.respondWith(handleSegment(event.request));
 });
 
