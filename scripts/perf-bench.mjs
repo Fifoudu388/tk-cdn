@@ -381,7 +381,6 @@ try {
     "/",
     "/login",
     "/style.css",
-    "/sw.js",
     "/js/library.js",
     "/js/media.js",
     "/js/contents.js",

@@ -1,6 +1,6 @@
 // Extraction du segment caché dans les pixels d'un PNG.
 // Script classique, sans dépendance, utilisable :
-//  - dans le service worker : importScripts("/js/png-payload.js") puis self.TkCdnPngPayload
+//  - côté serveur/tests : import de lib/png.js ou chargement de ce script global
 //  - dans Node : await import("./public/js/png-payload.js") puis globalThis.TkCdnPngPayload
 (function (root) {
   const PNG_SIG = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]);

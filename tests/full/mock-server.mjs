@@ -5,10 +5,10 @@ import fs from "node:fs";
 import http from "node:http";
 import zlib from "node:zlib";
 
-// Fichier JPEG fixe qui simule le réencodage TikTok d'un PNG envoyé sur
-// l'ad-site (TikTok décode l'image et la réencode en JPEG : les blocs privés
-// et tout ce qui suit l'EOI disparaissent). Un JPEG envoyé tel quel est, lui,
-// conservé octet pour octet par TikTok (commentaires FF FE compris).
+// Fichier JPEG fixe qui simule le réencodage TikTok d'un PNG ou d'un JPEG
+// envoyé sur l'ad-site (TikTok décode l'image et la réencode en JPEG : blocs
+// privés, commentaires et octets d'origine disparaissent). Un BMP 24 bits
+// valide est, lui, conservé octet pour octet par TikTok (`bmp2bmp`).
 const TIKTOK_REENCODED_JPEG = fs.readFileSync(
   new URL("./fixtures/tiktok-reencode.jpg", import.meta.url)
 );
@@ -258,6 +258,47 @@ function parseJpegUpload(buffer) {
   return { width, height, comments, commentBytes, format: "jpeg", size: buffer.length };
 }
 
+// Valide un BMP 24 bits (en-tête "BM", fichier complet, offset données 54,
+// DIB 40 octets, largeur/hauteur, 1 plan, 24 bits/pixel, compression 0, taille
+// de la zone pixels cohérente). Un BMP valide est accepté par l'ad-site et
+// conservé tel quel par TikTok.
+function parseBmpUpload(buffer) {
+  if (!Buffer.isBuffer(buffer) || buffer.length < 54) return null;
+  if (buffer[0] !== 0x42 || buffer[1] !== 0x4d) return null;
+  const fileSize = buffer.readUInt32LE(2);
+  const reserved = buffer.readUInt32LE(6);
+  const dataOffset = buffer.readUInt32LE(10);
+  const dibSize = buffer.readUInt32LE(14);
+  const width = buffer.readInt32LE(18);
+  const height = buffer.readInt32LE(22);
+  const planes = buffer.readUInt16LE(26);
+  const bpp = buffer.readUInt16LE(28);
+  const compression = buffer.readUInt32LE(30);
+  const imageSize = buffer.readUInt32LE(34);
+  if (reserved !== 0 || dataOffset !== 54 || dibSize !== 40) return null;
+  if (planes !== 1 || bpp !== 24 || compression !== 0) return null;
+  if (width < 1 || width > 10000 || height < 1 || height > 10000) return null;
+  const rowBytes = Math.ceil((width * 3) / 4) * 4;
+  const pixelBytes = rowBytes * height;
+  if (fileSize !== buffer.length || fileSize !== dataOffset + pixelBytes) return null;
+  if (imageSize !== 0 && imageSize !== pixelBytes) return null;
+  return {
+    width,
+    height,
+    bpp,
+    rowBytes,
+    dataOffset,
+    pixelBytes,
+    fileSize,
+    size: buffer.length,
+    format: "bmp",
+  };
+}
+
+function sha256Hex(buffer) {
+  return crypto.createHash("sha256").update(buffer).digest("hex");
+}
+
 function materialInfos() {
   return [...images.values()].map((image) => ({
     base_info: {
@@ -315,8 +356,16 @@ const server = http.createServer(async (req, res) => {
           orgId: entry.orgId,
           advertiserId: entry.advertiserId,
           jpeg: entry.jpeg,
-          uploadedBytes: entry.uploadedBytes,
+          bmp: entry.bmp,
+          format: entry.format,
+          sourceFormat: entry.sourceFormat,
+          reencoded: entry.reencoded,
           reencodedFromPng: entry.reencodedFromPng,
+          reencodedFromJpeg: entry.reencodedFromJpeg,
+          preserved: entry.preserved,
+          uploadedBytes: entry.uploadedBytes,
+          uploadedSha256: entry.uploadedSha256,
+          storedSha256: entry.storedSha256,
         })),
       });
     }
@@ -572,7 +621,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     // Envoi ad-site réel simulé (ads.tiktok.com Ads Manager) : reçoit un
-    // fichier .png dans le champ Filedata et renvoie la réponse réelle
+    // fichier dans le champ Filedata et renvoie la réponse réelle
     // { msg, code:0, data:{ image_info:{ web_uri }, url, uri }, extra:{} }.
     if (pathname === "/ads/mi/api/v2/i18n/material/image/upload/" && req.method === "POST") {
       hits.adSiteUpload++;
@@ -581,7 +630,7 @@ const server = http.createServer(async (req, res) => {
         return json(res, 200, { code: 40010, msg: "Envoi ad-site refusé (simulation)" });
       }
       let uploadName = `bundle_${nextAdSite}`;
-      let fileName = `${uploadName}.png`;
+      let fileName = `${uploadName}.bmp`;
       let fileType = null;
       let field = null;
       let fileBytes = raw;
@@ -593,7 +642,7 @@ const server = http.createServer(async (req, res) => {
           field = "Filedata";
           if (typeof file.name === "string") {
             fileName = file.name;
-            uploadName = file.name.replace(/\.png$/i, "");
+            uploadName = file.name.replace(/\.(png|jpe?g|bmp)$/i, "");
           }
           if (typeof file.type === "string") fileType = file.type;
           if (typeof file.arrayBuffer === "function") {
@@ -603,20 +652,27 @@ const server = http.createServer(async (req, res) => {
       } catch {
         // corps non multipart : on garde les valeurs par défaut
       }
-      // Comme l'endpoint réel : tout ce qui n'est pas une vraie image (PNG ou
-      // JPEG) est refusé (HTTP 200, code 50002 « Le tableau est incomplet. »).
-      // Un PNG valide est accepté puis réencodé en JPEG par TikTok : son bloc
-      // privé tkTs et ses pixels sont perdus. Un JPEG valide est conservé tel
-      // quel, commentaires FF FE compris (méthode Vodix).
+      // Comme l'endpoint réel : tout ce qui n'est pas une vraie image (PNG,
+      // JPEG ou BMP) est refusé (HTTP 200, code 50002 « Le tableau est
+      // incomplet. »). TikTok recompresse les PNG et les JPEG en JPEG (bloc
+      // privé tkTs, commentaires et pixels perdus) mais laisse les BMP 24 bits
+      // intacts (`bmp2bmp`).
       const uploadedPng = parsePngUpload(fileBytes);
       const uploadedJpeg = uploadedPng ? null : parseJpegUpload(fileBytes);
-      if (!uploadedPng && !uploadedJpeg) {
+      const uploadedBmp = uploadedPng || uploadedJpeg ? null : parseBmpUpload(fileBytes);
+      if (!uploadedPng && !uploadedJpeg && !uploadedBmp) {
         hits.adSiteInvalid++;
         return json(res, 200, { msg: "Le tableau est incomplet.", code: 50002, data: {}, extra: {} });
       }
-      const reencodedFromPng = Boolean(uploadedPng);
-      const storedBytes = reencodedFromPng ? TIKTOK_REENCODED_JPEG : fileBytes;
-      const jpeg = reencodedFromPng ? parseJpegUpload(storedBytes) : uploadedJpeg;
+      const reencoded = !uploadedBmp;
+      const sourceFormat = uploadedBmp ? "bmp" : uploadedPng ? "png" : "jpeg";
+      const reencodedFromPng = sourceFormat === "png";
+      const reencodedFromJpeg = sourceFormat === "jpeg";
+      const storedBytes = reencoded ? TIKTOK_REENCODED_JPEG : fileBytes;
+      const jpeg = reencoded ? parseJpegUpload(storedBytes) : null;
+      const bmp = uploadedBmp || null;
+      const format = reencoded ? "jpeg" : "bmp";
+      const preserved = storedBytes.equals(fileBytes);
       const index = nextAdSite++;
       const hash = crypto
         .createHash("sha1")
@@ -628,12 +684,20 @@ const server = http.createServer(async (req, res) => {
       adSiteFiles.set(key, {
         bytes: storedBytes,
         uploadedBytes: fileBytes.length,
+        uploadedSha256: sha256Hex(fileBytes),
+        storedSha256: sha256Hex(storedBytes),
+        reencoded,
         reencodedFromPng,
+        reencodedFromJpeg,
+        sourceFormat,
+        format,
+        preserved,
         name: uploadName,
         fileName,
         fileType,
         field,
         jpeg,
+        bmp,
         csrf: String(req.headers["x-csrftoken"] || ""),
         origin: String(req.headers["origin"] || ""),
         referer: String(req.headers["referer"] || ""),
@@ -645,6 +709,7 @@ const server = http.createServer(async (req, res) => {
       });
       const expires = Math.floor(Date.now() / 1000) + Number(config.adSiteExpiresSeconds || 0);
       const signedUrl = `https://mockcdn.tiktok.test/${key}?lk3s=6d71dd51&x-expires=${expires}&x-signature=${hash}`;
+      const info = uploadedBmp || jpeg;
       return json(res, 200, {
         msg: "success",
         code: 0,
@@ -652,9 +717,9 @@ const server = http.createServer(async (req, res) => {
           image_info: {
             hash,
             name: fileName,
-            format: "jpeg",
-            height: jpeg.height,
-            width: jpeg.width,
+            format,
+            height: info.height,
+            width: info.width,
             size: storedBytes.length,
             web_uri: webUri,
             web_uri_v2: webUri,
@@ -773,8 +838,14 @@ const server = http.createServer(async (req, res) => {
         const entry = adSiteFiles.get(rawName);
         if (!entry) return text(res, 404, "Fichier ad-site introuvable");
         const total = entry.bytes.length;
+        const isBmp = entry.format === "bmp";
+        // En-têtes du CDN TikTok ad-site observés sur un vrai BIM Vodix :
+        // image/bmp + imagex-fmt bmp2bmp + x-length + CORS *, Range 206 avec
+        // Content-Range. Les JPEG recompressés restent en image/jpeg.
         const common = {
-          "Content-Type": "image/jpeg",
+          "Content-Type": isBmp ? "image/bmp" : "image/jpeg",
+          "imagex-fmt": isBmp ? "bmp2bmp" : "jpeg2jpeg",
+          "x-length": String(total),
           "Accept-Ranges": "bytes",
           "Access-Control-Allow-Origin": "*",
           "Cache-Control": "no-store",
@@ -808,11 +879,10 @@ const server = http.createServer(async (req, res) => {
             return res.end();
           }
           hits.adSiteRange++;
-          // TikTok CDN répond 206 avec les octets à partir de start, sans
-          // toujours envoyer Content-Range, et s'arrête au bout du fichier.
           const slice = entry.bytes.subarray(start, end + 1);
           res.writeHead(206, {
             ...common,
+            "Content-Range": `bytes ${start}-${end}/${total}`,
             "Content-Length": slice.length,
           });
           return res.end(slice);

@@ -174,26 +174,6 @@ async function watchProcessing(publicPlay) {
   await poll();
 }
 
-async function ensureServiceWorker() {
-  if (!("serviceWorker" in navigator)) {
-    throw new Error("Ce navigateur ne supporte pas les service workers.");
-  }
-
-  await navigator.serviceWorker.register("/sw.js", { scope: "/" });
-  await navigator.serviceWorker.ready;
-
-  if (navigator.serviceWorker.controller) return;
-
-  await new Promise((resolve) => {
-    navigator.serviceWorker.addEventListener("controllerchange", resolve, { once: true });
-    setTimeout(resolve, 4000);
-  });
-
-  if (!navigator.serviceWorker.controller) {
-    throw new Error("Le service worker n'a pas pris le contrôle de la page. Rechargez la page.");
-  }
-}
-
 async function main() {
   const params = new URLSearchParams(window.location.search);
   // Mode public : le serveur injecte soit un jeton de lecture éphémère lié à
@@ -254,13 +234,6 @@ async function main() {
   const query = isPublic ? `?t=${encodeURIComponent(publicPlay.token)}` : "";
   const manifestUrl = `${basePath}/master.m3u8${query}`;
 
-  // Le service worker (décodage des PNG TikTok en segments .ts) et le contrôle
-  // de la playlist sont indépendants : les deux partent en même temps pour
-  // économiser un aller-retour réseau avant le démarrage de hls.js.
-  const swReady = ensureServiceWorker().then(
-    () => null,
-    (err) => err
-  );
   // Le serveur peut répondre 422 URLS_PENDING (couverture TikTok incomplète :
   // pages lues, segments restants, pause éventuelle) ou 503/502 pendant qu'il
   // prépare les URLs : on affiche la progression et on réessaie avec un délai
@@ -310,15 +283,6 @@ async function main() {
     }
     return last;
   })();
-
-  const swError = await swReady;
-  if (swError) {
-    return fail(
-      isPublic
-        ? "Ce navigateur ne peut pas lire les segments directement depuis le CDN TikTok : service worker indisponible."
-        : swError.message
-    );
-  }
 
   if (!window.Hls || !Hls.isSupported()) {
     return fail("hls.js n'est pas disponible ou n'est pas supporté par ce navigateur.");

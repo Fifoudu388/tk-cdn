@@ -12,19 +12,20 @@ import { spawn, spawnSync } from "node:child_process";
 import { createZip, readZip, sanitizeArchiveBundles } from "../../lib/archive.js";
 import { createPublicPlayToken } from "../../lib/media.js";
 import { embedSegment, extractSegment } from "../../lib/png.js";
-import "../../public/js/jpeg-blocks.js";
 import { parseEnvContent } from "../../lib/env.js";
 import { validateWorkerPlaylist } from "../../lib/workers.js";
 import {
   buildBundlePlaylist,
-  BUNDLE_BLOCK_BYTES,
-  BUNDLE_CHUNK_BYTES,
-  BUNDLE_EOI_BYTES,
+  BUNDLE_BMP_DATA_OFFSET,
+  BUNDLE_BMP_HEADER_BYTES,
+  BUNDLE_BMP_MAX_FILE_BYTES,
+  BUNDLE_BMP_ROW_BYTES,
+  BUNDLE_BMP_WIDTH,
   SegmentBundler,
-  bundleEncodedLength,
-  bundleJpegHeader,
-  bundleJpegHeaderLength,
-  bundleRangeLength,
+  bundleBmpHeader,
+  bundleBmpHeaderLength,
+  bundleBmpHeightForFileSize,
+  bundleBmpLayout,
 } from "../../lib/bundle.js";
 import {
   buildFallbackPlaylist,
@@ -386,64 +387,76 @@ function cdnSegmentUrls(playlistText) {
     .filter((line) => line && !line.startsWith("#"));
 }
 
-// Analyse le JPEG d'un bundle ad-site : image de base valide, commentaires
-// FF FE de 188 octets devant chaque tranche (format Vodix), EOI final.
-function inspectAdSiteBundleJpeg(buffer) {
+// Analyse le BMP d'un bundle ad-site : en-tête BMP 24 bits valide ("BM",
+// offset données 54, DIB 40, largeur 3128, 24 bits/pixel, compression 0,
+// fichier complet cohérent avec la zone pixels).
+function inspectAdSiteBundleBmp(buffer) {
   const result = {
     valid: false,
-    startsJpeg: false,
-    endsEoi: false,
-    baseMatches: false,
-    comments: 0,
-    commentBytes: 0,
+    startsBm: false,
+    headerValid: false,
+    sizeValid: false,
+    width: 0,
+    height: 0,
+    bpp: 0,
+    dataOffset: 0,
+    pixelBytes: 0,
+    fileSize: 0,
     size: 0,
   };
-  if (!Buffer.isBuffer(buffer) || buffer.length < 20) return result;
+  if (!Buffer.isBuffer(buffer) || buffer.length < 54) return result;
   result.size = buffer.length;
-  result.startsJpeg = buffer[0] === 0xff && buffer[1] === 0xd8;
-  result.endsEoi = buffer[buffer.length - 2] === 0xff && buffer[buffer.length - 1] === 0xd9;
-  const header = bundleJpegHeader();
-  result.baseMatches =
-    buffer.length >= header.length && buffer.subarray(0, header.length).equals(header);
-  if (!result.startsJpeg || !result.endsEoi || !result.baseMatches) return result;
-  let offset = header.length;
-  while (offset < buffer.length - 2) {
-    if (buffer[offset] !== 0xff || buffer[offset + 1] !== 0xfe) break;
-    if (offset + BUNDLE_BLOCK_BYTES > buffer.length - 2) return result;
-    const length = buffer.readUInt16BE(offset + 2);
-    const chunkLength = length - (BUNDLE_BLOCK_BYTES - 2);
-    if (chunkLength < 1 || chunkLength > BUNDLE_CHUNK_BYTES) break;
-    if (offset + 2 + length > buffer.length - 2) break;
-    for (let i = offset + 4; i < offset + BUNDLE_BLOCK_BYTES; i++) {
-      if (buffer[i] !== 0) return result;
-    }
-    result.comments++;
-    result.commentBytes += length;
-    offset += 2 + length;
-  }
-  result.valid = offset === buffer.length - 2;
+  result.startsBm = buffer[0] === 0x42 && buffer[1] === 0x4d;
+  if (!result.startsBm) return result;
+  result.fileSize = buffer.readUInt32LE(2);
+  const reserved = buffer.readUInt32LE(6);
+  result.dataOffset = buffer.readUInt32LE(10);
+  const dibSize = buffer.readUInt32LE(14);
+  result.width = buffer.readInt32LE(18);
+  result.height = buffer.readInt32LE(22);
+  const planes = buffer.readUInt16LE(26);
+  result.bpp = buffer.readUInt16LE(28);
+  const compression = buffer.readUInt32LE(30);
+  result.pixelBytes = buffer.readUInt32LE(34);
+  const rowBytes = Math.ceil((result.width * 3) / 4) * 4;
+  result.headerValid =
+    reserved === 0 &&
+    result.dataOffset === BUNDLE_BMP_HEADER_BYTES &&
+    dibSize === 40 &&
+    result.width === BUNDLE_BMP_WIDTH &&
+    result.height > 0 &&
+    result.height <= 3124 &&
+    planes === 1 &&
+    result.bpp === 24 &&
+    compression === 0 &&
+    result.pixelBytes === rowBytes * result.height &&
+    result.fileSize === BUNDLE_BMP_HEADER_BYTES + result.pixelBytes;
+  result.sizeValid = result.fileSize === buffer.length;
+  result.valid = result.startsBm && result.headerValid && result.sizeValid;
   return result;
 }
 
-// Lit une plage #EXT-X-BYTERANGE sur le CDN TikTok simulé comme le service
-// worker : récupère la réponse 206 (sans Content-Range, éventuellement jusqu'à
-// la fin du fichier), l'extrait, puis retire les blocs de marqueur de 188 o.
+// Lit une plage #EXT-X-BYTERANGE sur le CDN TikTok simulé, directement comme
+// hls.js dans le navigateur (aucun service worker, aucun retrait de bloc).
 async function readAdSiteRange(url, offset, length) {
   const parsed = new URL(url);
   const res = await fetch(`${MOCK_BASE}/cdn${parsed.pathname}${parsed.search}`, {
     headers: { Range: `bytes=${offset}-${offset + length - 1}` },
   });
   const raw = Buffer.from(await res.arrayBuffer());
-  const sliced = Buffer.from(
-    globalThis.TkCdnJpegBlocks.sliceRange(raw, {
-      status: res.status,
-      contentRange: res.headers.get("content-range") || "",
-      start: offset,
-      end: offset + length - 1,
-    })
+  return { res, raw };
+}
+
+// Empreinte des trames vidéo décodées par FFmpeg (identique si le flux
+// décodé est identique, quels que soient le conteneur et les horodatages).
+function ffmpegDecodedVideoHash(filePath) {
+  const res = spawnSync(
+    FFMPEG,
+    ["-v", "error", "-i", filePath, "-map", "0:v:0", "-f", "hash", "-hash", "sha256", "-"],
+    { encoding: "utf8", maxBuffer: 16 * 1024 * 1024 }
   );
-  const clean = Buffer.from(globalThis.TkCdnJpegBlocks.stripBlocks(sliced));
-  return { res, raw, sliced, clean };
+  if (res.status !== 0) return null;
+  return /SHA256=([0-9a-f]+)/.exec(res.stdout || "")?.[1] || null;
 }
 
 // Lit le premier segment directement sur le CDN TikTok simulé, comme le ferait
@@ -1098,10 +1111,13 @@ try {
   const playA2 = visitA2.play;
   eq((await anon.request("GET", "/js/player.js")).status, 200, "Script du player accessible sans session");
   eq((await anon.request("GET", "/vendor/hls.min.js")).status, 200, "hls.js accessible sans session");
-  eq((await anon.request("GET", "/sw.js")).status, 200, "Service worker accessible sans session");
   eq((await anon.request("GET", "/js/png-payload.js")).status, 200, "Décodeur PNG accessible sans session");
-  const jpegBlocksRes = await anon.request("GET", "/js/jpeg-blocks.js");
-  check(jpegBlocksRes.status === 200 && String(jpegBlocksRes.data).includes("TkCdnJpegBlocks") && String(jpegBlocksRes.data).includes("stripBlocks"), "Retrait des blocs JPEG accessible sans session (service worker)");
+  const swRemovedRes = await anon.request("GET", "/sw.js");
+  const jpegBlocksRemovedRes = await anon.request("GET", "/js/jpeg-blocks.js");
+  check(
+    [401, 404].includes(swRemovedRes.status) && [401, 404].includes(jpegBlocksRemovedRes.status),
+    "Service worker et js/jpeg-blocks.js supprimés (plus servis, lecture directe par hls.js)"
+  );
 
   console.log("2a-bis. Page et API de statut publiques");
   const statusPageAnon = await anon.request("GET", "/status.html");
@@ -9340,15 +9356,15 @@ console.log(JSON.stringify({
         "If-None-Match": cssBr.headers.etag,
       });
       check(css304.status === 304 && css304.body.length === 0 && Boolean(cssBr.headers.etag), "Asset : ETag et réponse 304 sans corps");
-      const swRes = await rawHttp("/sw.js", { "Accept-Encoding": "identity" });
-      const swText = Buffer.from(swRes.body || "").toString("utf8");
+      const swRes = await rawHttp("/sw.js", { cookie: admin13.cookie, "Accept-Encoding": "identity" });
+      const jpegBlocksRes = await rawHttp("/js/jpeg-blocks.js", { cookie: admin13.cookie, "Accept-Encoding": "identity" });
+      const playerSwSource = fs.readFileSync(path.join(ROOT, "public", "js", "player.js"), "utf8");
       check(
-        swRes.status === 200 &&
-          swRes.headers["cache-control"] === "no-cache" &&
-          swText.includes("/js/jpeg-blocks.js") &&
-          swText.includes("stripBlocks") &&
-          swText.includes("handleAdSiteRange"),
-        "Service worker : servi avec no-cache, intercepte les Range ad-site et retire les blocs JPEG"
+        swRes.status === 404 &&
+          jpegBlocksRes.status === 404 &&
+          !/serviceWorker/.test(playerSwSource) &&
+          !/sw\.js/.test(playerSwSource),
+        "Plus de service worker : sw.js et js/jpeg-blocks.js absents, le player ne les enregistre plus"
       );
       const hlsIdentity = await rawHttp("/vendor/hls.min.js", { "Accept-Encoding": "identity" });
       const hlsBr = await rawHttp("/vendor/hls.min.js", { "Accept-Encoding": "br" });
@@ -14282,87 +14298,107 @@ process.exit(0);`,
     const unitJob = { id: unitId, token: unitToken, segDuration: 2 };
     const s0 = Buffer.alloc(400, 0x47);
     const s1 = Buffer.alloc(350, 0x48);
-    const baseLen = bundleJpegHeaderLength();
-    const threshold = baseLen + bundleEncodedLength(400) + bundleEncodedLength(600) + BUNDLE_EOI_BYTES;
-    const bundler = new SegmentBundler({ jobId: unitId, maxBytes: threshold, maxSegments: 8 });
-    bundler.push("seg_00000.ts", s0);
+    const defaultLayout = bundleBmpLayout(30 * 1024 * 1024);
+    const defaultHeader = bundleBmpHeader(defaultLayout);
     check(
-      bundler.count === 1 &&
+      defaultLayout.width === BUNDLE_BMP_WIDTH &&
+        defaultLayout.width === 3128 &&
+        defaultLayout.height === 3124 &&
+        defaultLayout.pixelBytes === 29_315_616 &&
+        defaultLayout.fileBytes === 29_315_670 &&
+        defaultLayout.fileBytes === BUNDLE_BMP_MAX_FILE_BYTES &&
+        defaultLayout.fileBytes === 54 + 3128 * 3124 * 3 &&
+        bundleBmpHeightForFileSize(defaultLayout.fileBytes) === 3124 &&
+        defaultHeader.length === 54 &&
+        defaultHeader[0] === 0x42 &&
+        defaultHeader[1] === 0x4d &&
+        defaultHeader.readUInt32LE(2) === defaultLayout.fileBytes &&
+        defaultHeader.readUInt32LE(6) === 0 &&
+        defaultHeader.readUInt32LE(10) === 54 &&
+        defaultHeader.readUInt32LE(14) === 40 &&
+        defaultHeader.readInt32LE(18) === 3128 &&
+        defaultHeader.readInt32LE(22) === 3124 &&
+        defaultHeader.readUInt16LE(26) === 1 &&
+        defaultHeader.readUInt16LE(28) === 24 &&
+        defaultHeader.readUInt32LE(30) === 0 &&
+        defaultHeader.readUInt32LE(34) === 29_315_616 &&
+        bundleBmpHeaderLength() === 54,
+      "BMP Vodix par défaut : en-tête 24 bits valide 3128×3124 (54 o + 29 315 616 o de pixels = 29 315 670 o), offset données 54"
+    );
+    const smallMax = BUNDLE_BMP_HEADER_BYTES + BUNDLE_BMP_ROW_BYTES;
+    const smallLayout = bundleBmpLayout(smallMax);
+    const bundler = new SegmentBundler({ jobId: unitId, maxBytes: smallMax, maxSegments: 8 });
+    bundler.push("seg_00000.ts", s0);
+    const remaining = smallLayout.pixelBytes - 400;
+    check(
+      smallLayout.height === 1 &&
+        bundler.count === 1 &&
         bundler.currentBytes === 400 &&
-        !bundler.wouldOverflow(600) &&
-        bundler.wouldOverflow(601) &&
+        !bundler.wouldOverflow(remaining) &&
+        bundler.wouldOverflow(remaining + 1) &&
         !bundler.shouldFlush(),
-      "Bundler ad-site : un segment suivant qui dépasse la taille réelle du JPEG déclenche l'envoi du bundle courant"
+      "Bundler ad-site : un segment suivant qui dépasse la zone pixels du BMP déclenche l'envoi du bundle courant"
     );
     bundler.push("seg_00001.ts", s1);
     const b0 = bundler.take();
-    const jpeg0 = inspectAdSiteBundleJpeg(b0?.buffer);
-    const dataOffset = baseLen + BUNDLE_BLOCK_BYTES;
-    const secondOffset = dataOffset + 400 + BUNDLE_BLOCK_BYTES;
+    const bmp0 = inspectAdSiteBundleBmp(b0?.buffer);
+    const dataOffset = BUNDLE_BMP_DATA_OFFSET;
+    const secondOffset = dataOffset + 400;
     check(
       b0 &&
         b0.id === "bundle_00000" &&
         b0.name === `${unitId}-bundle_00000.image` &&
         b0.bytes === b0.buffer.length &&
-        b0.bytes === baseLen + bundleEncodedLength(400) + bundleEncodedLength(350) + BUNDLE_EOI_BYTES &&
+        b0.bytes === smallLayout.fileBytes &&
+        b0.bytes === 54 + 9384 &&
         b0.segments.length === 2 &&
         b0.segments[0].offset === dataOffset &&
         b0.segments[0].length === 400 &&
         b0.segments[1].offset === secondOffset &&
         b0.segments[1].length === 350 &&
         bundler.take() === null,
-      "Bundler ad-site : deux segments contigus dans un seul JPEG (plage après le bloc de 188 o, bloc suivant entre les deux)"
+      "Bundler ad-site : deux segments concaténés dans un seul BMP à partir de l'offset 54 (offsets absolus, longueurs = octets TS, sans bloc)"
     );
+    const paddingStart = secondOffset + 350;
     check(
-      jpeg0.valid &&
-        jpeg0.startsJpeg &&
-        jpeg0.endsEoi &&
-        jpeg0.baseMatches &&
-        jpeg0.comments === 2 &&
+      bmp0.valid &&
+        bmp0.startsBm &&
+        bmp0.width === 3128 &&
+        bmp0.height === 1 &&
+        bmp0.bpp === 24 &&
+        bmp0.dataOffset === 54 &&
+        bmp0.pixelBytes === 9384 &&
+        bmp0.fileSize === 54 + 9384 &&
         b0.buffer.subarray(b0.segments[0].offset, b0.segments[0].offset + 400).equals(s0) &&
-        b0.buffer.subarray(b0.segments[1].offset, b0.segments[1].offset + 350).equals(s1),
-      "Bundler ad-site : le fichier envoyé est un vrai JPEG (en-tête 640×640, commentaires FF FE, EOI) avec les octets TS intacts aux offsets #EXT-X-BYTERANGE"
+        b0.buffer.subarray(b0.segments[1].offset, b0.segments[1].offset + 350).equals(s1) &&
+        b0.buffer.subarray(paddingStart).every((byte) => byte === 0),
+      "Bundler ad-site : le fichier envoyé est un vrai BMP 24 bits (en-tête 54 o, zone pixels complétée par du bourrage à zéro) avec les octets TS intacts aux offsets #EXT-X-BYTERANGE"
     );
-    // Segment plus long qu'une tranche (65 236 o) : blocs de 188 o entre les
-    // tranches, retirés par le lecteur (comme Vodix Blocks).
-    const bigPayload = Buffer.alloc(BUNDLE_CHUNK_BYTES * 3 + 500);
+    // Segment de plusieurs centaines de Ko : concaténé brut dans la zone
+    // pixels du BMP (aucune tranche ni bloc intermédiaire à retirer).
+    const bigPayload = Buffer.alloc(188 * 347 * 3 + 500);
     for (let i = 0; i < bigPayload.length; i++) bigPayload[i] = (i * 31 + 7) & 0xff;
-    const bigBundler = new SegmentBundler({ jobId: unitId, maxBytes: 10_000_000, maxSegments: 8 });
+    const bigLayout = bundleBmpLayout(1024 * 1024);
+    const bigBundler = new SegmentBundler({ jobId: unitId, maxBytes: 1024 * 1024, maxSegments: 8 });
     bigBundler.push("seg_00009.ts", bigPayload);
     const bigBundle = bigBundler.take();
     const bigSeg = bigBundle.segments[0];
-    const bigRange = bigBundle.buffer.subarray(bigSeg.offset, bigSeg.offset + bigSeg.length);
-    const bigClean = Buffer.from(globalThis.TkCdnJpegBlocks.stripBlocks(bigRange));
-    const bigJpeg = inspectAdSiteBundleJpeg(bigBundle.buffer);
+    const bigBmp = inspectAdSiteBundleBmp(bigBundle.buffer);
     check(
-      bigSeg.length === bundleRangeLength(bigPayload.length) &&
-        bigSeg.length === bigPayload.length + 3 * BUNDLE_BLOCK_BYTES &&
-        globalThis.TkCdnJpegBlocks.hasBlocks(bigRange) &&
-        bigClean.length === bigPayload.length &&
-        bigClean.equals(bigPayload) &&
-        bigJpeg.valid &&
-        bigJpeg.comments === 4,
-      "Format Vodix : segment de 3 tranches + 500 o, 4 blocs COM de 188 o dans le JPEG, blocs internes retirés à l'identique (octets TS retrouvés)"
+      bigSeg.offset === 54 &&
+        bigSeg.length === bigPayload.length &&
+        bigBundle.bytes === bigLayout.fileBytes &&
+        bigBundle.buffer
+          .subarray(bigSeg.offset, bigSeg.offset + bigSeg.length)
+          .equals(bigPayload) &&
+        bigBundle.buffer.subarray(bigSeg.offset + bigSeg.length).every((byte) => byte === 0) &&
+        bigBmp.valid &&
+        bigBmp.height === bigLayout.height &&
+        bigBmp.height === 111 &&
+        bigBmp.pixelBytes === bigLayout.pixelBytes,
+      "Format BMP : segment de plusieurs centaines de Ko placé brut à l'offset 54 (offset/length exacts, padding zéro jusqu'à la fin de la zone pixels)"
     );
-    const rangeStart = 1000;
-    const rangeEnd = rangeStart + bigSeg.length - 1;
-    const sliced206 = Buffer.from(
-      globalThis.TkCdnJpegBlocks.sliceRange(
-        Buffer.concat([bigRange, Buffer.from([0xaa, 0xbb, 0xcc])]),
-        { status: 206, contentRange: "", start: rangeStart, end: rangeEnd }
-      )
-    );
-    const sliced200 = Buffer.from(
-      globalThis.TkCdnJpegBlocks.sliceRange(
-        Buffer.concat([Buffer.alloc(500, 1), bigRange, Buffer.alloc(50, 2)]),
-        { status: 200, contentRange: "", start: 500, end: 500 + bigSeg.length - 1 }
-      )
-    );
-    check(
-      sliced206.equals(bigRange) && sliced200.equals(bigRange),
-      "Lecture Range tolérante : réponse 206 sans Content-Range (même avec octets suivants) et réponse 200 complète découpées exactement"
-    );
-    const bundler2 = new SegmentBundler({ jobId: unitId, maxBytes: 10_000_000, maxSegments: 2 });
+    const bundler2 = new SegmentBundler({ jobId: unitId, maxBytes: 1_000_000, maxSegments: 2 });
     bundler2.push("seg_00000.ts", s0);
     const beforeSecond = bundler2.shouldFlush();
     bundler2.push("seg_00001.ts", s1);
@@ -14407,7 +14443,7 @@ process.exit(0);`,
         built.includes(`#EXT-X-BYTERANGE:400@${dataOffset}\n${unitId}-bundle_00000.image`) &&
         built.includes(`#EXT-X-BYTERANGE:350@${secondOffset}\n${unitId}-bundle_00000.image`) &&
         !/https?:\/\//.test(built),
-      "Playlist bundle : version 7, #EXT-X-BYTERANGE par segment (offsets dans le JPEG), même fichier .image réutilisé, aucune URL signée stockée"
+      "Playlist bundle : version 7, #EXT-X-BYTERANGE par segment (offsets dans le BMP), même fichier .image réutilisé, aucune URL signée stockée"
     );
     check(
       validateWorkerPlaylist(built, bundleJob) === null &&
@@ -14547,12 +14583,27 @@ process.exit(0);`,
       "Mock TikTok comme en production : un PNG valide contenant les segments est réencodé en JPEG, son bloc privé tkTs et ses pixels sont perdus"
     );
 
-    // Mock TikTok : un JPEG Vodix envoyé tel quel est conservé octet pour
-    // octet, commentaires FF FE compris, et la lecture Range est fidèle.
+    // Mock TikTok : un JPEG valide (même avec commentaires) est recompressé
+    // en JPEG fixe, comme en production : ses commentaires et octets d'origine
+    // sont perdus.
+    const jpegFixture = fs.readFileSync(
+      path.join(ROOT, "tests", "full", "fixtures", "tiktok-reencode.jpg")
+    );
+    const jpegSecret = Buffer.from("VODIX-JPEG-SECRET");
+    const jpegComment = Buffer.alloc(4 + jpegSecret.length);
+    jpegComment[0] = 0xff;
+    jpegComment[1] = 0xfe;
+    jpegComment.writeUInt16BE(jpegSecret.length + 2, 2);
+    jpegSecret.copy(jpegComment, 4);
+    const jpegWithSecret = Buffer.concat([
+      jpegFixture.subarray(0, jpegFixture.length - 2),
+      jpegComment,
+      jpegFixture.subarray(jpegFixture.length - 2),
+    ]);
     const jpegForm = new FormData();
     jpegForm.append(
       "Filedata",
-      new Blob([b0.buffer], { type: "image/jpeg" }),
+      new Blob([jpegWithSecret], { type: "image/jpeg" }),
       `${unitId}-bundle_00000.jpg`
     );
     const jpegUploadRes = await fetch(
@@ -14567,34 +14618,102 @@ process.exit(0);`,
     const jpegBytes = jpegGet ? Buffer.from(await jpegGet.arrayBuffer()) : Buffer.alloc(0);
     const stateJpeg = await mockState();
     const jpegFile = stateJpeg.adSiteFiles.find((file) => file.fileName === `${unitId}-bundle_00000.jpg`);
-    const jpegRange0 = jpegUrl
-      ? await readAdSiteRange(jpegUrl, b0.segments[0].offset, b0.segments[0].length)
-      : null;
     check(
       jpegUploadRes.status === 200 &&
         jpegJson.code === 0 &&
+        jpegFile?.reencoded === true &&
         jpegFile?.reencodedFromPng === false &&
+        jpegFile?.reencodedFromJpeg === true &&
+        jpegFile?.preserved === false &&
+        jpegFile?.sourceFormat === "jpeg" &&
+        jpegFile?.format === "jpeg" &&
         jpegFile?.jpeg?.format === "jpeg" &&
         jpegFile?.jpeg?.width === 640 &&
         jpegFile?.jpeg?.height === 640 &&
-        jpegFile?.jpeg?.comments === 3 &&
         jpegGet?.status === 200 &&
         /image\/jpeg/.test(String(jpegGet.headers.get("content-type") || "")) &&
-        jpegBytes.equals(b0.buffer) &&
-        jpegRange0?.res.status === 206 &&
-        !String(jpegRange0?.res.headers.get("content-range") || "").includes("bytes") &&
-        jpegRange0?.raw.length === b0.segments[0].length &&
-        jpegRange0?.clean.equals(s0),
-      "Mock TikTok comme Vodix : le JPEG envoyé est conservé octet pour octet (commentaires compris), Range 206 sans Content-Range rend les octets TS exacts"
+        String(jpegGet.headers.get("imagex-fmt") || "") === "jpeg2jpeg" &&
+        jpegBytes.equals(jpegFixture) &&
+        jpegBytes.length !== jpegWithSecret.length &&
+        !jpegBytes.includes(jpegSecret),
+      "Mock TikTok comme en production : un JPEG valide avec commentaires est recompressé en JPEG (commentaires et octets d'origine perdus, imagex-fmt jpeg2jpeg)"
     );
 
-    // Refus réel simulé : un fichier qui n'est ni PNG ni JPEG envoyé à
+    // Aller-retour réel BMP : upload .bmp image/bmp, lien signé TikTok du même
+    // gabarit, fichier conservé octet pour octet, Range 206 fidèle, octets TS
+    // exacts aux offsets #EXT-X-BYTERANGE.
+    const bmpForm = new FormData();
+    bmpForm.append(
+      "Filedata",
+      new Blob([b0.buffer], { type: "image/bmp" }),
+      `${unitId}-bundle_00000.bmp`
+    );
+    const bmpUploadRes = await fetch(
+      `${MOCK_BASE}/ads/mi/api/v2/i18n/material/image/upload/?aadvid=7721009989862866996&is_compressed=0`,
+      { method: "POST", body: bmpForm }
+    );
+    const bmpJson = await bmpUploadRes.json().catch(() => ({}));
+    const bmpUrl = bmpJson?.data?.url || "";
+    const bmpGet = bmpUrl
+      ? await fetch(bmpUrl.replace("https://mockcdn.tiktok.test", `${MOCK_BASE}/cdn`))
+      : null;
+    const bmpBytes = bmpGet ? Buffer.from(await bmpGet.arrayBuffer()) : Buffer.alloc(0);
+    const stateBmp = await mockState();
+    const bmpFile = stateBmp.adSiteFiles.find(
+      (file) => file.fileName === `${unitId}-bundle_00000.bmp`
+    );
+    const bmpRange0 = bmpUrl
+      ? await readAdSiteRange(bmpUrl, b0.segments[0].offset, b0.segments[0].length)
+      : null;
+    const bmpRange1 = bmpUrl
+      ? await readAdSiteRange(bmpUrl, b0.segments[1].offset, b0.segments[1].length)
+      : null;
+    check(
+      bmpUploadRes.status === 200 &&
+        bmpJson.code === 0 &&
+        /^https:\/\/mockcdn\.tiktok\.test\/ad-site-i18n-sg\/[0-9a-f]+~tplv-d5opwmad15-ttam-origin\.image\?lk3s=6d71dd51&x-expires=\d+&x-signature=[0-9a-f]+$/.test(
+          bmpUrl
+        ) &&
+        bmpFile?.reencoded === false &&
+        bmpFile?.preserved === true &&
+        bmpFile?.sourceFormat === "bmp" &&
+        bmpFile?.format === "bmp" &&
+        bmpFile?.fileType === "image/bmp" &&
+        /-bundle_\d{5}\.bmp$/.test(bmpFile?.fileName || "") &&
+        bmpFile?.bmp?.width === 3128 &&
+        bmpFile?.bmp?.height === smallLayout.height &&
+        bmpFile?.bmp?.bpp === 24 &&
+        bmpFile?.bmp?.fileSize === b0.bytes &&
+        bmpFile?.uploadedBytes === b0.bytes &&
+        bmpFile?.uploadedSha256 === bmpFile?.storedSha256 &&
+        bmpGet?.status === 200 &&
+        String(bmpGet.headers.get("content-type") || "") === "image/bmp" &&
+        String(bmpGet.headers.get("imagex-fmt") || "") === "bmp2bmp" &&
+        String(bmpGet.headers.get("x-length") || "") === String(b0.bytes) &&
+        String(bmpGet.headers.get("access-control-allow-origin") || "") === "*" &&
+        bmpBytes.equals(b0.buffer),
+      "Aller-retour réel BMP : envoi .bmp image/bmp, lien signé ~tplv-d5opwmad15-ttam-origin.image, fichier servi en image/bmp bmp2bmp identique octet pour octet au BMP envoyé (taille x-length conservée)"
+    );
+    check(
+      bmpRange0?.res.status === 206 &&
+        String(bmpRange0.res.headers.get("content-range") || "") ===
+          `bytes ${b0.segments[0].offset}-${b0.segments[0].offset + b0.segments[0].length - 1}/${b0.bytes}` &&
+        String(bmpRange0.res.headers.get("content-type") || "") === "image/bmp" &&
+        bmpRange0.raw.equals(s0) &&
+        bmpRange1?.res.status === 206 &&
+        bmpRange1.raw.equals(s1) &&
+        bmpRange0.raw.equals(b0.buffer.subarray(b0.segments[0].offset, b0.segments[0].offset + 400)) &&
+        bmpRange1.raw.equals(b0.buffer.subarray(b0.segments[1].offset, b0.segments[1].offset + 350)),
+      "Lecture Range du BMP : réponses 206 avec Content-Range exact, chaque plage #EXT-X-BYTERANGE rend les octets TS identiques au BMP envoyé"
+    );
+
+    // Refus réel simulé : un fichier qui n'est ni PNG, JPEG ni BMP envoyé à
     // l'endpoint ad-site reçoit HTTP 200, code 50002 « Le tableau est incomplet. ».
     const badAdSiteForm = new FormData();
     badAdSiteForm.append(
       "Filedata",
       new Blob([crypto.randomBytes(5000)], { type: "image/jpeg" }),
-      "bundle_00000.jpg"
+      "bundle_00000.bmp"
     );
     const badAdSiteRes = await fetch(
       `${MOCK_BASE}/ads/mi/api/v2/i18n/material/image/upload/?aadvid=7721009989862866996&is_compressed=0`,
@@ -14673,6 +14792,7 @@ process.exit(0);`,
       const id29 = job29.id;
       const j29 = job29.job;
       const state29 = await mockState();
+      const layout29 = bundleBmpLayout(1024 * 1024);
       check(
         j29.status === "done" &&
           j29.segmentsTotal >= 2 &&
@@ -14685,7 +14805,7 @@ process.exit(0);`,
         state29.hits.adSiteUpload >= 1 &&
           state29.hits.adSiteUpload < j29.segmentsTotal &&
           state29.adSiteFiles.length === state29.hits.adSiteUpload,
-        `Regroupement ad-site : ${state29.hits.adSiteUpload} fichier(s) .image envoyé(s) pour ${j29.segmentsTotal} segment(s)`
+        `Regroupement ad-site : ${state29.hits.adSiteUpload} fichier(s) .bmp envoyé(s) pour ${j29.segmentsTotal} segment(s)`
       );
       check(
         state29.hits.imageUpload === 0 &&
@@ -14699,14 +14819,23 @@ process.exit(0);`,
           (file) =>
             file.size > 0 &&
             file.uploadedBytes === file.size &&
+            file.uploadedSha256 === file.storedSha256 &&
+            file.reencoded === false &&
             file.reencodedFromPng === false &&
+            file.preserved === true &&
+            file.sourceFormat === "bmp" &&
+            file.format === "bmp" &&
             file.field === "Filedata" &&
-            file.fileType === "image/jpeg" &&
-            /-bundle_\d{5}\.jpg$/.test(file.fileName) &&
-            file.jpeg?.format === "jpeg" &&
-            file.jpeg?.width === 640 &&
-            file.jpeg?.height === 640 &&
-            file.jpeg?.comments >= 2 &&
+            file.fileType === "image/bmp" &&
+            /-bundle_\d{5}\.bmp$/.test(file.fileName) &&
+            file.bmp?.format === "bmp" &&
+            file.bmp?.width === 3128 &&
+            file.bmp?.height === layout29.height &&
+            file.bmp?.height === 111 &&
+            file.bmp?.bpp === 24 &&
+            file.bmp?.dataOffset === 54 &&
+            file.bmp?.fileSize === file.size &&
+            !file.jpeg &&
             file.csrf === "adsitecsrf" &&
             file.origin === "https://ads.tiktok.com" &&
             file.referer ===
@@ -14714,7 +14843,7 @@ process.exit(0);`,
             /sessionid_ads=adsite-session/.test(file.cookie) &&
             file.aadvid === "7721009989862866996"
         ),
-        "Envoi ad-site réel : Filedata .jpg image/jpeg valide (JPEG 640×640 avec commentaires FF FE), conservé octet pour octet (non réencodé), x-csrftoken lu dans le cookie, origin/referer/cookie ads et aadvid transmis"
+        "Envoi ad-site réel : Filedata .bmp image/bmp valide (BMP 24 bits 3128×111 avec zone pixels), conservé octet pour octet par TikTok (bmp2bmp), x-csrftoken lu dans le cookie, origin/referer/cookie ads et aadvid transmis"
       );
       check(
         state29.hits.adSiteInvalid === 0,
@@ -14730,13 +14859,29 @@ process.exit(0);`,
               /^bundle_\d{5}$/.test(bundle.id) &&
               /^https:\/\/mockcdn\.tiktok\.test\/ad-site-i18n-sg\/.*~tplv-d5opwmad15-ttam-origin\.image\?/.test(bundle.url) &&
               bundle.expiresAt > Date.now() + 300 * 86_400_000 &&
-              bundle.bytes > bundleJpegHeaderLength() + BUNDLE_BLOCK_BYTES &&
+              bundle.bytes === layout29.fileBytes &&
+              bundle.bytes > BUNDLE_BMP_HEADER_BYTES &&
               bundle.bytes ===
-                state29.adSiteFiles.find((file) => new RegExp(`${bundle.id}\\.jpg$`).test(file.fileName))?.size &&
+                state29.adSiteFiles.find((file) => new RegExp(`${bundle.id}\\.bmp$`).test(file.fileName))?.size &&
               bundle.segmentCount >= 1
           ),
-        "job.json : bundles ad-site avec URL signée (~1 an), expiration et taille du JPEG envoyé"
+        "job.json : bundles ad-site avec URL signée (~1 an), expiration et taille du BMP envoyé (en-tête 54 o + zone pixels bourrée)"
       );
+      const segmentsByBundle29 = new Map();
+      for (const segment of disk29.segments || []) {
+        if (!segmentsByBundle29.has(segment.bundle)) segmentsByBundle29.set(segment.bundle, []);
+        segmentsByBundle29.get(segment.bundle).push(segment);
+      }
+      const segmentsContiguous29 = [...segmentsByBundle29.values()].every((group) => {
+        const sorted = [...group].sort((a, b) => a.offset - b.offset);
+        let expected = BUNDLE_BMP_DATA_OFFSET;
+        for (const segment of sorted) {
+          if (segment.offset !== expected) return false;
+          expected += segment.length;
+        }
+        const bundle = disk29.bundles.find((entry) => entry.id === sorted[0].bundle);
+        return Boolean(bundle) && expected > BUNDLE_BMP_DATA_OFFSET && expected <= bundle.bytes;
+      });
       check(
         disk29.storage === "adsite" &&
           disk29.segments.length === j29.segmentsTotal &&
@@ -14746,13 +14891,15 @@ process.exit(0);`,
               /^bundle_\d{5}$/.test(segment.bundle) &&
               !segment.webUri &&
               Number.isInteger(segment.offset) &&
-              segment.offset >= bundleJpegHeaderLength() + BUNDLE_BLOCK_BYTES &&
+              segment.offset >= BUNDLE_BMP_DATA_OFFSET &&
               Number.isInteger(segment.length) &&
               segment.length > 0
           ) &&
+          segmentsByBundle29.size === disk29.bundles.length &&
+          segmentsContiguous29 &&
           disk29.segments.find((segment) => segment.bundle === disk29.bundles[0].id)?.offset ===
-            bundleJpegHeaderLength() + BUNDLE_BLOCK_BYTES,
-        "job.json : segments rangés en plages dans le JPEG (storage adsite, bundle, offset après l'en-tête JPEG + bloc, length), aucun webUri Creative"
+            BUNDLE_BMP_DATA_OFFSET,
+        "job.json : segments rangés en plages dans le BMP (storage adsite, bundle, offsets absolus contigus depuis l'offset 54, length = octets TS), aucun webUri Creative"
       );
       const stored29 = fs.readFileSync(path.join(dir29, "master.m3u8"), "utf8");
       check(
@@ -14814,28 +14961,44 @@ process.exit(0);`,
       check(
         rangeLines29.length === j29.segmentsTotal &&
           rangeLines29.every((range) => range.url.startsWith("https://mockcdn.tiktok.test/")),
-        "Playlist publique : une plage #EXT-X-BYTERANGE par segment, toutes sur les fichiers .image ad-site signés"
+        "Playlist publique : une plage #EXT-X-BYTERANGE par segment, toutes sur les fichiers ad-site signés"
       );
       const publicKey29 = await anon29.request(
         "GET",
         `/api/public/player/${id29}/key?t=${encodeURIComponent(playToken29)}`
       );
       let rangesOk29 = rangeLines29.length > 0 && publicKey29.status === 200 && Buffer.isBuffer(publicKey29.data) && publicKey29.data.length === 16;
-      let rangesWithBlocks29 = 0;
+      let rangesHeadersOk29 = true;
+      const rangePieces29 = [];
+      const decryptedSegments29 = [];
       for (let i = 0; i < rangeLines29.length && rangesOk29; i++) {
         const range = rangeLines29[i];
         const responseRange = await readAdSiteRange(range.url, range.offset, range.length);
-        if (responseRange.res.status !== 206 || responseRange.raw.length !== range.length) {
+        const parsedRangeUrl = new URL(range.url);
+        const filePath = parsedRangeUrl.pathname.replace(/^\//, "");
+        const fileMeta = state29.adSiteFiles.find((file) => file.path === filePath);
+        if (
+          responseRange.res.status !== 206 ||
+          responseRange.raw.length !== range.length ||
+          !fileMeta ||
+          String(responseRange.res.headers.get("content-type") || "") !== "image/bmp" ||
+          String(responseRange.res.headers.get("imagex-fmt") || "") !== "bmp2bmp" ||
+          String(responseRange.res.headers.get("x-length") || "") !== String(fileMeta.size) ||
+          String(responseRange.res.headers.get("content-range") || "") !==
+            `bytes ${range.offset}-${range.offset + range.length - 1}/${fileMeta.size}`
+        ) {
           rangesOk29 = false;
+          rangesHeadersOk29 = false;
           break;
         }
-        if (globalThis.TkCdnJpegBlocks.hasBlocks(responseRange.sliced)) rangesWithBlocks29++;
+        rangePieces29.push({ path: filePath, offset: range.offset, length: range.length, raw: responseRange.raw });
         try {
           const iv = Buffer.alloc(16);
           iv.writeUInt32BE(i, 12);
           const decipher = crypto.createDecipheriv("aes-128-cbc", publicKey29.data, iv);
-          const ts = Buffer.concat([decipher.update(responseRange.clean), decipher.final()]);
+          const ts = Buffer.concat([decipher.update(responseRange.raw), decipher.final()]);
           if (ts.length < 100 || ts[0] !== 0x47) rangesOk29 = false;
+          else decryptedSegments29.push(ts);
         } catch {
           rangesOk29 = false;
         }
@@ -14843,34 +15006,79 @@ process.exit(0);`,
       const stateAfterRanges29 = await mockState();
       check(
         rangesOk29 &&
+          rangesHeadersOk29 &&
           stateAfterRanges29.hits.adSiteRange >= rangeLines29.length &&
           stateAfterRanges29.hits.adSiteFull === 0,
-        `Lecture par morceaux : ${stateAfterRanges29.hits.adSiteRange} requêtes Range 206 sur le CDN ad-site, chaque plage du JPEG (dont ${rangesWithBlocks29} avec blocs de 188 o retirés) donne un flux TS valide (AES déchiffré)`
+        `Lecture par morceaux : ${stateAfterRanges29.hits.adSiteRange} requêtes Range 206 image/bmp (bmp2bmp, Content-Range exact, x-length) sur le CDN ad-site, chaque plage donne un flux TS valide (AES déchiffré), aucun téléchargement complet`
       );
-      check(
-        rangesOk29 && rangesWithBlocks29 >= 1,
-        "Lecture fidèle : au moins un segment dépasse une tranche et ses blocs FF FE intermédiaires sont bien retirés côté lecteur"
-      );
-      // Un fichier ad-site complet est bien un JPEG lisible (octets du CDN) :
-      // en-tête, blocs COM et EOI vérifiés sur le fichier réellement stocké.
+      // Un fichier ad-site complet est bien un BMP valide : octets identiques au
+      // BMP envoyé (hash upload == hash stocké) et chaque plage Range est égale
+      // à la tranche correspondante du BMP téléchargé.
       const storedBundles29 = [];
+      const storedByPath29 = new Map();
       for (const file of state29.adSiteFiles) {
         const fullRes = await fetch(`${MOCK_BASE}/cdn/${file.path}`);
-        storedBundles29.push(Buffer.from(await fullRes.arrayBuffer()));
+        const fullBytes = Buffer.from(await fullRes.arrayBuffer());
+        storedBundles29.push(fullBytes);
+        storedByPath29.set(file.path, fullBytes);
+        if (String(fullRes.headers.get("content-type") || "") !== "image/bmp") rangesOk29 = false;
       }
-      const parsedBundles29 = storedBundles29.map((bytes) => inspectAdSiteBundleJpeg(bytes));
-      const firstStoredJpegPath = path.join(DIR29, "bundle-stored-check.jpg");
-      if (storedBundles29[0]) fs.writeFileSync(firstStoredJpegPath, storedBundles29[0]);
+      const piecesMatchBmp29 =
+        rangePieces29.length === rangeLines29.length &&
+        rangePieces29.every((piece) => {
+          const full = storedByPath29.get(piece.path);
+          return Boolean(full) && piece.raw.equals(full.subarray(piece.offset, piece.offset + piece.length));
+        });
+      const parsedBundles29 = storedBundles29.map((bytes) => inspectAdSiteBundleBmp(bytes));
+      const firstStoredBmpPath = path.join(DIR29, "bundle-stored-check.bmp");
+      if (storedBundles29[0]) fs.writeFileSync(firstStoredBmpPath, storedBundles29[0]);
       const ffprobeStored29 = storedBundles29[0]
-        ? spawnSync(FFMPEG, ["-v", "error", "-i", firstStoredJpegPath, "-f", "null", "-"], { encoding: "utf8" })
+        ? spawnSync(FFMPEG, ["-v", "error", "-i", firstStoredBmpPath, "-f", "null", "-"], { encoding: "utf8" })
         : { status: 1, stderr: "absent" };
+      const reassembledTsPath29 = path.join(DIR29, "decrypted-segments.ts");
+      if (decryptedSegments29.length === j29.segmentsTotal) {
+        // FFmpeg 7 plante sur le premier bloc SDT/PAT/PMT d'un TS reconstitué :
+        // on retire les paquets PSI de tête de chaque segment, les paquets
+        // vidéo/audio (et les PSI suivants) restent intacts.
+        const cleaned = decryptedSegments29.map((ts) => {
+          let offset = 0;
+          while (offset + 188 <= ts.length && ts[offset] === 0x47) {
+            const pid = ((ts[offset + 1] & 0x1f) << 8) | ts[offset + 2];
+            if (pid === 0 || pid === 17 || pid === 4096) offset += 188;
+            else break;
+          }
+          return ts.subarray(offset);
+        });
+        fs.writeFileSync(reassembledTsPath29, Buffer.concat(cleaned));
+      }
+      const sourceVideoHash29 = ffmpegDecodedVideoHash(adsiteSample);
+      const tsVideoHash29 = fs.existsSync(reassembledTsPath29)
+        ? ffmpegDecodedVideoHash(reassembledTsPath29)
+        : null;
       check(
         parsedBundles29.length === disk29.bundles.length &&
           parsedBundles29.every(
-            (info) => info.valid && info.startsJpeg && info.endsEoi && info.baseMatches && info.comments >= 2
+            (info) =>
+              info.valid &&
+              info.startsBm &&
+              info.width === 3128 &&
+              info.height === layout29.height &&
+              info.bpp === 24 &&
+              info.dataOffset === 54 &&
+              info.fileSize === layout29.fileBytes
           ) &&
-          ffprobeStored29.status === 0,
-        "Fichiers ad-site stockés : vrais JPEG valides (base 640×640, commentaires FF FE de 188 o, EOI, décodage FFmpeg), charge utile TS dans les commentaires"
+          ffprobeStored29.status === 0 &&
+          piecesMatchBmp29 &&
+          state29.adSiteFiles.every(
+            (file) => file.preserved === true && file.uploadedSha256 === file.storedSha256
+          ),
+        "Fichiers ad-site stockés : vrais BMP 24 bits (3128×111, zone pixels bourrée, décodage FFmpeg), hash upload = hash stocké, chaque plage Range est identique au BMP téléchargé"
+      );
+      check(
+        decryptedSegments29.length === j29.segmentsTotal &&
+          Boolean(sourceVideoHash29) &&
+          tsVideoHash29 === sourceVideoHash29,
+        "TS de bout en bout : les segments déchiffrés depuis les plages Range du BMP décodés par FFmpeg donnent exactement les mêmes trames vidéo que la source"
       );
 
       // Reconstruction après corruption de la playlist stockée.

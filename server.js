@@ -730,9 +730,7 @@ const PUBLIC_STATIC_PATHS = new Set([
   "/login",
   "/partage",
   "/style.css",
-  "/sw.js",
   "/js/png-payload.js",
-  "/js/jpeg-blocks.js",
   "/player.html",
   "/status.html",
   "/js/player.js",
@@ -752,10 +750,8 @@ const CORS_PUBLIC_PLAYER_PATHS = new Set([
   "/player.html",
   "/status.html",
   "/style.css",
-  "/sw.js",
   "/js/player.js",
   "/js/png-payload.js",
-  "/js/jpeg-blocks.js",
   "/vendor/hls.min.js",
 ]);
 const CORS_ORIGINS = new Set(config.corsOrigins);

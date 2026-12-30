@@ -2,7 +2,7 @@
 
 Ce guide décrit exactement comment ajouter, configurer, sécuriser et dépanner un worker FFmpeg avec tk-cdn. Il suit le code du dépôt (branche `main`, dernier commit d'audit `37279ed`). Toutes les variables, messages et comportements cités viennent du code.
 
-> **À retenir** : le Dashboard tk-cdn reste le chef d'orchestre. Un worker est un processus séparé qui demande des jobs en HTTPS, télécharge la vidéo source, exécute FFmpeg, envoie les bundles JPEG (format Vodix) sur TikTok ad-site et renvoie sa progression et sa playlist. Il n'a besoin ni de tes identifiants TikTok, ni de Dropbox, ni d'un domaine public, ni d'un volume.
+> **À retenir** : le Dashboard tk-cdn reste le chef d'orchestre. Un worker est un processus séparé qui demande des jobs en HTTPS, télécharge la vidéo source, exécute FFmpeg, envoie les bundles BMP (format Vodix) sur TikTok ad-site et renvoie sa progression et sa playlist. Il n'a besoin ni de tes identifiants TikTok, ni de Dropbox, ni d'un domaine public, ni d'un volume.
 
 ## Sommaire
 
@@ -45,10 +45,10 @@ Ce guide décrit exactement comment ajouter, configurer, sécuriser et dépanner
    │ Worker FFmpeg  (node worker.js)                             │
    │  • télécharge le lien d'origine ou un flux relayé           │
    │  • lance FFmpeg : H.264 + AAC, HLS, chiffrement AES-128     │
-   │  • envoie chaque bundle JPEG sur TikTok ad-site                    │
+   │  • envoie chaque bundle BMP sur TikTok ad-site                     │
    │  • supprime son dossier de travail à la fin                 │
    └───────────────────────────┬─────────────────────────────────┘
-                               │ envoi des bundles JPEG
+                               │ envoi des bundles BMP
                                ▼
                      Bibliothèque TikTok Business
 ```
@@ -65,7 +65,7 @@ Ce guide décrit exactement comment ajouter, configurer, sécuriser et dépanner
 | Réclamer un job et poser un bail | Oui (serveur) | Demande le job |
 | Télécharger la source | Ne stocke rien : pour un lien, transmet l'URL d'origine ; pour un fichier, relaie le flux en direct | Oui : lien d'origine directement, ou flux `/api/workers/jobs/<id>/source` (relais) |
 | Exécuter FFmpeg et chiffrer en AES-128 | Seulement pour le worker local intégré ou le mode direct | Oui |
-| Envoyer les bundles JPEG et les segments sur TikTok ad-site | Seulement en mode direct ou worker local | Oui |
+| Envoyer les bundles BMP et les segments sur TikTok ad-site | Seulement en mode direct ou worker local | Oui |
 | Recevoir la progression et la playlist | Oui, avec validation stricte | Envoie |
 | Afficher le player en attente et la page de suivi publique | Oui : `/player.html` et `/status.html` interrogent `/api/public/status/<id>` | Non |
 | Créer le lien public stable dès la création du job (média en attente ou prêt) | Oui (le jeton est créé côté Dashboard) | Non (le worker ne reçoit jamais le jeton public) |
@@ -185,7 +185,7 @@ Puis redéploie/redémarre le Dashboard pour que les variables soient prises en 
 | `TIKTOK_ORG_ID` | Identifiant de l'organisation TikTok Business | — | **Oui** pour convertir | Le Dashboard envoie cette valeur aux workers. Le Dashboard doit aussi être configuré pour accepter les uploads (`requireTiktok`) ; une configuration TikTok propre au worker ne contourne pas ce contrôle |
 | `TIKTOK_COOKIE` | Cookie de session TikTok Business | — | **Oui** pour convertir | Secret ; envoyé aux workers via HTTPS |
 | `TIKTOK_CSRF_TOKEN` | Jeton CSRF TikTok | Vide → extrait du cookie `csrftoken` | Non | Utile si TikTok le demande séparément |
-| `TIKTOK_ADSITE_UPLOAD_URL` | Endpoint d'envoi ad-site réel (Ads Manager) | Vide (mode legacy, un PNG par segment ; avec la variable : bundles JPEG Vodix) | Non | Ex. `https://ads.tiktok.com/mi/api/v2/i18n/material/image/upload/?aadvid=7721009989862866996&is_compressed=0`. Le paquet est un PNG valide (le contenu TS est dans le bloc `tkTs`, offsets décalés de l'en-tête PNG) envoyé en multipart `Filedata` (`<nom>.png`, `image/png`), sans `/create`. Transmis aux workers via le claim : rien à mettre sur le worker. Voir aussi `TIKTOK_ADSITE_COOKIE` (cookies ads.tiktok.com, le `csrftoken` y est lu si besoin), `TIKTOK_ADSITE_CSRF_TOKEN` (facultatif), `TIKTOK_ADSITE_ORIGIN` (défaut `https://ads.tiktok.com`), `TIKTOK_ADSITE_REFERER`, `TIKTOK_ADSITE_ADVERTISER_ID`, `TIKTOK_ADSITE_ACCESS_TOKEN` (facultatif), `TIKTOK_ADSITE_CDN_HOSTS` (défaut `p16/p19-ad-site-sign-sg.tiktokcdn.com` + `tiktokcdn.com`), `TIKTOK_ADSITE_BUNDLE_MB` (30), `TIKTOK_ADSITE_BUNDLE_SEGMENTS` (8). Nettoyage Creative Library (Dashboard seulement) : `TIKTOK_ADSITE_LIST_URL`/`TIKTOK_ADSITE_DELETE_URL` (surcharges facultatives), `TIKTOK_ADSITE_LIST_PAGE_SIZE` (20), `TIKTOK_ADSITE_LIST_DELAY_MS` (800), `TIKTOK_ADSITE_DELETE_DELAY_MS` (800), `TIKTOK_ADSITE_DELETE_BATCH_SIZE` (10), `TIKTOK_ADSITE_LIST_MAX_PAGES` (500), `TIKTOK_ADSITE_RETRY_DELAYS_MS` (`5000,15000,30000`) |
+| `TIKTOK_ADSITE_UPLOAD_URL` | Endpoint d'envoi ad-site réel (Ads Manager) | Vide (mode legacy, un PNG par segment ; avec la variable : bundles BMP Vodix) | Non | Ex. `https://ads.tiktok.com/mi/api/v2/i18n/material/image/upload/?aadvid=7721009989862866996&is_compressed=0`. Le bundle est un BMP 24 bits valide envoyé en multipart `Filedata` (`<nom>.bmp`, `image/bmp`), sans `/create`. Le contenu TS est concaténé à partir de l'offset 54 dans la zone pixels, le reste est bourré à zéro. Transmis aux workers via le claim : rien à mettre sur le worker. Voir aussi `TIKTOK_ADSITE_COOKIE` (cookies ads.tiktok.com, le `csrftoken` y est lu si besoin), `TIKTOK_ADSITE_CSRF_TOKEN` (facultatif), `TIKTOK_ADSITE_ORIGIN` (défaut `https://ads.tiktok.com`), `TIKTOK_ADSITE_REFERER`, `TIKTOK_ADSITE_ADVERTISER_ID`, `TIKTOK_ADSITE_ACCESS_TOKEN` (facultatif), `TIKTOK_ADSITE_CDN_HOSTS` (défaut `p16/p19-ad-site-sign-sg.tiktokcdn.com` + `tiktokcdn.com`), `TIKTOK_ADSITE_BUNDLE_MB` (30), `TIKTOK_ADSITE_BUNDLE_SEGMENTS` (8). Nettoyage Creative Library (Dashboard seulement) : `TIKTOK_ADSITE_LIST_URL`/`TIKTOK_ADSITE_DELETE_URL` (surcharges facultatives), `TIKTOK_ADSITE_LIST_PAGE_SIZE` (20), `TIKTOK_ADSITE_LIST_DELAY_MS` (800), `TIKTOK_ADSITE_DELETE_DELAY_MS` (800), `TIKTOK_ADSITE_DELETE_BATCH_SIZE` (10), `TIKTOK_ADSITE_LIST_MAX_PAGES` (500), `TIKTOK_ADSITE_RETRY_DELAYS_MS` (`5000,15000,30000`) |
 | `PORT` | Port d'écoute HTTP du Dashboard | `3000` | Non | Railway le fournit ; ne pas le mettre sur un worker |
 | `HOST` | Adresse d'écoute du Dashboard | `0.0.0.0` | Non | Laisser par défaut en conteneur |
 | `DATA_DIR` | Dossier de toutes les données du Dashboard | Racine du projet (`/data` dans l'image Docker) | Non (fortement conseillé sur Railway) | `/data` avec volume monté |
@@ -607,7 +607,7 @@ Fais ces vérifications dans l'ordre, avec les résultats attendus.
 ### 9.3 Lire la vidéo finale
 
 - Ouvre la vidéo depuis **Contenus** ou **Status** (bouton **Lire la vidéo**) : la lecture doit être normale, comme pour une conversion directe.
-- Si tu as testé le lien public ou le partage de dossier, la lecture publique fonctionne aussi : playlist et clé viennent du Dashboard, segments (JPEG Vodix) directement du CDN TikTok.
+- Si tu as testé le lien public ou le partage de dossier, la lecture publique fonctionne aussi : playlist et clé viennent du Dashboard, segments (plages Range de bundles BMP) directement du CDN TikTok.
 - Côté Dashboard, vérifie que `master.m3u8`, `enc.key` et `job.json` sont présents et qu'aucun fichier `<DATA_DIR>/outputs/<id>/source` n'a été créé en mode distribué (lien : URL seule ; fichier : relais en flux).
 - Le dossier de travail du worker (`<DATA_DIR worker>/outputs/<id>`) a été supprimé.
 - Si Dropbox est configuré, l'archive `/tk-cdn/<id>.zip` est envoyée par le Dashboard, pas par le worker.
