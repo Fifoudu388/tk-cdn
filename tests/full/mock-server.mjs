@@ -2,6 +2,7 @@
 // Aucun compte réel n'est utilisé : les requêtes du serveur sont redirigées ici.
 import crypto from "node:crypto";
 import http from "node:http";
+import zlib from "node:zlib";
 
 const PORT = Number(process.env.MOCK_PORT || 4599);
 const images = new Map(); // webUri -> { webUri, fileId, name, uploadName, bytes, createdAt }
@@ -22,6 +23,7 @@ const hits = {
   imageCreate: 0,
   imageDelete: 0,
   adSiteUpload: 0,
+  adSiteInvalid: 0,
   adSiteCreate: 0,
   adSiteRange: 0,
   adSiteFull: 0,
@@ -100,6 +102,83 @@ function text(res, status, message) {
   res.end(body);
 }
 
+// Valide une image PNG comme le fait l'endpoint ad-site de TikTok : signature,
+// blocs complets avec CRC correct, IHDR 8 bits RVBA, IDAT décompressable à la
+// bonne taille et IEND suivi de rien. Un fichier d'octets non PNG (TS bruts,
+// données aléatoires...) est refusé avec le code réel 50002.
+function parsePngUpload(buffer) {
+  const signature = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
+  if (!Buffer.isBuffer(buffer) || buffer.length < 33) return null;
+  if (!buffer.subarray(0, 8).equals(signature)) return null;
+  let offset = 8;
+  let ihdr = null;
+  let sawEnd = false;
+  const idat = [];
+  const chunkTypes = [];
+  while (offset + 12 <= buffer.length) {
+    const length = buffer.readUInt32BE(offset);
+    const type = buffer.toString("ascii", offset + 4, offset + 8);
+    const dataStart = offset + 8;
+    const dataEnd = dataStart + length;
+    const crcEnd = dataEnd + 4;
+    if (dataEnd < dataStart || crcEnd > buffer.length) return null;
+    if (!/^[A-Za-z]{4}$/.test(type)) return null;
+    const expected = buffer.readUInt32BE(dataEnd);
+    const actual = zlib.crc32(buffer.subarray(offset + 4, dataEnd)) >>> 0;
+    if (expected !== actual) return null;
+    chunkTypes.push(type);
+    if (!ihdr) {
+      if (type !== "IHDR" || length !== 13) return null;
+      ihdr = {
+        width: buffer.readUInt32BE(dataStart),
+        height: buffer.readUInt32BE(dataStart + 4),
+        bitDepth: buffer[dataStart + 8],
+        colorType: buffer[dataStart + 9],
+        compression: buffer[dataStart + 10],
+        filter: buffer[dataStart + 11],
+        interlace: buffer[dataStart + 12],
+      };
+      if (ihdr.width < 1 || ihdr.height < 1 || ihdr.width > 10000 || ihdr.height > 10000) return null;
+      if (
+        ihdr.bitDepth !== 8 ||
+        ihdr.colorType !== 6 ||
+        ihdr.compression !== 0 ||
+        ihdr.filter !== 0 ||
+        ihdr.interlace !== 0
+      ) {
+        return null;
+      }
+    } else if (type === "IHDR") {
+      return null;
+    }
+    if (type === "IDAT") idat.push(buffer.subarray(dataStart, dataEnd));
+    offset = crcEnd;
+    if (type === "IEND") {
+      sawEnd = true;
+      break;
+    }
+  }
+  if (!ihdr || !sawEnd || offset !== buffer.length || idat.length === 0) return null;
+  let raw;
+  try {
+    raw = zlib.inflateSync(Buffer.concat(idat));
+  } catch {
+    return null;
+  }
+  if (raw.length !== ihdr.height * (ihdr.width * 4 + 1)) return null;
+  for (let y = 0; y < ihdr.height; y++) {
+    if (raw[y * (ihdr.width * 4 + 1)] > 4) return null;
+  }
+  return {
+    width: ihdr.width,
+    height: ihdr.height,
+    bitDepth: ihdr.bitDepth,
+    colorType: ihdr.colorType,
+    chunkTypes,
+    size: buffer.length,
+  };
+}
+
 function materialInfos() {
   return [...images.values()].map((image) => ({
     base_info: {
@@ -156,6 +235,7 @@ const server = http.createServer(async (req, res) => {
           aadvid: entry.aadvid,
           orgId: entry.orgId,
           advertiserId: entry.advertiserId,
+          png: entry.png,
         })),
       });
     }
@@ -243,6 +323,7 @@ const server = http.createServer(async (req, res) => {
       hits.imageCreate = 0;
       hits.imageDelete = 0;
       hits.adSiteUpload = 0;
+      hits.adSiteInvalid = 0;
       hits.adSiteCreate = 0;
       hits.adSiteRange = 0;
       hits.adSiteFull = 0;
@@ -441,6 +522,13 @@ const server = http.createServer(async (req, res) => {
       } catch {
         // corps non multipart : on garde les valeurs par défaut
       }
+      // Comme l'endpoint réel : tout ce qui n'est pas une vraie image PNG est
+      // refusé (HTTP 200, code 50002 « Le tableau est incomplet. »).
+      const png = parsePngUpload(fileBytes);
+      if (!png) {
+        hits.adSiteInvalid++;
+        return json(res, 200, { msg: "Le tableau est incomplet.", code: 50002, data: {}, extra: {} });
+      }
       const index = nextAdSite++;
       const hash = crypto
         .createHash("sha1")
@@ -455,6 +543,7 @@ const server = http.createServer(async (req, res) => {
         fileName,
         fileType,
         field,
+        png,
         csrf: String(req.headers["x-csrftoken"] || ""),
         origin: String(req.headers["origin"] || ""),
         referer: String(req.headers["referer"] || ""),
@@ -474,8 +563,8 @@ const server = http.createServer(async (req, res) => {
             hash,
             name: fileName,
             format: "png",
-            height: 640,
-            width: 640,
+            height: png.height,
+            width: png.width,
             size: fileBytes.length,
             web_uri: webUri,
             web_uri_v2: webUri,

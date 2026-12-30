@@ -4,6 +4,7 @@
 // disparue de TikTok. TikTok et Dropbox sont simulés par mock-server.mjs.
 import crypto from "node:crypto";
 import fs from "node:fs";
+import zlib from "node:zlib";
 import vm from "node:vm";
 import http from "node:http";
 import path from "node:path";
@@ -13,7 +14,12 @@ import { createPublicPlayToken } from "../../lib/media.js";
 import { extractSegment } from "../../lib/png.js";
 import { parseEnvContent } from "../../lib/env.js";
 import { validateWorkerPlaylist } from "../../lib/workers.js";
-import { buildBundlePlaylist, SegmentBundler } from "../../lib/bundle.js";
+import {
+  buildBundlePlaylist,
+  BUNDLE_PNG_TRAILER_BYTES,
+  bundlePngDataOffset,
+  SegmentBundler,
+} from "../../lib/bundle.js";
 import {
   buildFallbackPlaylist,
   isBundleJob,
@@ -372,6 +378,91 @@ function cdnSegmentUrls(playlistText) {
     .split(/\r?\n/)
     .map((line) => line.trim())
     .filter((line) => line && !line.startsWith("#"));
+}
+
+// Analyse le PNG d'un bundle ad-site : signature, blocs complets avec CRC,
+// IHDR 8 bits RVBA, IDAT décompressable à la bonne taille, bloc privé tkTs et
+// IEND. Renvoie la charge utile tkTs et l'offset où elle commence.
+function inspectAdSiteBundlePng(buffer) {
+  const result = {
+    valid: false,
+    width: 0,
+    height: 0,
+    chunks: [],
+    payload: null,
+    payloadOffset: -1,
+    trailingBytes: -1,
+  };
+  const signature = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
+  if (!Buffer.isBuffer(buffer) || buffer.length < 33) return result;
+  if (!buffer.subarray(0, 8).equals(signature)) return result;
+  let offset = 8;
+  let ihdr = null;
+  let sawEnd = false;
+  let payload = null;
+  let payloadOffset = -1;
+  const idat = [];
+  while (offset + 12 <= buffer.length) {
+    const length = buffer.readUInt32BE(offset);
+    const type = buffer.toString("ascii", offset + 4, offset + 8);
+    const dataStart = offset + 8;
+    const dataEnd = dataStart + length;
+    const crcEnd = dataEnd + 4;
+    if (!/^[A-Za-z]{4}$/.test(type) || dataEnd < dataStart || crcEnd > buffer.length) return result;
+    const expected = buffer.readUInt32BE(dataEnd);
+    const actual = zlib.crc32(buffer.subarray(offset + 4, dataEnd)) >>> 0;
+    if (expected !== actual) return result;
+    result.chunks.push(type);
+    if (!ihdr) {
+      if (type !== "IHDR" || length !== 13) return result;
+      ihdr = {
+        width: buffer.readUInt32BE(dataStart),
+        height: buffer.readUInt32BE(dataStart + 4),
+        bitDepth: buffer[dataStart + 8],
+        colorType: buffer[dataStart + 9],
+        compression: buffer[dataStart + 10],
+        filter: buffer[dataStart + 11],
+        interlace: buffer[dataStart + 12],
+      };
+      if (ihdr.width < 1 || ihdr.height < 1) return result;
+      if (
+        ihdr.bitDepth !== 8 ||
+        ihdr.colorType !== 6 ||
+        ihdr.compression !== 0 ||
+        ihdr.filter !== 0 ||
+        ihdr.interlace !== 0
+      ) {
+        return result;
+      }
+    } else if (type === "IHDR") {
+      return result;
+    }
+    if (type === "IDAT") idat.push(buffer.subarray(dataStart, dataEnd));
+    if (type === "tkTs") {
+      payload = Buffer.from(buffer.subarray(dataStart, dataEnd));
+      payloadOffset = dataStart;
+    }
+    offset = crcEnd;
+    if (type === "IEND") {
+      sawEnd = true;
+      break;
+    }
+  }
+  if (!ihdr || !sawEnd || offset !== buffer.length || !payload || idat.length === 0) return result;
+  let raw;
+  try {
+    raw = zlib.inflateSync(Buffer.concat(idat));
+  } catch {
+    return result;
+  }
+  if (raw.length !== ihdr.height * (ihdr.width * 4 + 1)) return result;
+  result.valid = true;
+  result.width = ihdr.width;
+  result.height = ihdr.height;
+  result.payload = payload;
+  result.payloadOffset = payloadOffset;
+  result.trailingBytes = buffer.length - (payloadOffset + payload.length);
+  return result;
 }
 
 // Lit le premier segment directement sur le CDN TikTok simulé, comme le ferait
@@ -14208,17 +14299,31 @@ process.exit(0);`,
     );
     bundler.push("seg_00001.ts", s1);
     const b0 = bundler.take();
+    const png0 = inspectAdSiteBundlePng(b0?.buffer);
+    const dataOffset = bundlePngDataOffset();
     check(
       b0 &&
         b0.id === "bundle_00000" &&
         b0.name === `${unitId}-bundle_00000.image` &&
-        b0.bytes === 750 &&
+        b0.bytes === b0.buffer.length &&
+        b0.bytes === dataOffset + 750 + BUNDLE_PNG_TRAILER_BYTES &&
         b0.segments.length === 2 &&
-        b0.segments[0].offset === 0 &&
-        b0.segments[1].offset === 400 &&
-        b0.buffer.equals(Buffer.concat([s0, s1])) &&
+        b0.segments[0].offset === dataOffset &&
+        b0.segments[1].offset === dataOffset + 400 &&
         bundler.take() === null,
-      "Bundler ad-site : deux segments contigus dans un seul fichier .image (offsets 0 et 400, octets identiques)"
+      "Bundler ad-site : deux segments contigus dans un seul bundle (offsets décalés de l'en-tête PNG, taille totale cohérente)"
+    );
+    check(
+      png0.valid &&
+        png0.width === 640 &&
+        png0.height === 640 &&
+        png0.chunks.join(",") === "IHDR,IDAT,tkTs,IEND" &&
+        png0.payloadOffset === dataOffset &&
+        png0.payload.equals(Buffer.concat([s0, s1])) &&
+        png0.trailingBytes === BUNDLE_PNG_TRAILER_BYTES &&
+        b0.buffer.subarray(b0.segments[0].offset, b0.segments[0].offset + 400).equals(s0) &&
+        b0.buffer.subarray(b0.segments[1].offset, b0.segments[1].offset + 350).equals(s1),
+      "Bundler ad-site : le fichier envoyé est un vrai PNG valide (640×640 RVBA, IDAT, CRC) avec les octets TS intacts aux offsets #EXT-X-BYTERANGE"
     );
     const bundler2 = new SegmentBundler({ jobId: unitId, maxBytes: 10_000_000, maxSegments: 2 });
     bundler2.push("seg_00000.ts", s0);
@@ -14246,8 +14351,8 @@ process.exit(0);`,
       "",
     ].join("\n");
     const entries = [
-      { segment: "seg_00000.ts", bundle: b0.id, offset: 0, length: 400 },
-      { segment: "seg_00001.ts", bundle: b0.id, offset: 400, length: 350 },
+      { segment: "seg_00000.ts", bundle: b0.id, offset: dataOffset, length: 400 },
+      { segment: "seg_00001.ts", bundle: b0.id, offset: dataOffset + 400, length: 350 },
     ];
     const signed1 =
       "https://p16-ad-site-sign-sg.tiktokcdn.com/ad-site-i18n-sg/aaa~tplv-d5opwmad15-ttam-origin.image?lk3s=6d71dd51&x-expires=1829907429&x-signature=aaa";
@@ -14255,17 +14360,17 @@ process.exit(0);`,
       "https://p19-ad-site-sign-sg.tiktokcdn.com/ad-site-i18n-sg/bbb~tplv-d5opwmad15-ttam-origin.image?lk3s=6d71dd51&x-expires=1829907429&x-signature=bbb";
     const bundleJob = {
       ...unitJob,
-      bundles: [{ id: b0.id, url: signed1, expiresAt: 1829907429000, bytes: 750 }],
+      bundles: [{ id: b0.id, url: signed1, expiresAt: 1829907429000, bytes: b0.bytes }],
       segments: entries,
     };
     const built = buildBundlePlaylist(rawPlaylist, { jobId: unitId, segments: entries });
     check(
       built.startsWith("#EXTM3U\n#EXT-X-VERSION:7\n") &&
         !/EXT-X-MAP/.test(built) &&
-        built.includes(`#EXT-X-BYTERANGE:400@0\n${unitId}-bundle_00000.image`) &&
-        built.includes(`#EXT-X-BYTERANGE:350@400\n${unitId}-bundle_00000.image`) &&
+        built.includes(`#EXT-X-BYTERANGE:400@${dataOffset}\n${unitId}-bundle_00000.image`) &&
+        built.includes(`#EXT-X-BYTERANGE:350@${dataOffset + 400}\n${unitId}-bundle_00000.image`) &&
         !/https?:\/\//.test(built),
-      "Playlist bundle : version 7, #EXT-X-BYTERANGE par segment, même fichier .image réutilisé, aucune URL signée stockée"
+      "Playlist bundle : version 7, #EXT-X-BYTERANGE par segment (offsets dans le PNG), même fichier .image réutilisé, aucune URL signée stockée"
     );
     check(
       validateWorkerPlaylist(built, bundleJob) === null &&
@@ -14274,18 +14379,25 @@ process.exit(0);`,
       "Validateur strict : playlist bundle acceptée et job reconnu comme bundle ad-site"
     );
     check(
-      Boolean(validateWorkerPlaylist(built.replace("#EXT-X-BYTERANGE:350@400", "#EXT-X-BYTERANGE:350@401"), bundleJob)) &&
-        Boolean(validateWorkerPlaylist(built, { ...bundleJob, segments: [entries[0], { ...entries[1], offset: 399 }] })) &&
+      Boolean(
+        validateWorkerPlaylist(
+          built.replace(`#EXT-X-BYTERANGE:350@${dataOffset + 400}`, `#EXT-X-BYTERANGE:350@${dataOffset + 401}`),
+          bundleJob
+        )
+      ) &&
+        Boolean(validateWorkerPlaylist(built, { ...bundleJob, segments: [entries[0], { ...entries[1], offset: dataOffset + 399 }] })) &&
         Boolean(validateWorkerPlaylist(built.replace(`${unitId}-bundle_00000.image`, "https://evil.example/x.image"), bundleJob)) &&
-        Boolean(validateWorkerPlaylist(built.replace("#EXT-X-BYTERANGE:400@0\n", ""), bundleJob)),
+        Boolean(
+          validateWorkerPlaylist(built.replace(`#EXT-X-BYTERANGE:400@${dataOffset}\n`, ""), bundleJob)
+        ),
       "Validateur strict : offset altéré, URL externe dans la playlist stockée ou BYTERANGE manquante refusés"
     );
     const keyUri = `/api/public/player/${unitId}/key?t=jeton`;
     const served1 = rewritePlaylist(built, bundleJob, { keyUri, bundleUrls: { [b0.id]: signed1 } });
     const served2 = rewritePlaylist(built, bundleJob, { keyUri, bundleUrls: { [b0.id]: signed2 } });
     check(
-      served1.includes(`#EXT-X-BYTERANGE:400@0\n${signed1}`) &&
-        served1.includes(`#EXT-X-BYTERANGE:350@400\n${signed1}`) &&
+      served1.includes(`#EXT-X-BYTERANGE:400@${dataOffset}\n${signed1}`) &&
+        served1.includes(`#EXT-X-BYTERANGE:350@${dataOffset + 400}\n${signed1}`) &&
         served1.includes(`#EXT-X-KEY:METHOD=AES-128,URI="${keyUri}"`) &&
         served1.includes("#EXT-X-VERSION:7") &&
         !served1.includes(`${unitId}-bundle_00000.image`),
@@ -14326,7 +14438,7 @@ process.exit(0);`,
       archiveBundleErr = err.message;
     }
     const safeArchiveBundles = sanitizeArchiveBundles(
-      [{ id: b0.id, url: signed1, expiresAt: 1829907429000, bytes: 750, segmentCount: 2 }],
+      [{ id: b0.id, url: signed1, expiresAt: 1829907429000, bytes: b0.bytes, segmentCount: 2 }],
       unitId
     );
     check(
@@ -14339,8 +14451,8 @@ process.exit(0);`,
     const fallbackBundle = buildFallbackPlaylist({ ...bundleJob, duration: 4 });
     check(
       fallbackBundle.includes("#EXT-X-VERSION:7") &&
-        fallbackBundle.includes("#EXT-X-BYTERANGE:400@0") &&
-        fallbackBundle.includes("#EXT-X-BYTERANGE:350@400") &&
+        fallbackBundle.includes(`#EXT-X-BYTERANGE:400@${dataOffset}`) &&
+        fallbackBundle.includes(`#EXT-X-BYTERANGE:350@${dataOffset + 400}`) &&
         validateWorkerPlaylist(fallbackBundle, bundleJob) === null,
       "Playlist reconstruite (reprise, sans master.m3u8) : #EXT-X-BYTERANGE et bundle conservés"
     );
@@ -14360,6 +14472,27 @@ process.exit(0);`,
     check(
       collectMediaUrlRefreshCandidates([{ id: unitId, status: "done", segments: entries }]).length === 0,
       "Renouvellement 30 min : un contenu en bundles ad-site n'est jamais candidat (aucun appel TikTok inutile)"
+    );
+
+    // Refus réel simulé : un fichier non PNG envoyé à l'endpoint ad-site reçoit
+    // HTTP 200, code 50002 « Le tableau est incomplet. » (cas de production
+    // avec les anciens bundles TS bruts).
+    const badAdSiteForm = new FormData();
+    badAdSiteForm.append(
+      "Filedata",
+      new Blob([crypto.randomBytes(5000)], { type: "image/png" }),
+      "bundle_00000.png"
+    );
+    const badAdSiteRes = await fetch(
+      `${MOCK_BASE}/ads/mi/api/v2/i18n/material/image/upload/?aadvid=7721009989862866996&is_compressed=0`,
+      { method: "POST", body: badAdSiteForm }
+    );
+    const badAdSiteJson = await badAdSiteRes.json().catch(() => ({}));
+    check(
+      badAdSiteRes.status === 200 &&
+        badAdSiteJson.code === 50002 &&
+        badAdSiteJson.msg === "Le tableau est incomplet.",
+      "Stockage ad-site simulé : un fichier non PNG (octets TS bruts) est refusé HTTP 200 code 50002 comme en production"
     );
 
     // ----- B) Intégration : worker réel + stockage ad-site simulé + lecture par morceaux -----
@@ -14455,6 +14588,11 @@ process.exit(0);`,
             file.field === "Filedata" &&
             file.fileType === "image/png" &&
             /-bundle_\d{5}\.png$/.test(file.fileName) &&
+            file.png?.width === 640 &&
+            file.png?.height === 640 &&
+            file.png?.colorType === 6 &&
+            file.png?.bitDepth === 8 &&
+            file.png?.chunkTypes?.join(",") === "IHDR,IDAT,tkTs,IEND" &&
             file.csrf === "adsitecsrf" &&
             file.origin === "https://ads.tiktok.com" &&
             file.referer ===
@@ -14462,7 +14600,11 @@ process.exit(0);`,
             /sessionid_ads=adsite-session/.test(file.cookie) &&
             file.aadvid === "7721009989862866996"
         ),
-        "Envoi ad-site réel : Filedata .png image/png, x-csrftoken lu dans le cookie, origin/referer/cookie ads et aadvid transmis"
+        "Envoi ad-site réel : Filedata .png image/png valide (640×640 RVBA, blocs IHDR/IDAT/tkTs/IEND, CRC), x-csrftoken lu dans le cookie, origin/referer/cookie ads et aadvid transmis"
+      );
+      check(
+        state29.hits.adSiteInvalid === 0,
+        "Envoi ad-site : aucun bundle refusé par la validation PNG simulée (code 50002)"
       );
       const dir29 = path.join(DIR29, "outputs", id29);
       const disk29 = JSON.parse(fs.readFileSync(path.join(dir29, "job.json"), "utf8"));
@@ -14474,10 +14616,12 @@ process.exit(0);`,
               /^bundle_\d{5}$/.test(bundle.id) &&
               /^https:\/\/mockcdn\.tiktok\.test\/ad-site-i18n-sg\/.*~tplv-d5opwmad15-ttam-origin\.image\?/.test(bundle.url) &&
               bundle.expiresAt > Date.now() + 300 * 86_400_000 &&
-              bundle.bytes > 0 &&
+              bundle.bytes > bundlePngDataOffset() &&
+              bundle.bytes ===
+                state29.adSiteFiles.find((file) => new RegExp(`${bundle.id}\\.png$`).test(file.fileName))?.size &&
               bundle.segmentCount >= 1
           ),
-        "job.json : bundles ad-site avec URL signée (~1 an), expiration et taille"
+        "job.json : bundles ad-site avec URL signée (~1 an), expiration et taille du PNG envoyé"
       );
       check(
         disk29.storage === "adsite" &&
@@ -14488,11 +14632,13 @@ process.exit(0);`,
               /^bundle_\d{5}$/.test(segment.bundle) &&
               !segment.webUri &&
               Number.isInteger(segment.offset) &&
-              segment.offset >= 0 &&
+              segment.offset >= bundlePngDataOffset() &&
               Number.isInteger(segment.length) &&
               segment.length > 0
-          ),
-        "job.json : segments rangés en plages (storage adsite, bundle, offset, length), aucun webUri Creative"
+          ) &&
+          disk29.segments.find((segment) => segment.bundle === disk29.bundles[0].id)?.offset ===
+            bundlePngDataOffset(),
+        "job.json : segments rangés en plages dans le PNG (storage adsite, bundle, offset après l'en-tête PNG, length), aucun webUri Creative"
       );
       const stored29 = fs.readFileSync(path.join(dir29, "master.m3u8"), "utf8");
       check(
@@ -14591,7 +14737,26 @@ process.exit(0);`,
         rangesOk29 &&
           stateAfterRanges29.hits.adSiteRange >= rangeLines29.length &&
           stateAfterRanges29.hits.adSiteFull === 0,
-        `Lecture par morceaux : ${stateAfterRanges29.hits.adSiteRange} requêtes Range 206 sur le CDN ad-site, chaque plage donne un flux TS valide (AES déchiffré)`
+        `Lecture par morceaux : ${stateAfterRanges29.hits.adSiteRange} requêtes Range 206 sur le CDN ad-site, chaque plage du PNG donne un flux TS valide (AES déchiffré)`
+      );
+      // Un fichier ad-site complet est bien un PNG lisible (octets du CDN) :
+      // signature et blocs vérifiés sur le fichier réellement stocké.
+      const storedBundles29 = [];
+      for (const file of state29.adSiteFiles) {
+        const fullRes = await fetch(`${MOCK_BASE}/cdn/${file.path}`);
+        storedBundles29.push(Buffer.from(await fullRes.arrayBuffer()));
+      }
+      const parsedBundles29 = storedBundles29.map((bytes) => inspectAdSiteBundlePng(bytes));
+      check(
+        parsedBundles29.length === disk29.bundles.length &&
+          parsedBundles29.every(
+            (info) =>
+              info.valid &&
+              info.chunks.join(",") === "IHDR,IDAT,tkTs,IEND" &&
+              info.payloadOffset === bundlePngDataOffset() &&
+              info.trailingBytes === BUNDLE_PNG_TRAILER_BYTES
+          ),
+        "Fichiers ad-site stockés : vrais PNG valides (IHDR/IDAT/tkTs/IEND, CRC), charge utile TS dans le bloc tkTs"
       );
 
       // Reconstruction après corruption de la playlist stockée.
