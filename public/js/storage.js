@@ -107,6 +107,30 @@
     messageEl.hidden = !text;
   }
 
+  // Appel JSON avec délai maximal : un serveur ou TikTok bloqué ne peut
+  // jamais laisser un bouton désactivé indéfiniment.
+  async function fetchJsonWithTimeout(url, options = {}, timeoutMs = 15_000) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), Math.max(1000, Number(timeoutMs) || 15_000));
+    try {
+      const response = await fetch(url, {
+        ...options,
+        cache: "no-store",
+        signal: controller.signal,
+      });
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(payload.error || `Erreur HTTP ${response.status}`);
+      return payload;
+    } catch (err) {
+      if (err?.name === "AbortError" || controller.signal.aborted) {
+        throw new Error("Le serveur n'a pas répondu à temps. Réessaie dans un instant.");
+      }
+      throw err;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   const timeFmt = new Intl.DateTimeFormat("fr-FR", {
     hour: "2-digit",
     minute: "2-digit",
@@ -836,12 +860,15 @@
   const archive = {
     inventory: null,
     inventoryLoading: false,
+    inventoryError: null,
     state: null,
     submitting: false,
     pollTimer: null,
     pollLoading: false,
     dialogInventory: null,
     dialogLoading: false,
+    dialogPending: false,
+    dialogPollTimer: null,
     dialogBlocker: null,
   };
 
@@ -913,15 +940,43 @@
           `<p class="muted" style="margin:0.35rem 0 0;font-size:0.78rem;">Dropbox à purger : ${paths}${more}.</p>`
         );
       }
+      if (Array.isArray(inv.protectedJobs) && inv.protectedJobs.length > 0) {
+        const names = inv.protectedJobs
+          .slice(0, 6)
+          .map((job) => `« ${escapeHtml(job.name)} » (${escapeHtml(String(job.id || "").slice(0, 8))})`)
+          .join(", ");
+        const more = inv.protectedJobCount > inv.protectedJobs.length
+          ? ` … et ${inv.protectedJobCount - inv.protectedJobs.length} autre(s)`
+          : "";
+        archiveSummaryEl.insertAdjacentHTML(
+          "beforeend",
+          `<p class="muted" style="margin:0.35rem 0 0;font-size:0.78rem;">Non ciblés (protégés) : ${names}${more}.</p>`
+        );
+      }
+      if (inv.library && inv.library.source !== "full") {
+        archiveSummaryEl.insertAdjacentHTML(
+          "beforeend",
+          `<p class="muted" style="margin:0.35rem 0 0;font-size:0.78rem;">Inventaire TikTok partiel (dernière lecture courte) : la lecture complète de toutes les pages est faite à l'ouverture de la confirmation.</p>`
+        );
+      }
     }
     if (archiveMessageEl) {
       const inv = archive.inventory;
+      const lib = inv?.library || {};
       let message = "";
       let kind = "warning";
-      if (inv) {
+      if (archive.inventoryError) {
+        message = `Inventaire des archives impossible : ${archive.inventoryError}${inv ? " Les compteurs affichés datent de la dernière lecture réussie." : ""} Clique sur « Actualiser l'inventaire » pour réessayer.`;
+        kind = "error";
+      } else if (inv) {
         const dbx = inv.dropbox || {};
-        if (inv.config?.tiktokConfigured && inv.libraryError) {
-          message = `Bibliothèque TikTok indisponible : ${inv.libraryError}. La confirmation sera bloquée tant que la lecture n'est pas rétablie.`;
+        if (inv.config?.tiktokConfigured && (inv.libraryError || lib.error)) {
+          message = `Bibliothèque TikTok indisponible : ${inv.libraryError || lib.error}. La confirmation sera bloquée tant que la lecture n'est pas rétablie.`;
+        } else if (inv.config?.tiktokConfigured && lib.pending) {
+          message = lib.source === "full"
+            ? "Lecture complète de la bibliothèque TikTok en cours : les compteurs peuvent encore évoluer."
+            : "Lecture de la bibliothèque TikTok en cours : les archives au-delà des 1 000 premières images sont comptées à l'ouverture de la confirmation.";
+          kind = "info";
         } else if (dbx.pending) {
           message = "La liste Dropbox sera vérifiée à l'ouverture de la confirmation (lecture seule de /tk-cdn).";
           kind = "info";
@@ -1035,27 +1090,25 @@
     updateArchiveButtons();
   }
 
-  async function loadArchiveInventory({ remote = false, fresh = false, silent = false } = {}) {
+  async function loadArchiveInventory({ remote = false, fresh = false } = {}) {
     if (archive.inventoryLoading) return;
     archive.inventoryLoading = true;
+    archive.inventoryError = null;
     updateArchiveButtons();
     try {
       const query = new URLSearchParams();
       if (!remote) query.set("remote", "0");
       if (fresh) query.set("fresh", "1");
-      const response = await fetch(`/api/archive-cleanup/inventory${query.toString() ? `?${query}` : ""}`, {
-        cache: "no-store",
-      });
-      const payload = await response.json().catch(() => ({}));
-      if (!response.ok) throw new Error(payload.error || `Erreur HTTP ${response.status}`);
+      const payload = await fetchJsonWithTimeout(
+        `/api/archive-cleanup/inventory${query.toString() ? `?${query}` : ""}`,
+        {},
+        12_000
+      );
       archive.inventory = payload;
+      archive.inventoryError = null;
       renderArchiveSummary();
     } catch (err) {
-      if (!silent && archiveMessageEl) {
-        archiveMessageEl.textContent = `Inventaire des archives impossible : ${err.message}`;
-        archiveMessageEl.className = "callout error";
-        archiveMessageEl.hidden = false;
-      }
+      archive.inventoryError = err?.message || "Erreur inconnue";
     } finally {
       archive.inventoryLoading = false;
       renderArchiveSummary();
@@ -1082,9 +1135,7 @@
 
   async function loadArchiveState() {
     try {
-      const response = await fetch("/api/archive-cleanup/state", { cache: "no-store" });
-      const payload = await response.json().catch(() => ({}));
-      if (!response.ok) throw new Error(payload.error || `Erreur HTTP ${response.status}`);
+      const payload = await fetchJsonWithTimeout("/api/archive-cleanup/state", {}, 10_000);
       const wasRunning = Boolean(archive.state?.running);
       archive.state = payload.state || null;
       renderArchiveState();
@@ -1112,6 +1163,7 @@
   function updateArchiveDialogConfirm() {
     const ready =
       !archive.dialogLoading &&
+      !archive.dialogPending &&
       Boolean(archive.dialogInventory) &&
       !archive.dialogBlocker &&
       !archive.submitting &&
@@ -1119,29 +1171,68 @@
     if (archiveDialogOk) archiveDialogOk.disabled = !ready;
   }
 
+  function clearArchiveDialogPoll() {
+    if (archive.dialogPollTimer) clearTimeout(archive.dialogPollTimer);
+    archive.dialogPollTimer = null;
+  }
+
+  function scheduleArchiveDialogPoll() {
+    clearArchiveDialogPoll();
+    archive.dialogPollTimer = setTimeout(() => {
+      archive.dialogPollTimer = null;
+      if (!archiveDialog?.open) return;
+      loadArchiveDialogInventory();
+    }, 2500);
+  }
+
   async function loadArchiveDialogInventory() {
     archive.dialogLoading = true;
     archive.dialogBlocker = null;
+    let stillPending = false;
     if (archiveDialogLoading) {
       archiveDialogLoading.hidden = false;
-      archiveDialogLoading.textContent = "Inventaire des archives, de TikTok et de Dropbox (/tk-cdn)…";
+      if (!archive.dialogPending) {
+        archiveDialogLoading.textContent = "Inventaire des archives, de TikTok et de Dropbox (/tk-cdn)…";
+      }
     }
     if (archiveDialogError) {
       archiveDialogError.hidden = true;
       archiveDialogError.textContent = "";
     }
+    updateArchiveDialogConfirm();
     try {
-      const response = await fetch("/api/archive-cleanup/inventory?fresh=1", { cache: "no-store" });
-      const payload = await response.json().catch(() => ({}));
-      if (!response.ok) throw new Error(payload.error || `Erreur HTTP ${response.status}`);
+      const payload = await fetchJsonWithTimeout("/api/archive-cleanup/inventory?fresh=1", {}, 45_000);
       archive.dialogInventory = payload;
       archive.inventory = payload;
       renderArchiveSummary();
       const counts = payload.counts || {};
       const dbx = payload.dropbox || {};
+      const lib = payload.library || {};
+      const pending = Boolean(payload.config?.tiktokConfigured && lib.pending);
       const items = [];
+      if (payload.config?.tiktokConfigured && (lib.source !== "full" || lib.pending)) {
+        items.push(`<li><span>Lecture complète de la bibliothèque TikTok (toutes les pages${Number(lib.pages) > 0 ? ` · ${Number(lib.pages)} page(s) lue(s)` : ""})</span><strong>${pending ? "en cours…" : lib.error ? "indisponible" : "prête"}</strong></li>`);
+      }
       items.push(`<li><span>Archives / médias à supprimer (fiches, jobs, liens publics, fichiers locaux)</span><strong>${Number(counts.media) || 0}</strong></li>`);
       items.push(`<li><span>Images TikTok associées (segments et couvertures)</span><strong>${Number(counts.images) || 0}</strong></li>`);
+      if (Array.isArray(payload.protectedJobs) && payload.protectedJobs.length > 0) {
+        const names = payload.protectedJobs
+          .slice(0, 8)
+          .map((job) => `« ${escapeHtml(job.name)} » (${escapeHtml(String(job.id || "").slice(0, 8))})`)
+          .join(", ");
+        const more = payload.protectedJobCount > payload.protectedJobs.length
+          ? ` … et ${payload.protectedJobCount - payload.protectedJobs.length} autre(s)`
+          : "";
+        items.push(`<li><span>Médias du tableau de bord protégés (non ciblés) : ${names}${more}</span><strong>${Number(counts.protectedJobs) || 0}</strong></li>`);
+      }
+      if (Array.isArray(payload.media)) {
+        for (const target of payload.media.slice(0, 15)) {
+          items.push(`<li><span><code>${escapeHtml(target.name)}</code> (${escapeHtml(String(target.id || "").slice(0, 8))})</span><strong>${Number(target.imageCount) || 0} image(s) TikTok</strong></li>`);
+        }
+        if (payload.mediaTotal > 15) {
+          items.push(`<li><span>… et ${payload.mediaTotal - 15} autre(s) archive(s) ciblée(s)</span><strong>—</strong></li>`);
+        }
+      }
       if (dbx.available) {
         items.push(`<li><span>Entrées Dropbox à purger sous /tk-cdn</span><strong>${Number(counts.dropboxEntries) || 0} · ${escapeHtml(formatBytes(counts.dropboxBytes || 0))}</strong></li>`);
         items.push(`<li><span>Entrées Dropbox protégées (médias du tableau de bord + sauvegarde d'état)</span><strong>${Number(dbx.protectedCount) || 0}</strong></li>`);
@@ -1155,46 +1246,78 @@
         if ((dbx.targets || []).length > 15) {
           items.push(`<li><span>… et ${(dbx.targets || []).length - 15} autre(s) entrée(s) Dropbox</span><strong>—</strong></li>`);
         }
+      } else if (pending) {
+        items.push(`<li><span>Dropbox</span><strong>vérifiée à la fin de la lecture TikTok</strong></li>`);
       } else if (payload.config?.dropboxConfigured) {
         items.push(`<li><span>Dropbox</span><strong>non lue</strong></li>`);
       } else {
         items.push(`<li><span>Dropbox</span><strong>non configuré (ignoré)</strong></li>`);
       }
+      if (archiveDialogList) archiveDialogList.innerHTML = items.join("");
 
-      if (payload.config?.tiktokConfigured && payload.libraryError) {
-        archive.dialogBlocker = `Bibliothèque TikTok indisponible : ${payload.libraryError}. Réessaie quand TikTok répond.`;
+      if (pending) {
+        stillPending = true;
+        archive.dialogPending = true;
+        archive.dialogBlocker = null;
+        if (archiveDialogLoading) {
+          archiveDialogLoading.hidden = false;
+          archiveDialogLoading.textContent =
+            "Lecture complète de la bibliothèque TikTok en cours (toutes les pages, cela peut prendre quelques minutes)… La confirmation s'activera dès que l'inventaire sera complet.";
+        }
+        if (archiveDialogError) {
+          archiveDialogError.hidden = true;
+          archiveDialogError.textContent = "";
+        }
+        scheduleArchiveDialogPoll();
+        return;
+      }
+      archive.dialogPending = false;
+      clearArchiveDialogPoll();
+      if (payload.config?.tiktokConfigured && (payload.libraryError || lib.error)) {
+        archive.dialogBlocker = `Bibliothèque TikTok indisponible : ${payload.libraryError || lib.error}. Aucune suppression n'a été lancée. Réessaie quand TikTok répond.`;
       } else if (payload.config?.dropboxConfigured && !dbx.available) {
         archive.dialogBlocker = `Lecture Dropbox impossible : ${dbx.error || "erreur inconnue"}. Aucune suppression n'a été lancée.`;
       } else if ((Number(counts.media) || 0) === 0 && (Number(counts.dropboxEntries) || 0) === 0) {
         archive.dialogBlocker = "Rien à nettoyer : aucun média archivé restant et aucune entrée Dropbox à purger.";
       }
-      if (archiveDialogList) archiveDialogList.innerHTML = items.join("");
     } catch (err) {
       archive.dialogInventory = null;
+      archive.dialogPending = false;
+      clearArchiveDialogPoll();
       archive.dialogBlocker = `Inventaire impossible : ${err.message}`;
       if (archiveDialogList) archiveDialogList.innerHTML = "";
     } finally {
-      archive.dialogLoading = false;
-      if (archiveDialogLoading) archiveDialogLoading.hidden = true;
-      if (archiveDialogError) {
-        if (archive.dialogBlocker) {
-          archiveDialogError.textContent = archive.dialogBlocker;
-          archiveDialogError.hidden = false;
-        } else {
-          archiveDialogError.hidden = true;
-          archiveDialogError.textContent = "";
+      if (!stillPending) {
+        archive.dialogLoading = false;
+        if (archiveDialogLoading) archiveDialogLoading.hidden = true;
+        if (archiveDialogError) {
+          if (archive.dialogBlocker) {
+            archiveDialogError.textContent = archive.dialogBlocker;
+            archiveDialogError.hidden = false;
+          } else {
+            archiveDialogError.hidden = true;
+            archiveDialogError.textContent = "";
+          }
         }
+        updateArchiveDialogConfirm();
+      } else {
+        archive.dialogLoading = true;
+        updateArchiveDialogConfirm();
       }
-      updateArchiveDialogConfirm();
     }
   }
 
   function openArchiveDialog() {
     if (archive.submitting || archive.state?.running) return;
+    clearArchiveDialogPoll();
     archive.dialogInventory = null;
     archive.dialogBlocker = null;
+    archive.dialogPending = false;
     archive.dialogLoading = true;
-    if (archiveDialogLoading) archiveDialogLoading.hidden = false;
+    if (archiveDialogLoading) {
+      archiveDialogLoading.hidden = false;
+      archiveDialogLoading.textContent = "Inventaire des archives, de TikTok et de Dropbox (/tk-cdn)…";
+    }
     if (archiveDialogList) archiveDialogList.innerHTML = "";
     if (archiveDialogError) {
       archiveDialogError.hidden = true;
@@ -1213,6 +1336,7 @@
     if (
       archive.submitting ||
       archive.dialogLoading ||
+      archive.dialogPending ||
       !archive.dialogInventory ||
       archive.dialogBlocker
     ) {
@@ -1234,13 +1358,15 @@
       archiveDialogOk.textContent = "Lancement…";
     }
     try {
-      const response = await fetch("/api/archive-cleanup/start", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ confirmation: archiveConfirmInput.value.trim() }),
-      });
-      const payload = await response.json().catch(() => ({}));
-      if (!response.ok) throw new Error(payload.error || `Erreur HTTP ${response.status}`);
+      const payload = await fetchJsonWithTimeout(
+        "/api/archive-cleanup/start",
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ confirmation: archiveConfirmInput.value.trim() }),
+        },
+        15_000
+      );
       archive.state = payload.state || archive.state;
       archiveDialog?.close();
       archive.dialogInventory = null;
@@ -1273,8 +1399,10 @@
   });
   archiveDialog?.addEventListener("close", () => {
     if (!archive.submitting) {
+      clearArchiveDialogPoll();
       archive.dialogInventory = null;
       archive.dialogLoading = false;
+      archive.dialogPending = false;
     }
   });
   archiveConfirmInput?.addEventListener("input", updateArchiveDialogConfirm);

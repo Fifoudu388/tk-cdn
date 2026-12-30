@@ -3523,7 +3523,21 @@ app.get("/api/archive-cleanup/inventory", async (req, res) => {
   try {
     const includeRemote = String(req.query.remote || "") !== "0";
     const freshLibrary = String(req.query.fresh || "") === "1";
-    res.json(await buildArchiveCleanupInventory({ includeRemote, freshLibrary }));
+    // ?remote=0 : inventaire local immédiat depuis l'instantané mémoire (ne
+    //   dépend jamais de TikTok, donc ne bloque jamais l'interface).
+    // ?fresh=1 : démarre la lecture complète de la bibliothèque TikTok en
+    //   arrière-plan et répond tout de suite (library.pending=true) ; le
+    //   Dashboard interroge à nouveau jusqu'à la fin.
+    // Sans paramètre : attend la lecture complète (API directe, tests).
+    const libraryMode =
+      freshLibrary ? "start-full" : includeRemote ? "await-full" : "snapshot";
+    res.json(
+      await buildArchiveCleanupInventory({
+        includeRemote,
+        libraryMode,
+        freshLibrary: false,
+      })
+    );
   } catch (err) {
     console.error("[archive-cleanup]", err.message);
     res.status(500).json({ error: "Impossible de préparer l'inventaire du nettoyage." });

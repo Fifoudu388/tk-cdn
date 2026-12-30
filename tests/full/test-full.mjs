@@ -15310,6 +15310,9 @@ process.exit(0);`,
     const old1 = uid34(5);
     const old2 = uid34(6);
     const old3 = uid34(7);
+    // Archive ancienne située au-delà des 1 000 premières images TikTok
+    // (page 21) : invisible avec la lecture courte de 20 pages.
+    const oldDeep = uid34(8);
     const token34 = (name) => `${name}Token_0123456789abcdefghijklmnopqrstuv`;
     let server34 = null;
     try {
@@ -15365,6 +15368,27 @@ process.exit(0);`,
       };
       fs.writeFileSync(path.join(DIR34, "data", "media.json"), JSON.stringify(mediaStore34));
       await mockCall("/__mock/reset", { method: "POST", json: {} });
+      // Images les plus anciennes (insérées en premier) : l'archive oldDeep
+      // passe en page 21 derrière 1 002 images récentes sans rapport.
+      await mockCall("/__mock/seed-images", {
+        method: "POST",
+        json: {
+          images: [
+            { webUri: "olddeep_0", name: `${oldDeep}-seg_00000`, fileId: "942001" },
+            { webUri: "olddeep_1", name: `${oldDeep}-seg_00001`, fileId: "942002" },
+          ],
+        },
+      });
+      await mockCall("/__mock/seed-images", {
+        method: "POST",
+        json: {
+          images: Array.from({ length: 1002 }, (_, index) => ({
+            webUri: `filler_${index}`,
+            name: `filler_${String(index).padStart(4, "0")}`,
+            fileId: String(800000 + index),
+          })),
+        },
+      });
       await mockCall("/__mock/seed-images", {
         method: "POST",
         json: {
@@ -15415,13 +15439,49 @@ process.exit(0);`,
         "Nettoyage des archives réservé à l'administrateur (401/403 sans session ou compte non-admin)"
       );
 
+      const localInv34 = await admin34.request("GET", "/api/archive-cleanup/inventory?remote=0");
+      check(
+        localInv34.status === 200 &&
+          localInv34.data?.library &&
+          localInv34.data.library.full === false &&
+          typeof localInv34.data.library.source === "string" &&
+          localInv34.data.dropbox?.pending === true,
+        "Inventaire local rapide (?remote=0) : réponse depuis l'instantané mémoire sans attendre TikTok, Dropbox en attente"
+      );
+
+      const freshStart34 = await admin34.request("GET", "/api/archive-cleanup/inventory?fresh=1");
+      check(
+        freshStart34.status === 200 &&
+          freshStart34.data?.library?.pending === true &&
+          freshStart34.data?.dropbox?.pending === true,
+        "Inventaire de confirmation (?fresh=1) : la lecture complète TikTok démarre en arrière-plan sans bloquer la réponse"
+      );
+      const freshDone34 = await waitFor(
+        async () => {
+          const res = await admin34.request("GET", "/api/archive-cleanup/inventory?fresh=1");
+          const data = res.data;
+          if (!data?.library || data.library.pending) return null;
+          return data;
+        },
+        30_000,
+        "lecture complète de la bibliothèque TikTok"
+      );
+      check(
+        freshDone34.library.full === true &&
+          freshDone34.library.source === "full" &&
+          freshDone34.library.pages >= 21 &&
+          freshDone34.counts?.media === 7 &&
+          freshDone34.counts?.images === 8 &&
+          freshDone34.media?.some((item) => item.id === oldDeep && item.imageCount === 2),
+        "Lecture complète de TikTok : l'archive ancienne au-delà des 1 000 premières images (page 21) est trouvée (7 médias, 8 images)"
+      );
       const inv34 = await admin34.request("GET", "/api/archive-cleanup/inventory");
       const invData34 = inv34.data || {};
       const invDropbox34 = invData34.dropbox || {};
       check(
         inv34.status === 200 &&
-          invData34.counts?.media === 6 &&
-          invData34.counts?.images === 6 &&
+          invData34.counts?.media === 7 &&
+          invData34.counts?.images === 8 &&
           invData34.counts?.dropboxEntries === 3 &&
           invData34.counts?.dropboxFiles === 5 &&
           invData34.counts?.protectedJobs === 1 &&
@@ -15429,7 +15489,7 @@ process.exit(0);`,
           invDropbox34.protected?.some((entry) => entry.path === "/tk-cdn/tkcdn-state.zip") &&
           invDropbox34.ignored?.some((entry) => entry.path === "/tk-cdn/notes-important.txt") &&
           invDropbox34.targets?.some((entry) => entry.path === `/tk-cdn/${old2}` && entry.type === "folder" && entry.files === 3),
-        "Inventaire avant : 6 archives/anciens médias, 6 images TikTok, 3 entrées Dropbox (5 fichiers), protections keepId et tkcdn-state.zip"
+        "Inventaire avant : 7 archives/anciens médias, 8 images TikTok (dont l'archive ancienne), 3 entrées Dropbox (5 fichiers), protections keepId et tkcdn-state.zip"
       );
       check(
         !JSON.stringify(invData34).includes("content.json") &&
@@ -15463,9 +15523,9 @@ process.exit(0);`,
       const result34 = finalArchive34.result || {};
       check(
         finalArchive34.phase === "done" &&
-          result34.mediaDeleted === 6 &&
+          result34.mediaDeleted === 7 &&
           result34.mediaFailed === 0 &&
-          result34.imagesDeleted === 6 &&
+          result34.imagesDeleted === 8 &&
           result34.imagesFailed === 0 &&
           result34.dropboxEntriesDeleted === 3 &&
           result34.dropboxEntriesFailed === 0 &&
@@ -15476,7 +15536,7 @@ process.exit(0);`,
           result34.inventoryAfter?.counts?.images === 0 &&
           result34.inventoryAfter?.counts?.dropboxEntries === 0 &&
           result34.inventoryAfter?.dropbox?.stateBackup?.present === true,
-        "Nettoyage terminé : 6 médias/archives supprimés, 6 images TikTok, 3 entrées Dropbox (5 fichiers), inventaire après vide et tkcdn-state.zip présent"
+        "Nettoyage terminé : 7 médias/archives supprimés (dont l'archive au-delà de la page 20), 8 images TikTok, 3 entrées Dropbox (5 fichiers), inventaire après vide et tkcdn-state.zip présent"
       );
 
       const mockAfter34 = await mockState();
@@ -15498,9 +15558,10 @@ process.exit(0);`,
         "Appels de suppression Dropbox limités aux seules cibles sous /tk-cdn (jamais tkcdn-state.zip ni keepId.zip)"
       );
       check(
-        !mockAfter34.images.some((image) => [arc1, arc2, recJob].some((id) => image.name.startsWith(`${id}-`))) &&
-          mockAfter34.images.some((image) => image.name === `${keepId}-seg_00000`),
-        "Images TikTok des archives supprimées ; image de la vidéo conservée intacte"
+        !mockAfter34.images.some((image) => [arc1, arc2, recJob, oldDeep].some((id) => image.name.startsWith(`${id}-`))) &&
+          mockAfter34.images.some((image) => image.name === `${keepId}-seg_00000`) &&
+          Math.max(...(mockAfter34.hits.materialListPages || [1])) >= 21,
+        "Images TikTok des archives supprimées (y compris l'archive ancienne de la page 21) ; image de la vidéo conservée intacte"
       );
 
       check(
@@ -15523,9 +15584,9 @@ process.exit(0);`,
       const mediaApi34 = await admin34.request("GET", "/api/media?light=1");
       const mediaItemsApi34 = Array.isArray(mediaApi34.data?.items) ? mediaApi34.data.items : [];
       check(
-        ![arc1, arc2, recJob, old3].some((id) => mediaItemsApi34.some((item) => item.id === id)) &&
+        ![arc1, arc2, recJob, old3, oldDeep].some((id) => mediaItemsApi34.some((item) => item.id === id)) &&
           mediaItemsApi34.some((item) => item.id === keepId),
-        "Onglet Médias après nettoyage : plus aucune archive ciblée, vidéo conservée toujours présente"
+        "Onglet Médias après nettoyage : plus aucune archive ciblée ni archive ancienne, vidéo conservée toujours présente"
       );
 
       const stateZip34 = await mockDownload("/tk-cdn/tkcdn-state.zip");
@@ -15548,8 +15609,16 @@ process.exit(0);`,
         "tkcdn-state.zip reconstruit et sain : comptes (admin + bob), workers et vidéo conservée gardés ; archives supprimées absentes (restauration sans résurrection)"
       );
       const journalDisk34 = JSON.parse(fs.readFileSync(path.join(DIR34, "data", "archive-cleanup.json"), "utf8"));
+      const storageJs34 = fs.readFileSync(path.join(ROOT, "public", "js", "storage.js"), "utf8");
       check(
-        journalDisk34.result?.inventoryBefore?.counts?.media === 6 &&
+        /AbortController/.test(storageJs34) &&
+          /fetchJsonWithTimeout/.test(storageJs34) &&
+          /dialogPending/.test(storageJs34) &&
+          /archive\.inventoryError/.test(storageJs34),
+        "Dashboard Stockage : délai maximal et abandon des appels d'inventaire, état d'attente TikTok suivi sans bloquer les boutons"
+      );
+      check(
+        journalDisk34.result?.inventoryBefore?.counts?.media === 7 &&
           journalDisk34.result?.inventoryAfter?.counts?.media === 0 &&
           Array.isArray(journalDisk34.log) &&
           journalDisk34.log.some((line) => line.text.includes("Inventaire avant")) &&
@@ -15561,6 +15630,65 @@ process.exit(0);`,
       );
     } finally {
       await stopServer(server34);
+      await mockCall("/__mock/reset", { method: "POST", json: {} }).catch(() => {});
+    }
+
+    // TikTok lent puis en échec : l'inventaire local doit répondre tout de suite
+    // et le nettoyage doit s'arrêter proprement avec un message clair.
+    let server34b = null;
+    try {
+      await mockConfig({ tiktokListFail: true, tiktokListDelayMs: 2500 });
+      server34b = await startServer(DIR34, 3341, {});
+      const admin34b = makeClient(server34b.base);
+      eq((await admin34b.login(ADMIN_USER, ADMIN_PASS)).status, 200, "Connexion admin sur le serveur 34b (TikTok indisponible)");
+      const started34b = Date.now();
+      const quick34b = await admin34b.request("GET", "/api/archive-cleanup/inventory?remote=0");
+      const elapsed34b = Date.now() - started34b;
+      check(
+        quick34b.status === 200 &&
+          elapsed34b < 2000 &&
+          Boolean(quick34b.data?.library) &&
+          quick34b.data.library.pending === true,
+        "TikTok lent ou indisponible : l'inventaire local répond immédiatement (moins de 2 s) sans attendre TikTok"
+      );
+      const failedFresh34b = await waitFor(
+        async () => {
+          const res = await admin34b.request("GET", "/api/archive-cleanup/inventory?fresh=1");
+          const data = res.data;
+          if (!data?.library || data.library.pending) return null;
+          return data.library.error ? data : null;
+        },
+        30_000,
+        "erreur de lecture complète TikTok"
+      );
+      check(
+        Boolean(failedFresh34b.library.error) &&
+          /TikTok|indisponible|refus/i.test(failedFresh34b.library.error) &&
+          failedFresh34b.library.pending === false,
+        "TikTok indisponible : message clair dans l'inventaire (library.error), sans blocage de l'interface"
+      );
+      const startFail34b = await admin34b.request("POST", "/api/archive-cleanup/start", {
+        json: { confirmation: "SUPPRIMER" },
+      });
+      const failState34b = await waitFor(
+        async () => {
+          const res = await admin34b.request("GET", "/api/archive-cleanup/state");
+          const st = res.data?.state;
+          return st && !st.running && st.result ? st : null;
+        },
+        30_000,
+        "abandon du nettoyage si TikTok est illisible"
+      );
+      check(
+        startFail34b.status === 202 &&
+          failState34b.phase === "error" &&
+          /TikTok/i.test(failState34b.error || "") &&
+          fs.existsSync(path.join(DIR34, "outputs", keepId, "job.json")),
+        "Nettoyage abandonné sans aucune suppression quand la lecture complète TikTok échoue"
+      );
+    } finally {
+      await stopServer(server34b);
+      await mockConfig({ tiktokListFail: false, tiktokListDelayMs: 0 }).catch(() => {});
       await mockCall("/__mock/reset", { method: "POST", json: {} }).catch(() => {});
     }
   }

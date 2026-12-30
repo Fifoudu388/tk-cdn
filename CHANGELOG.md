@@ -1,5 +1,13 @@
 # Journal des modifications
 
+## Correctif du nettoyage des archives : lecture complète TikTok et interface fiable
+
+- **Cause des archives restantes** (`lib/archive-cleanup.js`, `lib/tiktok.js`) : l'inventaire ne lisait que les 20 premières pages TikTok (1 000 images). Après suppression des archives récentes, une archive plus ancienne (368 images) est apparue dans la fenêtre suivante. La lecture complète parcourt maintenant toutes les pages (`listLibrary` avec `maxPages` étendu, jusqu'à 50 000 images) avant le nettoyage et pour l'inventaire de confirmation.
+- **Inventaire local instantané** (`lib/archive-cleanup.js`, `server.js`, `public/js/storage.js`) : `?remote=0` répond immédiatement depuis l'instantané mémoire sans jamais attendre TikTok ; `?fresh=1` lance la lecture complète en arrière-plan et répond `library.pending=true`, puis le dialogue interroge à nouveau jusqu'à la fin (avec compteur de pages). Les fiches Médias orphelines ne sont ciblées qu'après une lecture complète, pour ne plus classer en orpheline une archive ancienne hors des 1 000 premières images.
+- **Boutons jamais bloqués** (`public/js/storage.js`) : tous les appels de l'outil archives ont un délai maximal (`AbortController`) et l'état chargé est toujours libéré ; un message clair s'affiche si TikTok est indisponible ou si le serveur ne répond pas. La carte liste aussi les médias protégés (non ciblés) et les cibles restantes.
+- **Journal après nettoyage** (`lib/archive-cleanup.js`) : l'inventaire après nomme chaque cible restante (images, job, dossier, fiche, Dropbox) et le résumé indique le nombre de cibles à relancer ; les images en échec ne sont plus masquées par préfixe.
+- **Tests** (`tests/full/test-full.mjs`) : archive ancienne placée en page 21 derrière 1 002 images, inventaire local rapide, lecture complète asynchrone (`?fresh=1`), suppression de l'archive ancienne, TikTok lent/indisponible (réponse locale immédiate, message clair, nettoyage abandonné sans suppression).
+
 ## Nettoyage des archives restantes et purge Dropbox
 
 - **Outil admin dans Stockage** (`lib/archive-cleanup.js`, `public/index.html`, `public/js/storage.js`, `server.js`) : nouvelle carte **Nettoyer les archives restantes et Dropbox** avec inventaire avant/après, confirmation `SUPPRIMER`, suivi de progression et journal `data/archive-cleanup.json`. API `GET /api/archive-cleanup/inventory`, `GET /api/archive-cleanup/state`, `POST /api/archive-cleanup/start`, réservées à l'administrateur.
