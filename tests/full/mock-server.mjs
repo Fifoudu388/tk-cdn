@@ -18,6 +18,7 @@ const hits = {
   imageCreate: 0,
   imageDelete: 0,
   adSiteUpload: 0,
+  adSiteCreate: 0,
   adSiteRange: 0,
   adSiteFull: 0,
   // Parallélisme de la liste TikTok : requêtes en cours au maximum et pages demandées.
@@ -49,6 +50,8 @@ const config = {
   // Stockage ad-site simulé.
   adSiteUploadFail: false,
   adSiteCdnFail: false,
+  // Simule une réponse d'envoi sans data.url (reconstruction depuis web_uri).
+  adSiteOmitUrl: false,
   // Durée de validité des liens signés renvoyés (secondes ; négatif = expiré).
   adSiteExpiresSeconds: 365 * 24 * 3600,
 };
@@ -122,6 +125,14 @@ const server = http.createServer(async (req, res) => {
           path,
           size: entry.bytes.length,
           name: entry.name,
+          fileName: entry.fileName,
+          fileType: entry.fileType,
+          field: entry.field,
+          csrf: entry.csrf,
+          origin: entry.origin,
+          referer: entry.referer,
+          cookie: entry.cookie,
+          aadvid: entry.aadvid,
           orgId: entry.orgId,
           advertiserId: entry.advertiserId,
         })),
@@ -180,6 +191,7 @@ const server = http.createServer(async (req, res) => {
       hits.imageCreate = 0;
       hits.imageDelete = 0;
       hits.adSiteUpload = 0;
+      hits.adSiteCreate = 0;
       hits.adSiteRange = 0;
       hits.adSiteFull = 0;
       hits.materialListInFlight = 0;
@@ -202,6 +214,7 @@ const server = http.createServer(async (req, res) => {
         tiktokListIgnoreDates: false,
         adSiteUploadFail: false,
         adSiteCdnFail: false,
+        adSiteOmitUrl: false,
         adSiteExpiresSeconds: 365 * 24 * 3600,
       });
       return json(res, 200, { ok: true });
@@ -331,33 +344,35 @@ const server = http.createServer(async (req, res) => {
       return json(res, 200, { code: 0, data: {} });
     }
 
-    // Envoi ad-site simulé : reçoit un fichier .image (plusieurs segments
-    // regroupés) et renvoie un lien signé ~1 an sur ad-site-i18n-sg.
-    if (pathname === "/tiktok/api/v3/bm/adsite/upload/" && req.method === "POST") {
+    // Envoi ad-site réel simulé (ads.tiktok.com Ads Manager) : reçoit un
+    // fichier .png dans le champ Filedata et renvoie la réponse réelle
+    // { msg, code:0, data:{ image_info:{ web_uri }, url, uri }, extra:{} }.
+    if (pathname === "/ads/mi/api/v2/i18n/material/image/upload/" && req.method === "POST") {
       hits.adSiteUpload++;
       const raw = await readBody(req);
       if (config.adSiteUploadFail) {
         return json(res, 200, { code: 40010, msg: "Envoi ad-site refusé (simulation)" });
       }
       let uploadName = `bundle_${nextAdSite}`;
+      let fileName = `${uploadName}.png`;
+      let fileType = null;
+      let field = null;
       let fileBytes = raw;
-      let orgId = null;
-      let advertiserId = null;
       try {
         const contentType = req.headers["content-type"] || "";
         const form = await new Response(raw, { headers: { "content-type": contentType } }).formData();
-        for (const key of ["Filedata", "file", "image_file"]) {
-          const file = form.get(key);
-          if (file && typeof file === "object") {
-            if (typeof file.name === "string") uploadName = file.name.replace(/\.image$/i, "");
-            if (typeof file.arrayBuffer === "function") {
-              fileBytes = Buffer.from(await file.arrayBuffer());
-            }
-            break;
+        const file = form.get("Filedata");
+        if (file && typeof file === "object") {
+          field = "Filedata";
+          if (typeof file.name === "string") {
+            fileName = file.name;
+            uploadName = file.name.replace(/\.png$/i, "");
+          }
+          if (typeof file.type === "string") fileType = file.type;
+          if (typeof file.arrayBuffer === "function") {
+            fileBytes = Buffer.from(await file.arrayBuffer());
           }
         }
-        if (form.get("org_id")) orgId = String(form.get("org_id"));
-        if (form.get("advertiser_id")) advertiserId = String(form.get("advertiser_id"));
       } catch {
         // corps non multipart : on garde les valeurs par défaut
       }
@@ -367,26 +382,50 @@ const server = http.createServer(async (req, res) => {
         .update(`${uploadName}:${index}:${Date.now()}`)
         .digest("hex")
         .slice(0, 16);
-      const key = `adsite-i18n-sg/20261227${hash}~tplv-d5opwmad15-ttam-origin.image`;
+      const webUri = `ad-site-i18n-sg/20261230${hash}`;
+      const key = `${webUri}~tplv-d5opwmad15-ttam-origin.image`;
       adSiteFiles.set(key, {
         bytes: fileBytes,
         name: uploadName,
+        fileName,
+        fileType,
+        field,
+        csrf: String(req.headers["x-csrftoken"] || ""),
+        origin: String(req.headers["origin"] || ""),
+        referer: String(req.headers["referer"] || ""),
+        cookie: String(req.headers["cookie"] || ""),
+        aadvid: url.searchParams.get("aadvid"),
+        orgId: null,
+        advertiserId: url.searchParams.get("aadvid"),
         createdAt: Date.now(),
-        orgId,
-        advertiserId,
       });
       const expires = Math.floor(Date.now() / 1000) + Number(config.adSiteExpiresSeconds || 0);
-      const url = `https://mockcdn.tiktok.test/${key}?lk3s=6d71dd51&x-expires=${expires}&x-signature=${hash}`;
+      const signedUrl = `https://mockcdn.tiktok.test/${key}?lk3s=6d71dd51&x-expires=${expires}&x-signature=${hash}`;
       return json(res, 200, {
+        msg: "success",
         code: 0,
         data: {
-          url,
-          image_url: url,
-          web_uri: `adsite_${index}`,
-          name: uploadName,
-          size: fileBytes.length,
+          image_info: {
+            hash,
+            name: fileName,
+            format: "png",
+            height: 640,
+            width: 640,
+            size: fileBytes.length,
+            web_uri: webUri,
+            web_uri_v2: webUri,
+          },
+          ...(config.adSiteOmitUrl ? {} : { url: signedUrl }),
+          uri: webUri,
         },
+        extra: {},
       });
+    }
+    // /create (mise en bibliothèque Creative) : ne doit PAS être appelé.
+    if (pathname === "/ads/mi/api/v2/i18n/material/image/create/" && req.method === "POST") {
+      hits.adSiteCreate++;
+      await readBody(req);
+      return json(res, 200, { code: 0, msg: "success", data: { image_mid: "mock-mid" } });
     }
 
     // CDN d'images TikTok (simulation)
@@ -394,7 +433,7 @@ const server = http.createServer(async (req, res) => {
       const rawName = decodeURIComponent(pathname.slice("/cdn/".length));
       // Fichiers ad-site (.image) : réponse 206 Partial Content avec Range,
       // comme le CDN TikTok lu par hls.js avec #EXT-X-BYTERANGE.
-      if (rawName.startsWith("adsite-i18n-sg/")) {
+      if (rawName.startsWith("ad-site-i18n-sg/")) {
         if (config.adSiteCdnFail) return text(res, 404, "Fichier ad-site introuvable");
         const entry = adSiteFiles.get(rawName);
         if (!entry) return text(res, 404, "Fichier ad-site introuvable");

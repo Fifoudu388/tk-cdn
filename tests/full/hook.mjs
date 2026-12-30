@@ -5,6 +5,7 @@ if (MOCK_BASE) {
   const nativeFetch = globalThis.fetch.bind(globalThis);
   const rewrites = [
     ["https://business.tiktok.com", "/tiktok"],
+    ["https://ads.tiktok.com", "/ads"],
     ["https://api.dropboxapi.com", "/dropbox-api"],
     ["https://content.dropboxapi.com", "/dropbox-content"],
     ["https://mockcdn.tiktok.test", "/cdn"],

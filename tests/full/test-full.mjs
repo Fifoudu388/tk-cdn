@@ -19,7 +19,7 @@ import {
   isBundleJob,
   rewritePlaylist,
 } from "../../lib/playlist.js";
-import { adSiteUrlExpiresAt } from "../../lib/tiktok.js";
+import { adSiteUrlExpiresAt, adSiteUrlFromWebUri } from "../../lib/tiktok.js";
 import { collectMediaUrlRefreshCandidates } from "../../lib/url-refresh.js";
 import {
   LOW_CPU_MAX_OUTPUT_EDGE,
@@ -13913,6 +13913,15 @@ process.exit(0);`,
       adSiteUrlExpiresAt(signed1) === 1829907429000 && adSiteUrlExpiresAt("https://cdn.example/x.image") === 0,
       "Expiration d'un lien ad-site : x-expires lu en millisecondes, 0 si absent"
     );
+    const rebuilt = adSiteUrlFromWebUri("ad-site-i18n-sg/202612305d0d1cdbfc34e30b4d7cb938");
+    check(
+      rebuilt ===
+        "https://p16-ad-site-sign-sg.tiktokcdn.com/ad-site-i18n-sg/202612305d0d1cdbfc34e30b4d7cb938~tplv-d5opwmad15-ttam-origin.image?lk3s=6d71dd51" &&
+        adSiteUrlFromWebUri("../evil") === null &&
+        adSiteUrlFromWebUri("javascript:alert(1)") === null &&
+        adSiteUrlFromWebUri("") === null,
+      "URL ad-site reconstruite depuis web_uri (gabarit et hôte par défaut), web_uri douteux refusé"
+    );
     check(
       collectMediaUrlRefreshCandidates([{ id: unitId, status: "done", segments: entries }]).length === 0,
       "Renouvellement 30 min : un contenu en bundles ad-site n'est jamais candidat (aucun appel TikTok inutile)"
@@ -13941,10 +13950,11 @@ process.exit(0);`,
     fs.mkdirSync(DIR29, { recursive: true });
     fs.mkdirSync(DIR29_WORKER, { recursive: true });
     const adsiteEnv = {
-      TIKTOK_ADSITE_UPLOAD_URL: "https://business.tiktok.com/api/v3/bm/adsite/upload/?org_id=org_test_integration",
-      TIKTOK_ADSITE_COOKIE: "sessionid=adsite-session; csrftoken=adsitecsrf",
-      TIKTOK_ADSITE_CSRF_TOKEN: "adsitecsrf",
-      TIKTOK_ADSITE_ADVERTISER_ID: "adv_test_123",
+      TIKTOK_ADSITE_UPLOAD_URL:
+        "https://ads.tiktok.com/mi/api/v2/i18n/material/image/upload/?aadvid=7721009989862866996&is_compressed=0",
+      TIKTOK_ADSITE_COOKIE: "sessionid_ads=adsite-session; sid_tt_ads=adsite-sid; csrftoken=adsitecsrf",
+      // TIKTOK_ADSITE_CSRF_TOKEN volontairement absent : lu dans le cookie csrftoken.
+      TIKTOK_ADSITE_ADVERTISER_ID: "7721009989862866996",
       TIKTOK_ADSITE_CDN_HOSTS: "mockcdn.tiktok.test",
       TIKTOK_ADSITE_BUNDLE_SEGMENTS: "2",
       TIKTOK_ADSITE_BUNDLE_MB: "1",
@@ -13994,18 +14004,25 @@ process.exit(0);`,
       check(
         state29.hits.imageUpload === 0 &&
           state29.hits.imageCreate === 0 &&
+          state29.hits.adSiteCreate === 0 &&
           state29.hits.adSiteRange === 0,
-        "Mode ad-site : aucune image de la bibliothèque Creative envoyée, aucun téléchargement complet du bundle"
+        "Mode ad-site : aucune image de la bibliothèque Creative envoyée, aucun appel /create, aucun téléchargement complet du bundle"
       );
       check(
         state29.adSiteFiles.every(
           (file) =>
             file.size > 0 &&
-            file.orgId === "org_test_integration" &&
-            file.advertiserId === "adv_test_123" &&
-            /bundle_\d{5}/.test(file.name)
+            file.field === "Filedata" &&
+            file.fileType === "image/png" &&
+            /-bundle_\d{5}\.png$/.test(file.fileName) &&
+            file.csrf === "adsitecsrf" &&
+            file.origin === "https://ads.tiktok.com" &&
+            file.referer ===
+              "https://ads.tiktok.com/i18n/creative-library/own/image?aadvid=7721009989862866996" &&
+            /sessionid_ads=adsite-session/.test(file.cookie) &&
+            file.aadvid === "7721009989862866996"
         ),
-        "Fichiers .image ad-site : org_id, advertiser_id et nom de bundle transmis à l'endpoint d'envoi"
+        "Envoi ad-site réel : Filedata .png image/png, x-csrftoken lu dans le cookie, origin/referer/cookie ads et aadvid transmis"
       );
       const dir29 = path.join(DIR29, "outputs", id29);
       const disk29 = JSON.parse(fs.readFileSync(path.join(dir29, "job.json"), "utf8"));
@@ -14015,7 +14032,7 @@ process.exit(0);`,
           disk29.bundles.every(
             (bundle) =>
               /^bundle_\d{5}$/.test(bundle.id) &&
-              /^https:\/\/mockcdn\.tiktok\.test\/adsite-i18n-sg\/.*~tplv-.*-ttam-origin\.image\?/.test(bundle.url) &&
+              /^https:\/\/mockcdn\.tiktok\.test\/ad-site-i18n-sg\/.*~tplv-d5opwmad15-ttam-origin\.image\?/.test(bundle.url) &&
               bundle.expiresAt > Date.now() + 300 * 86_400_000 &&
               bundle.bytes > 0 &&
               bundle.segmentCount >= 1
@@ -14078,7 +14095,7 @@ process.exit(0);`,
           servedText29.includes(`#EXT-X-KEY:METHOD=AES-128,URI="/api/public/player/${id29}/key?t=${encodeURIComponent(playToken29)}"`) &&
           servedUrls29.length === disk29.bundles.length &&
           servedUrls29.every((url) =>
-            /^https:\/\/mockcdn\.tiktok\.test\/adsite-i18n-sg\/.*~tplv-d5opwmad15-ttam-origin\.image\?lk3s=6d71dd51&x-expires=\d+&x-signature=/.test(url)
+            /^https:\/\/mockcdn\.tiktok\.test\/ad-site-i18n-sg\/.*~tplv-d5opwmad15-ttam-origin\.image\?lk3s=6d71dd51&x-expires=\d+&x-signature=/.test(url)
           ),
         "Playlist publique : URLs ad-site signées (~1 an), #EXT-X-BYTERANGE et clé éphémère, aucun nom interne"
       );
@@ -14153,7 +14170,7 @@ process.exit(0);`,
           repairedDisk29.includes("#EXT-X-BYTERANGE:") &&
           !/https?:\/\//.test(repairedDisk29) &&
           servedAfterRepair29.status === 200 &&
-          repairedServedText29.includes("https://mockcdn.tiktok.test/adsite-i18n-sg/") &&
+          repairedServedText29.includes("https://mockcdn.tiktok.test/ad-site-i18n-sg/") &&
           (repairedServedText29.match(/#EXT-X-BYTERANGE:/g) || []).length === j29.segmentsTotal,
         "Playlist corrompue : reconstruction en playlist bundle valide (#EXT-X-BYTERANGE conservés) et lecture à nouveau possible"
       );
@@ -14177,6 +14194,42 @@ process.exit(0);`,
         "Lien ad-site expiré : erreur 422 JSON claire (ADSITE_URL_EXPIRED), pas de playlist morte servie"
       );
       await mockConfig({ adSiteExpiresSeconds: 365 * 24 * 3600 });
+
+      // Réponse d'envoi sans data.url : l'URL est reconstruite depuis
+      // data.image_info.web_uri (hôte autorisé, gabarit ad-site).
+      await mockConfig({ adSiteOmitUrl: true });
+      const jobNoUrl = await uploadMedia(admin29, server29.base, adsiteSample, "Film ad-site sans url.mp4", 1);
+      const diskNoUrl = JSON.parse(
+        fs.readFileSync(path.join(DIR29, "outputs", jobNoUrl.id, "job.json"), "utf8")
+      );
+      const contentsNoUrl = await admin29.request("GET", "/api/contents");
+      const contentNoUrl = contentsNoUrl.data?.contents?.find((content) => content.id === jobNoUrl.id);
+      const shareNoUrl =
+        new URL(contentNoUrl?.publicPlayerUrl || "/", "http://x/").searchParams.get("t") || "";
+      const openNoUrl = await openPublicPlayer(anon29, jobNoUrl.id, shareNoUrl);
+      const servedNoUrl = await anon29.request(
+        "GET",
+        `/api/public/player/${jobNoUrl.id}/master.m3u8?t=${encodeURIComponent(openNoUrl.play?.token || shareNoUrl)}`
+      );
+      const servedNoUrlText = String(servedNoUrl.data || "");
+      check(
+        jobNoUrl.job.status === "done" &&
+          Array.isArray(diskNoUrl.bundles) &&
+          diskNoUrl.bundles.length >= 1 &&
+          diskNoUrl.bundles.every(
+            (bundle) =>
+              /^https:\/\/mockcdn\.tiktok\.test\/ad-site-i18n-sg\/[0-9a-f]+~tplv-d5opwmad15-ttam-origin\.image\?lk3s=6d71dd51$/.test(
+                bundle.url
+              ) && bundle.expiresAt === 0
+          ) &&
+          servedNoUrl.status === 200 &&
+          servedNoUrlText.includes("#EXT-X-BYTERANGE:") &&
+          servedNoUrlText.includes(
+            "https://mockcdn.tiktok.test/ad-site-i18n-sg/"
+          ),
+        "Réponse sans data.url : URL reconstruite depuis image_info.web_uri (gabarit ad-site), playlist BYTERANGE lisible"
+      );
+      await mockConfig({ adSiteOmitUrl: false });
 
       // Renouvellement de signature : mise à jour de job.bundles (sans toucher à
       // la playlist stockée) puis redémarrage → la playlist publique sert les
