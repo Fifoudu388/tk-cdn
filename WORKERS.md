@@ -2,7 +2,7 @@
 
 Ce guide décrit exactement comment ajouter, configurer, sécuriser et dépanner un worker FFmpeg avec tk-cdn. Il suit le code du dépôt (branche `main`, dernier commit d'audit `37279ed`). Toutes les variables, messages et comportements cités viennent du code.
 
-> **À retenir** : le Dashboard tk-cdn reste le chef d'orchestre. Un worker est un processus séparé qui demande des jobs en HTTPS, télécharge la vidéo source, exécute FFmpeg, envoie les segments (bundles Dropbox ou PNG TikTok selon le mode) et renvoie sa progression et sa playlist. Il n'a besoin ni de saisir tes identifiants TikTok ou Dropbox, ni d'un domaine public, ni d'un volume : le Dashboard les transmet dans le claim quand c'est nécessaire (identifiants Dropbox uniquement en mode stockage Dropbox).
+> **À retenir** : le Dashboard tk-cdn reste le chef d'orchestre. Un worker est un processus séparé qui demande des jobs en HTTPS, télécharge la vidéo source, exécute FFmpeg, envoie les PNG à TikTok et renvoie sa progression et sa playlist. Il n'a besoin ni de tes identifiants TikTok, ni de Dropbox, ni d'un domaine public, ni d'un volume.
 
 ## Sommaire
 
@@ -95,12 +95,12 @@ Quand un worker réclame un job (`POST /api/workers/claim`), le serveur lui tran
 - le propriétaire du contenu (`owner`) ;
 - la configuration TikTok du serveur (`tiktok.orgId`, `tiktok.cookie`, `tiktok.csrfToken`) si le serveur est configuré et si le worker n'a pas sa propre configuration TikTok.
 
-Réponses d'authentification et de claim contiennent aussi `leaseSeconds`, `heartbeatMs`, `concurrency`, la configuration TikTok et, en mode stockage Dropbox, les identifiants Dropbox nécessaires à l'envoi des bundles. Le worker ne reçoit jamais les comptes, les mots de passe, les autres médias, ni les jetons de partage.
+Réponses d'authentification et de claim contiennent aussi `leaseSeconds`, `heartbeatMs`, `concurrency` et la configuration TikTok. Le worker ne reçoit jamais les comptes, les mots de passe, les autres médias, les jetons de partage, ni les identifiants Dropbox.
 
 ### Ce dont le worker n'a pas besoin
 
 - **Aucun identifiant TikTok** : le Dashboard envoie sa configuration TikTok dans la réponse d'authentification et de claim. Un worker peut quand même définir ses propres `TIKTOK_ORG_ID` et `TIKTOK_COOKIE` ; dans ce cas, ils sont prioritaires sur ceux du serveur.
-- **Dropbox selon le mode** : en stockage `dropbox`, le worker envoie directement les bundles TS bruts sur `/tk-cdn/media/<id>/` avec les identifiants Dropbox du claim (l'archive ZIP et la sauvegarde restent gérées par le Dashboard). En mode `adsite`/`classic`, le worker n'utilise pas Dropbox.
+- **Aucun identifiant Dropbox** : Dropbox est toujours géré par le Dashboard, après la finalisation du job.
 - **Aucun port ouvert, aucun domaine public** : le worker ne lance aucun serveur HTTP. Il ne fait que des requêtes sortantes vers le Dashboard.
 - **Aucun volume obligatoire** : son dossier de travail est temporaire et il le nettoie à la fin de chaque job. Un volume n'est utile que si l'espace disque temporaire du worker est trop petit.
 - **Aucun accès aux fichiers du Dashboard** : tout passe par l'API HTTPS du Dashboard.
@@ -190,12 +190,9 @@ Puis redéploie/redémarre le Dashboard pour que les variables soient prises en 
 | `HOST` | Adresse d'écoute du Dashboard | `0.0.0.0` | Non | Laisser par défaut en conteneur |
 | `DATA_DIR` | Dossier de toutes les données du Dashboard | Racine du projet (`/data` dans l'image Docker) | Non (fortement conseillé sur Railway) | `/data` avec volume monté |
 | `FFMPEG_PATH` | Chemin du binaire FFmpeg | Vide → binaire `ffmpeg-static` | Non | Dans l'image Docker : `/usr/bin/ffmpeg` (déjà défini dans le `Dockerfile`) |
-| `MEDIA_STORAGE` | Mode de stockage des segments | `dropbox` si Dropbox configuré, sinon `adsite` si `TIKTOK_ADSITE_UPLOAD_URL`, sinon `classic` | Non | `dropbox` = bundles TS bruts sur Dropbox (lecture Range exacte), `adsite` = ancien mode PNG ad-site, `classic` = ancien mode bibliothèque Creative |
-| `MEDIA_BUNDLE_MB` | Taille cible d'un bundle Dropbox | `30` | Non | 1 à 140 Mo (plafond de l'envoi simple Dropbox) ; remplace `TIKTOK_ADSITE_BUNDLE_MB` en mode Dropbox |
-| `MEDIA_BUNDLE_SEGMENTS` | Segments max par bundle Dropbox | `8` | Non | 1 à 100 |
-| `DROPBOX_APP_KEY` | Clé d'application Dropbox | — | Non | Laisser sur le Dashboard ; transmis au worker dans le claim en mode Dropbox |
-| `DROPBOX_APP_SECRET` | Secret d'application Dropbox | — | Non | Laisser sur le Dashboard ; transmis au worker dans le claim en mode Dropbox |
-| `DROPBOX_REFRESH_TOKEN` | Jeton Dropbox | — | Non | Laisser sur le Dashboard ; transmis au worker dans le claim en mode Dropbox |
+| `DROPBOX_APP_KEY` | Clé d'application Dropbox | — | Non | Laisser sur le Dashboard uniquement |
+| `DROPBOX_APP_SECRET` | Secret d'application Dropbox | — | Non | Ne jamais mettre sur un worker |
+| `DROPBOX_REFRESH_TOKEN` | Jeton Dropbox | — | Non | Ne jamais mettre sur un worker |
 | `DROPBOX_BACKUP_INTERVAL_MINUTES` | Intervalle du planificateur Dropbox | `30` | Non | En minutes ; valeur invalide → 30 |
 | `PUBLIC_PLAY_TTL_SECONDS` | Durée des jetons de lecture éphémères | `14400` (4 h) | Non | Borné entre 1 et 86400 |
 | `WORKER_DISTRIBUTED` | Mode de la file : `auto`, `on`, `off` | `auto` | Non | Voir le tableau des modes |
@@ -540,7 +537,7 @@ Le dispositif a été conçu pour qu'un worker compromis ou un jeton volé ne do
 - **HTTPS obligatoire** : le worker refuse de démarrer si `WORKER_SERVER_URL` utilise HTTP sauf vers `localhost`, `127.0.0.1`, `::1` / `[::1]`. Sur Railway, utilise toujours l'URL publique `https://...`. N'utilise pas le réseau privé Railway en HTTP.
 - **Ne pas exposer le port du Dashboard hors du proxy Railway** : l'application fait confiance à un seul proxy (`trust proxy = 1`). En pratique, laisse Railway exposer le domaine HTTPS et n'ouvre pas directement le port `3000` du conteneur sur Internet. Sur un serveur auto-hébergé, place le Dashboard derrière un reverse proxy HTTPS et ne publie pas le port interne.
 - **Aucun port entrant sur le worker** : le worker n'écoute rien. Ne lui crée pas de domaine public.
-- **Ce que le worker reçoit** : le jeton protège l'accès à la file. Sur la connexion HTTPS authentifiée, le serveur envoie la source, la clé AES du job, la configuration TikTok et, en mode stockage Dropbox, les identifiants Dropbox pour déposer les bundles. Protège donc le Dashboard et le worker comme des composants sensibles. Le worker ne reçoit jamais les comptes.
+- **Ce que le worker reçoit** : le jeton protège l'accès à la file. Sur la connexion HTTPS authentifiée, le serveur envoie la source, la clé AES du job et la configuration TikTok. Protège donc le Dashboard et le worker comme des composants sensibles. Le worker ne reçoit jamais Dropbox ni les comptes.
 - **TikTok sur le worker** : si tu ne définis pas `TIKTOK_ORG_ID` / `TIKTOK_COOKIE` sur le worker, il utilise ceux du Dashboard. Si tu les définis, ils sont prioritaires ; dans ce cas, protège aussi les variables du worker.
 
 ### Authentification et refus
