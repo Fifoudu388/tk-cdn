@@ -35,7 +35,6 @@ const panels = {
   status: document.getElementById("panel-status"),
   media: document.getElementById("panel-media"),
   contents: document.getElementById("panel-contents"),
-  library: document.getElementById("panel-library"),
   workers: document.getElementById("panel-workers"),
   storage: document.getElementById("panel-storage"),
   logs: document.getElementById("panel-logs"),
@@ -44,7 +43,7 @@ const workerTab = document.getElementById("tab-workers");
 const storageTab = document.getElementById("tab-storage");
 const logsTab = document.getElementById("tab-logs");
 
-// Les barres d'outils collantes (Médias, Bibliothèque, Contenus) se placent
+// Les barres d'outils collantes (Médias, Contenus) se placent
 // sous la barre du haut, dont la hauteur change avec le retour à la ligne des
 // onglets sur petit écran.
 const topbarEl = document.querySelector(".topbar");
@@ -117,7 +116,6 @@ function activateTab(name, updateHash = true) {
   }
   if (name === "status") window.TkStatus?.activate();
   else window.TkStatus?.deactivate();
-  if (name === "library") window.TkLibrary?.activate();
   if (name === "media") window.TkMedia?.activate();
   if (name === "contents") window.TkContents?.activate();
   if (name === "workers") window.TkWorkers?.activate();
@@ -144,6 +142,22 @@ activateTab(tabFromHash(), false);
 // évite un appel /api/contents et une grosse réponse JSON à chaque ouverture
 // du Dashboard.
 window.TkMedia?.init();
+
+// ---------- Notifications ----------
+
+const toastEl = document.getElementById("toast");
+let toastTimer;
+if (toastEl) {
+  window.TkToast = (text, kind = "ok") => {
+    toastEl.textContent = text;
+    toastEl.dataset.kind = kind;
+    toastEl.hidden = false;
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => {
+      toastEl.hidden = true;
+    }, 4500);
+  };
+}
 
 // ---------- Configuration ----------
 

@@ -240,7 +240,6 @@
         toast("Tout l'état récupéré depuis Dropbox.", "ok");
       }
       window.TkStatus?.refresh?.();
-      window.TkLibrary?.refreshIfLoaded?.();
       window.TkMedia?.refreshIfLoaded?.();
       window.TkContents?.refreshIfLoaded?.();
       await load({ silent: true });

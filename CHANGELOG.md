@@ -1,5 +1,11 @@
 # Journal des modifications
 
+## Retrait de l'onglet Bibliothèque du Dashboard
+
+- **Interface** (`public/index.html`, `public/js/library.js`, `public/js/app.js`, `public/style.css`) : l'onglet **Bibliothèque**, son panneau d'images TikTok, sa modale de suppression, ses styles et son script sont retirés. Le Dashboard ne garde que Convertir, Status, Médias et Contenus (plus Workers, Stockage et Journaux pour l'admin). Le toast partagé (`TkToast`) est déplacé dans `app.js` ; la barre d'outils collante des Contenus et ses styles restent intacts.
+- **Appels API** : plus aucun appel à `GET`/`DELETE /api/library` côté interface ; les routes serveur restent disponibles pour l'administration et les tests. Le nettoyage des anciens médias, le stockage, le scan, les contenus et l'ad-site ne changent pas.
+- **Tests** (`tests/full/test-full.mjs`) : vérifie l'absence de l'onglet, du panneau, du script et des appels `/api/library`, ainsi que la conservation du toast et de la barre d'outils des Contenus.
+
 ## Copie sans perte des vidéos déjà lisibles et conversion H.264 CRF 19
 
 - **Détection avant FFmpeg** (`lib/ffmpeg.js`) : codec, profil, profondeur de bits, sous-échantillonnage, rotation, entrelacement et codec audio sont détectés (ffprobe si disponible, sinon sortie texte de FFmpeg), puis un plan de traitement est choisi.

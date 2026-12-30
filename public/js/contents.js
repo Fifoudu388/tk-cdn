@@ -801,7 +801,6 @@
       await load();
       if (recovered.length > 0 || restoredState) {
         window.TkStatus?.refresh?.();
-        window.TkLibrary?.refreshIfLoaded?.();
         window.TkMedia?.refreshIfLoaded?.();
       }
       if (total === 0 && !restoredState) {
@@ -1023,7 +1022,6 @@
       dialog.close();
       render();
 
-      if (removed.length > 0) window.TkLibrary?.refreshIfLoaded?.();
 
       if (failures.length === 0) {
         toast(`${plural(removed.length, "contenu")} supprimé${removed.length > 1 ? "s" : ""}.`, "ok");

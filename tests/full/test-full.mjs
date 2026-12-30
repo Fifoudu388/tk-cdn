@@ -6096,6 +6096,24 @@ try {
   const indexHtmlSize = fs.readFileSync(path.join(ROOT, "public", "index.html"), "utf8");
   const readmeText = fs.readFileSync(path.join(ROOT, "README.md"), "utf8");
   const workersDoc = fs.readFileSync(path.join(ROOT, "WORKERS.md"), "utf8");
+  const styleCssUi = fs.readFileSync(path.join(ROOT, "public", "style.css"), "utf8");
+  const allPublicJsUi = fs
+    .readdirSync(path.join(ROOT, "public", "js"))
+    .filter((name) => name.endsWith(".js"))
+    .map((name) => fs.readFileSync(path.join(ROOT, "public", "js", name), "utf8"))
+    .join("\n");
+  check(
+    !fs.existsSync(path.join(ROOT, "public", "js", "library.js")) &&
+      !/tab-library|panel-library|libraryBadge|\/js\/library\.js|confirmDialog/.test(indexHtmlSize) &&
+      !/library:\s*document\.getElementById\("panel-library"\)/.test(appJsSize) &&
+      !/TkLibrary(?!Sync)/.test(allPublicJsUi) &&
+      !/\/api\/library/.test(allPublicJsUi) &&
+      !/\.lib-grid|\.lib-card|\.lib-check|\.thumb-empty|\.lib-name|\.lib-meta|\.lib-sub/.test(styleCssUi) &&
+      /window\.TkToast\s*=/.test(appJsSize) &&
+      /id="contentToolbar" class="lib-toolbar"/.test(indexHtmlSize) &&
+      /\.lib-toolbar\s*\{/.test(styleCssUi),
+    "Interface : onglet Bibliothèque, panneau, modale, script et styles retirés ; barre d'outils et notifications des Contenus conservées"
+  );
   check(
     MAX_UPLOAD_BYTES === EIGHT_GO && MAX_SOURCE_BYTES === EIGHT_GO && MAX_REMOTE_BYTES === EIGHT_GO,
     "Limites serveur, lien et worker fixées à 8 Go"
