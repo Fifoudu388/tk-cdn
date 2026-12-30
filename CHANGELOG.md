@@ -1,5 +1,14 @@
 # Journal des modifications
 
+## Vérification de la mise en page : ordinateur, tablette et téléphone
+
+- **Vérifié** dans un navigateur réel (Playwright) à 1440, 1366, 1024, 820, 390 et 360 px : onglets Convertir, Status, Médias (liste, grille, fiche), Contenus, Bibliothèque, Workers, Stockage, Journaux et scan ; pages publiques `home.html`, `login`, `status.html`, `player.html` (erreur de lecture) et partage de dossier ; modale « Nouveau dossier ».
+- **Barre du haut** (`public/style.css`) : `topbar-inner` élargi à 1400 px, onglets qui peuvent passer à la ligne et espacement réduit. À 1440 px les huit onglets et « Déconnexion » tiennent sur une ligne sans être coupés ; à 1366 px et moins, les onglets passent proprement sous le nom du compte.
+- **Onglet Journaux sur téléphone** (`public/style.css`) : le champ « Rechercher » ne prend plus toute la hauteur (le `flex-basis` vertical de 180 px/220 px est neutralisé sous 720 px). Le champ fait 38 px et le bloc de filtres ne laisse plus de vide entre « Rechercher » et « Niveau ».
+- **Onglet Médias sur téléphone** (`public/style.css`) : les noms de médias et leur ligne de détails passent à la ligne au lieu d'être coupés par une ellipse (« Mode local en flux.mp4 », « source-video.mp4 » lisibles en entier).
+- **Messages d'erreur** (`public/style.css`) : `overflow-wrap: anywhere` sur les encarts `.callout` et les messages du lecteur pour que les erreurs longues (dont le message ad-site expiré) ne débordent jamais sur mobile.
+- **Tests** (`node tests/full/test-full.mjs`) : `FULL_TESTS_OK (1173 vérifications)`. Vérification visuelle faite sur serveur local avec données de test ; reste à confirmer sur un vrai téléphone et une vraie tablette.
+
 ## Regroupement ad-site TikTok : plusieurs segments par fichier `.image` et playlist `#EXT-X-BYTERANGE`
 
 - **But** : garder les vidéos lisibles des mois sans stocker de copie locale, en regroupant plusieurs segments chiffrés dans un seul fichier `.image` envoyé sur le stockage **ad-site** de TikTok (`ad-site-i18n-sg`, liens signés ~1 an hors bibliothèque Creative), comme le lecteur de movix.cash/Vodix. La bibliothèque Creative continue d'effacer les images (Kirikou `4b83b8cc` reste perdu, non récupéré).
