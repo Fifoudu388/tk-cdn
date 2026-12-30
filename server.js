@@ -286,6 +286,36 @@ app.set("trust proxy", 1);
 // En-têtes de sécurité communs à toutes les réponses (pages, API, player,
 // partages publics). frame-ancestors 'self' autorise uniquement l'iframe du
 // player privé dans l'interface admin, jamais un site externe.
+// Protection CSRF en défense en profondeur : sur une méthode mutante, si le
+// navigateur envoie Origin il doit correspondre à l'hôte du Dashboard. Les
+// clients sans Origin (workers, curl, tests) restent acceptés ; SameSite=Lax
+// protège déjà le cookie en navigation croisée.
+app.use((req, res, next) => {
+  if (!["POST", "PUT", "PATCH", "DELETE"].includes(req.method)) return next();
+  const mutatingPath =
+    req.path.startsWith("/api/") || req.path === "/upload" || req.path === "/upload-url";
+  if (!mutatingPath) return next();
+  const origin = typeof req.headers.origin === "string" ? req.headers.origin.trim() : "";
+  if (!origin) return next();
+  let parsed;
+  try {
+    parsed = new URL(origin);
+  } catch {
+    return res.status(403).json({ error: "Origine de la requête refusée." });
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    return res.status(403).json({ error: "Origine de la requête refusée." });
+  }
+  const hosts = [
+    String(req.headers.host || "").trim().toLowerCase(),
+    String(req.headers["x-forwarded-host"] || "").split(",")[0].trim().toLowerCase(),
+  ].filter(Boolean);
+  if (!hosts.includes(parsed.host.toLowerCase())) {
+    return res.status(403).json({ error: "Origine de la requête refusée." });
+  }
+  next();
+});
+
 app.use((req, res, next) => {
   res.setHeader("X-Content-Type-Options", "nosniff");
   res.setHeader("X-Frame-Options", "SAMEORIGIN");

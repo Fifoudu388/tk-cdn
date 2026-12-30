@@ -8,7 +8,7 @@ import vm from "node:vm";
 import http from "node:http";
 import path from "node:path";
 import { spawn, spawnSync } from "node:child_process";
-import { createZip, readZip } from "../../lib/archive.js";
+import { createZip, readZip, sanitizeArchiveBundles } from "../../lib/archive.js";
 import { createPublicPlayToken } from "../../lib/media.js";
 import { extractSegment } from "../../lib/png.js";
 import { parseEnvContent } from "../../lib/env.js";
@@ -68,7 +68,9 @@ import {
   normalizeOriginHeader,
   normalizeRefererHeader,
   openRemoteMedia,
+  pinnedLookup,
   remoteUrlForLog,
+  resolveAllowedRemoteAddress,
 } from "../../lib/remote-media.js";
 import {
   MAX_SOURCE_BYTES,
@@ -883,6 +885,20 @@ try {
   });
   eq(reusedAfterLogout.status, 401, "Cookie copié avant logout refusé après déconnexion (401)");
   eq((await admin1.request("GET", "/api/auth/me")).status, 200, "La déconnexion d'une session ne coupe pas les autres sessions");
+  const csrfEvil = await fetch(`${server1.base}/api/auth/login`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Origin: "https://evil.example", "X-Forwarded-For": "192.0.2.70" },
+    body: JSON.stringify({ username: ADMIN_USER, password: ADMIN_PASS }),
+  });
+  const csrfSame = await fetch(`${server1.base}/api/auth/login`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Origin: server1.base, "X-Forwarded-For": "192.0.2.71" },
+    body: JSON.stringify({ username: ADMIN_USER, password: ADMIN_PASS }),
+  });
+  check(
+    csrfEvil.status === 403 && csrfSame.status === 200,
+    "CSRF : méthode mutante avec Origin étranger refusée (403), même origine acceptée"
+  );
 
   const longUsernameRes = await fetch(`${server1.base}/api/auth/login`, {
     method: "POST",
@@ -2820,8 +2836,8 @@ try {
   });
   check(
     workerRes.status === 200 && workerRes.data?.ok && workerRes.data.worker?.name === "Worker env" &&
-      workerRes.data.tiktok?.orgId === "org_test_integration" && workerRes.data.tiktok?.cookie?.includes("test-session"),
-    "Jeton partagé WORKER_TOKEN accepté et configuration TikTok transmise"
+      workerRes.data.tiktok === null && !JSON.stringify(workerRes.data).includes("test-session"),
+    "Jeton partagé WORKER_TOKEN accepté ; le heartbeat sans job ne transmet aucun secret TikTok/Ads"
   );
   await workerApi(ENV_WORKER_TOKEN, "/api/workers/heartbeat", {
     body: { name: "Worker env 2", concurrency: 2, hasTikTok: true },
@@ -2891,7 +2907,11 @@ try {
   workerRes = await workerApi(workerToken, "/api/workers/claim", {
     body: { name: "Worker test", concurrency: 2, hasTikTok: false },
   });
-  check(workerRes.status === 200 && workerRes.data?.job === null, "Un job déjà réservé n'est jamais réclamé deux fois");
+  check(
+    workerRes.status === 200 && workerRes.data?.job === null && workerRes.data?.tiktok === null &&
+      !JSON.stringify(workerRes.data).includes("test-session"),
+    "Un job déjà réservé n'est jamais réclamé deux fois ; un claim vide ne transmet aucun secret"
+  );
   res = await admin5.request("GET", `/api/jobs/${id5relay}`);
   check(res.data?.status === "converting" && res.data?.workerName === "Worker test", "Job réservé attribué au worker dans Status");
   res = await admin5.request("GET", "/api/workers");
@@ -7146,6 +7166,35 @@ try {
         /interne ou locale/i.test(localhostMessage) &&
         /interne ou locale/i.test(metadataMessage),
       "SSRF : liens vers 127.0.0.1, localhost et 169.254.169.254 refusés par défaut"
+    );
+    let rebindingMessage = "";
+    try {
+      await resolveAllowedRemoteAddress(new URL("http://rebind.test/video.mp4"), {}, async () => [
+        { address: "127.0.0.1", family: 4 },
+      ]);
+    } catch (err) {
+      rebindingMessage = err?.userMessage || err?.message || "";
+    }
+    const pinnedAddress = await resolveAllowedRemoteAddress(
+      new URL("http://public.test/video.mp4"),
+      {},
+      async () => [{ address: "93.184.216.34", family: 4 }]
+    );
+    const pinnedResult = await new Promise((resolve) => {
+      pinnedLookup(pinnedAddress)("public.test", {}, (err, address, family) =>
+        resolve({ err, address, family })
+      );
+    });
+    check(
+      /interne ou locale/i.test(rebindingMessage) &&
+        pinnedAddress === "93.184.216.34" &&
+        !pinnedResult.err &&
+        pinnedResult.address === pinnedAddress &&
+        pinnedResult.family === 4 &&
+        /requestOnce\(current, headers, \{ signal, pinnedAddress \}\)/.test(
+          fs.readFileSync(path.join(ROOT, "lib", "remote-media.js"), "utf8")
+        ),
+      "SSRF DNS rebinding : adresse privée refusée à la résolution et IP publique épinglée pour la connexion"
     );
   }
   // Lien sans Content-Length (flux chunked).
@@ -14165,9 +14214,9 @@ process.exit(0);`,
       { segment: "seg_00001.ts", bundle: b0.id, offset: 400, length: 350 },
     ];
     const signed1 =
-      "https://p16-ad-site-sign-sg.tiktok.test/ad-site-i18n-sg/aaa~tplv-d5opwmad15-ttam-origin.image?lk3s=6d71dd51&x-expires=1829907429&x-signature=aaa";
+      "https://p16-ad-site-sign-sg.tiktokcdn.com/ad-site-i18n-sg/aaa~tplv-d5opwmad15-ttam-origin.image?lk3s=6d71dd51&x-expires=1829907429&x-signature=aaa";
     const signed2 =
-      "https://p19-ad-site-sign-sg.tiktok.test/ad-site-i18n-sg/bbb~tplv-d5opwmad15-ttam-origin.image?lk3s=6d71dd51&x-expires=1829907429&x-signature=bbb";
+      "https://p19-ad-site-sign-sg.tiktokcdn.com/ad-site-i18n-sg/bbb~tplv-d5opwmad15-ttam-origin.image?lk3s=6d71dd51&x-expires=1829907429&x-signature=bbb";
     const bundleJob = {
       ...unitJob,
       bundles: [{ id: b0.id, url: signed1, expiresAt: 1829907429000, bytes: 750 }],
@@ -14222,10 +14271,34 @@ process.exit(0);`,
     } catch (err) {
       insecureErr = err.message;
     }
+    let externalErr = "";
+    try {
+      rewritePlaylist(built, bundleJob, { keyUri, bundleUrls: { [b0.id]: "https://evil.example/x.image" } });
+    } catch (err) {
+      externalErr = err.message;
+    }
     check(
       /URL ad-site du bundle absente ou invalide/.test(missingErr) &&
-        /URL ad-site du bundle absente ou invalide/.test(insecureErr),
-      "Lecture : URL ad-site absente ou non https refusée clairement"
+        /URL ad-site du bundle absente ou invalide/.test(insecureErr) &&
+        /URL ad-site du bundle absente ou invalide/.test(externalErr),
+      "Lecture : URL ad-site absente, non https ou hôte étranger refusée clairement"
+    );
+    let archiveBundleErr = "";
+    try {
+      sanitizeArchiveBundles([{ id: b0.id, url: "https://evil.example/x.image", bytes: 10 }], unitId);
+    } catch (err) {
+      archiveBundleErr = err.message;
+    }
+    const safeArchiveBundles = sanitizeArchiveBundles(
+      [{ id: b0.id, url: signed1, expiresAt: 1829907429000, bytes: 750, segmentCount: 2 }],
+      unitId
+    );
+    check(
+      /URL ad-site invalide/.test(archiveBundleErr) &&
+        safeArchiveBundles.length === 1 &&
+        safeArchiveBundles[0].url === signed1 &&
+        safeArchiveBundles[0].name === `${unitId}-${b0.id}.image`,
+      "Archive : URL de bundle ad-site étrangère refusée à la restauration, URL TikTok autorisée conservée"
     );
     const fallbackBundle = buildFallbackPlaylist({ ...bundleJob, duration: 4 });
     check(
@@ -15125,6 +15198,36 @@ process.exit(0);`,
     } finally {
       await stopServer(server31);
       await mockCall("/__mock/reset", { method: "POST", json: {} }).catch(() => {});
+    }
+  }
+
+  console.log("7z4. Sécurité : changement du mot de passe admin et invalidation des sessions");
+  {
+    const DIR32 = path.join(FULL_DIR, "run32");
+    fs.rmSync(DIR32, { recursive: true, force: true });
+    fs.mkdirSync(DIR32, { recursive: true });
+    let server32 = null;
+    let server32b = null;
+    try {
+      server32 = await startServer(DIR32, 3337);
+      const admin32 = makeClient(server32.base, "192.0.2.132");
+      eq((await admin32.login(ADMIN_USER, ADMIN_PASS)).status, 200, "Connexion admin sur le serveur 32 (rotation mot de passe)");
+      const oldCookie = admin32.cookie;
+      eq((await admin32.request("GET", "/api/auth/me")).status, 200, "Session admin valide avant changement du mot de passe");
+      await stopServer(server32);
+      server32 = null;
+      const NEW_ADMIN_PASS = "Nouveau-Mot-De-Passe-Test-32!";
+      server32b = await startServer(DIR32, 3337, { ADMIN_PASSWORD: NEW_ADMIN_PASS });
+      const reused = await fetch(`${server32b.base}/api/auth/me`, { headers: { cookie: oldCookie } });
+      const newAdmin32 = makeClient(server32b.base, "192.0.2.133");
+      const newLogin = await newAdmin32.login(ADMIN_USER, NEW_ADMIN_PASS);
+      check(
+        reused.status === 401 && newLogin.status === 200,
+        "Changer ADMIN_PASSWORD invalide les cookies existants (même avec SESSION_SECRET) et le nouveau mot de passe fonctionne"
+      );
+    } finally {
+      await stopServer(server32);
+      await stopServer(server32b);
     }
   }
 

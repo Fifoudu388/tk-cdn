@@ -1,5 +1,16 @@
 # Journal des modifications
 
+## Audit de sécurité : SSRF, sessions, secrets workers, bundles ad-site et CSRF
+
+- **SSRF et DNS rebinding** (`lib/remote-media.js`) : le nom de domaine est résolu une seule fois, les adresses privées/locales sont refusées, puis la connexion HTTP(S) est épinglée sur l'IP validée (lookup contrôlé) au lieu de relancer une résolution DNS entre le contrôle et la requête. Les redirections restent contrôlées et épinglées à chaque saut.
+- **Sessions** (`lib/auth.js`, `lib/users.js`) : chaque compte porte une version de session, incrémentée quand le mot de passe change, et le jeton signé contient cette version. Changer `ADMIN_PASSWORD` invalide immédiatement tous les cookies existants, même quand `SESSION_SECRET` est défini. La version est conservée dans les sauvegardes Dropbox pour ne pas déconnecter les sessions lors d'une restauration à l'identique.
+- **Secrets TikTok/Ads des workers** (`lib/workers.js`) : le heartbeat sans job et un claim vide renvoient `tiktok: null` ; les cookies et jetons ne partent plus qu'avec le job réellement attribué.
+- **Bundles ad-site** (`lib/archive.js`, `lib/playlist.js`) : une archive importée ou un `job.bundles` ne peut plus pointer que vers un CDN TikTok ad-site autorisé (`isAdSiteCdnUrl`) ; une URL étrangère est refusée à la restauration et à la réécriture de playlist.
+- **CSRF** (`server.js`) : sur les méthodes mutantes (`POST`, `PUT`, `PATCH`, `DELETE`), un en-tête `Origin` présent doit correspondre à l'hôte du Dashboard, sinon réponse 403 ; les clients sans `Origin` (workers, curl, tests) restent acceptés.
+- **Conteneur** (`Dockerfile`) : l'application tourne avec l'utilisateur non privilégié `node` et `/app` / `/data` lui appartiennent.
+- **Documentation** : la fermeture des sessions au changement de mot de passe et la limite d'iframe externe (Visionary doit ouvrir un nouvel onglet ou utiliser `fetch`) sont corrigées.
+- **Tests** (`tests/full/test-full.mjs`) : résolution DNS privée refusée et IP publique épinglée, heartbeat/claim sans secret, cookie invalidé après changement de mot de passe, archive et playlist avec URL de bundle étrangère refusées, Origin étranger refusé sur méthode mutante.
+
 ## Retrait de l'onglet Bibliothèque du Dashboard
 
 - **Interface** (`public/index.html`, `public/js/library.js`, `public/js/app.js`, `public/style.css`) : l'onglet **Bibliothèque**, son panneau d'images TikTok, sa modale de suppression, ses styles et son script sont retirés. Le Dashboard ne garde que Convertir, Status, Médias et Contenus (plus Workers, Stockage et Journaux pour l'admin). Le toast partagé (`TkToast`) est déplacé dans `app.js` ; la barre d'outils collante des Contenus et ses styles restent intacts.

@@ -20,7 +20,9 @@ RUN npm ci --omit=dev && npm cache clean --force
 
 COPY . .
 
-RUN mkdir -p /data
+RUN mkdir -p /data && chown -R node:node /app /data
+
+USER node
 
 EXPOSE 3000
 
