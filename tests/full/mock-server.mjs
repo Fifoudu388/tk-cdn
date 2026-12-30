@@ -31,6 +31,7 @@ const hits = {
   adsDeleteIds: [],
   adsListRequests: [],
   adsDeleteRequests: [],
+  dropboxDeletePaths: [],
   // Parallélisme de la liste TikTok : requêtes en cours au maximum et pages demandées.
   materialListInFlight: 0,
   materialListMaxConcurrent: 0,
@@ -47,6 +48,7 @@ const config = {
   tiktokDeleteFail: false,
   dropboxFail: false,
   dropboxListFail: false,
+  dropboxDeleteFail: false,
   cdnFail: false,
   // Retarde les réponses de la liste TikTok (simulation d'une bibliothèque lente).
   tiktokListDelayMs: 0,
@@ -186,6 +188,17 @@ const server = http.createServer(async (req, res) => {
       if (target) images.delete(target.webUri);
       return json(res, 200, { ok: Boolean(target) });
     }
+    if (pathname === "/__mock/seed-dropbox" && req.method === "POST") {
+      const data = JSON.parse((await readBody(req)).toString("utf8") || "{}");
+      const list = Array.isArray(data.files) ? data.files : [];
+      for (const item of list) {
+        const remotePath = String(item?.path || "");
+        if (!remotePath) continue;
+        const content = Buffer.from(String(item?.data ?? "contenu simulé"), "utf8");
+        files.set(remotePath, { bytes: content, modified: new Date().toISOString() });
+      }
+      return json(res, 200, { ok: true, created: list.length });
+    }
     if (pathname === "/__mock/delete-file" && req.method === "POST") {
       const data = JSON.parse((await readBody(req)).toString("utf8") || "{}");
       const existed = files.delete(data.path);
@@ -239,6 +252,7 @@ const server = http.createServer(async (req, res) => {
       hits.adsDeleteIds = [];
       hits.adsListRequests = [];
       hits.adsDeleteRequests = [];
+      hits.dropboxDeletePaths = [];
       hits.materialListInFlight = 0;
       hits.materialListMaxConcurrent = 0;
       hits.materialListPages = [];
@@ -251,6 +265,7 @@ const server = http.createServer(async (req, res) => {
         tiktokDeleteFail: false,
         dropboxFail: false,
         dropboxListFail: false,
+        dropboxDeleteFail: false,
         cdnFail: false,
         tiktokListDelayMs: 0,
         tiktokListEmpty: false,
@@ -655,10 +670,11 @@ const server = http.createServer(async (req, res) => {
       for (const [filePath, entry] of files.entries()) {
         if (!filePath.startsWith(prefix)) continue;
         const name = filePath.slice(prefix.length);
-        if (!name || name.includes("/")) continue;
+        if (!name) continue;
+        if (!data.recursive && name.includes("/")) continue;
         entries.push({
           ".tag": "file",
-          name,
+          name: name.split("/").pop(),
           path_display: filePath,
           size: entry.bytes.length,
           client_modified: entry.modified,
@@ -690,6 +706,28 @@ const server = http.createServer(async (req, res) => {
         path_lower: remotePath.toLowerCase(),
         size: raw.length,
       });
+    }
+
+    if (pathname === "/dropbox-api/2/files/delete_v2" && req.method === "POST") {
+      if (config.dropboxDeleteFail) return text(res, 500, "Erreur Dropbox simulée");
+      const data = JSON.parse((await readBody(req)).toString("utf8") || "{}");
+      const target = String(data.path || "").replace(/\/+$/, "");
+      if (!target.startsWith("/tk-cdn/")) {
+        return json(res, 400, { error_summary: "path/malformed_path/simulated" });
+      }
+      let removed = false;
+      if (files.delete(target)) removed = true;
+      for (const filePath of [...files.keys()]) {
+        if (filePath.startsWith(`${target}/`)) {
+          files.delete(filePath);
+          removed = true;
+        }
+      }
+      if (!removed) {
+        return json(res, 409, { error_summary: "path_lookup/not_found/simulated" });
+      }
+      hits.dropboxDeletePaths.push(target);
+      return json(res, 200, { metadata: { ".tag": "file", path_display: target } });
     }
 
     if (pathname === "/dropbox-content/2/files/download" && req.method === "POST") {

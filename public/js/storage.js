@@ -40,6 +40,24 @@
   const legacyDialogCancel = $("legacyCleanupDialogCancel");
   const legacyDialogOk = $("legacyCleanupDialogOk");
 
+  const archiveSummaryEl = $("archiveCleanupSummary");
+  const archiveMessageEl = $("archiveCleanupMessage");
+  const archiveRefreshBtn = $("archiveCleanupRefresh");
+  const archiveBtn = $("archiveCleanupBtn");
+  const archiveProgressEl = $("archiveCleanupProgress");
+  const archiveBarEl = $("archiveCleanupBar");
+  const archiveProgressTextEl = $("archiveCleanupProgressText");
+  const archiveFailuresEl = $("archiveCleanupFailures");
+  const archiveLogEl = $("archiveCleanupLog");
+  const archiveLogEmptyEl = $("archiveCleanupLogEmpty");
+  const archiveDialog = $("archiveCleanupDialog");
+  const archiveDialogLoading = $("archiveCleanupDialogLoading");
+  const archiveDialogList = $("archiveCleanupDialogList");
+  const archiveConfirmInput = $("archiveCleanupConfirmInput");
+  const archiveDialogError = $("archiveCleanupDialogError");
+  const archiveDialogCancel = $("archiveCleanupDialogCancel");
+  const archiveDialogOk = $("archiveCleanupDialogOk");
+
   const state = {
     enabled: false,
     activeTab: false,
@@ -813,6 +831,461 @@
   });
   legacyDialogOk?.addEventListener("click", () => submitLegacyDialog());
 
+  // ---------- Nettoyage des archives restantes et purge Dropbox ----------
+
+  const archive = {
+    inventory: null,
+    inventoryLoading: false,
+    state: null,
+    submitting: false,
+    pollTimer: null,
+    pollLoading: false,
+    dialogInventory: null,
+    dialogLoading: false,
+    dialogBlocker: null,
+  };
+
+  function archivePhaseLabel(phase) {
+    return (
+      {
+        preparing: "Préparation",
+        inventory: "Inventaire avant",
+        "media-delete": "Suppression des archives TikTok, fiches et fichiers locaux",
+        "dropbox-delete": "Purge des anciens médias dans Dropbox",
+        "state-backup": "Reconstruction de tkcdn-state.zip",
+        "after-inventory": "Inventaire après",
+        done: "Terminé",
+        error: "Erreur",
+      }[phase] || phase || "En cours"
+    );
+  }
+
+  function renderArchiveSummary() {
+    if (!archiveSummaryEl) return;
+    const inv = archive.inventory;
+    if (!inv) {
+      archiveSummaryEl.innerHTML = `<p class="muted">Inventaire local en cours…</p>`;
+    } else {
+      const counts = inv.counts || {};
+      const dbx = inv.dropbox || {};
+      const dbxText = dbx.pending
+        ? "—"
+        : !dbx.configured
+          ? "non configuré"
+          : dbx.available
+            ? `${Number(counts.dropboxEntries) || 0} · ${formatBytes(counts.dropboxBytes || 0)}`
+            : "indisponible";
+      const stateText = dbx.pending
+        ? "vérifiée à la confirmation"
+        : !dbx.configured
+          ? "non configurée"
+          : dbx.stateBackup?.present
+            ? "protégée"
+            : "absente";
+      archiveSummaryEl.innerHTML = `
+        <div class="legacy-cleanup-stats">
+          <div class="stat"><span class="stat-label">Archives / médias à supprimer</span><span class="stat-value">${Number(counts.media) || 0}</span></div>
+          <div class="stat"><span class="stat-label">Images TikTok</span><span class="stat-value">${Number(counts.images) || 0}</span></div>
+          <div class="stat"><span class="stat-label">Entrées Dropbox à purger</span><span class="stat-value">${escapeHtml(dbxText)}</span></div>
+          <div class="stat"><span class="stat-label">Médias du tableau de bord protégés</span><span class="stat-value">${Number(counts.protectedJobs) || 0}</span></div>
+          <div class="stat"><span class="stat-label">Sauvegarde tkcdn-state.zip</span><span class="stat-value">${escapeHtml(stateText)}</span></div>
+        </div>`;
+      if (Array.isArray(inv.media) && inv.media.length > 0) {
+        const names = inv.media
+          .slice(0, 8)
+          .map((item) => `« ${escapeHtml(item.name)} » (${escapeHtml(item.id.slice(0, 8))})`)
+          .join(", ");
+        const more = inv.mediaTotal > 8 ? ` … et ${inv.mediaTotal - 8} autre(s)` : "";
+        const suffix = inv.mediaTotal > inv.media.length ? ` (${inv.mediaTotal} au total)` : "";
+        archiveSummaryEl.insertAdjacentHTML(
+          "beforeend",
+          `<p class="muted" style="margin:0.55rem 0 0;font-size:0.78rem;">Ciblés : ${names}${more}${suffix}.</p>`
+        );
+      }
+      if (!dbx.pending && dbx.available && Number(counts.dropboxEntries) > 0) {
+        const paths = (dbx.targets || [])
+          .slice(0, 6)
+          .map((item) => `<code>${escapeHtml(item.path)}</code>`)
+          .join(", ");
+        const more = counts.dropboxEntries > 6 ? ` … et ${counts.dropboxEntries - 6} autre(s)` : "";
+        archiveSummaryEl.insertAdjacentHTML(
+          "beforeend",
+          `<p class="muted" style="margin:0.35rem 0 0;font-size:0.78rem;">Dropbox à purger : ${paths}${more}.</p>`
+        );
+      }
+    }
+    if (archiveMessageEl) {
+      const inv = archive.inventory;
+      let message = "";
+      let kind = "warning";
+      if (inv) {
+        const dbx = inv.dropbox || {};
+        if (inv.config?.tiktokConfigured && inv.libraryError) {
+          message = `Bibliothèque TikTok indisponible : ${inv.libraryError}. La confirmation sera bloquée tant que la lecture n'est pas rétablie.`;
+        } else if (dbx.pending) {
+          message = "La liste Dropbox sera vérifiée à l'ouverture de la confirmation (lecture seule de /tk-cdn).";
+          kind = "info";
+        } else if (!inv.config?.dropboxConfigured) {
+          message = "Dropbox non configuré : seule la suppression locale peut être lancée ; tkcdn-state.zip ne sera pas mis à jour.";
+        } else if (!dbx.available && dbx.error) {
+          message = `Dropbox indisponible : ${dbx.error} La confirmation sera bloquée tant que la lecture n'est pas rétablie.`;
+          kind = "error";
+        }
+      }
+      if (message) {
+        archiveMessageEl.textContent = message;
+        archiveMessageEl.className = `callout ${kind}`;
+        archiveMessageEl.hidden = false;
+      } else {
+        archiveMessageEl.textContent = "";
+        archiveMessageEl.hidden = true;
+      }
+    }
+    updateArchiveButtons();
+  }
+
+  function updateArchiveButtons() {
+    const inv = archive.inventory;
+    const busy = archive.inventoryLoading || Boolean(archive.state?.running) || archive.submitting;
+    if (archiveRefreshBtn) archiveRefreshBtn.disabled = busy;
+    const media = Number(inv?.counts?.media) || 0;
+    const dropboxPending = Boolean(inv?.dropbox?.pending);
+    const dropboxTargets = Number(inv?.counts?.dropboxEntries) || 0;
+    if (archiveBtn) archiveBtn.disabled = !inv || busy || (media === 0 && dropboxTargets === 0 && !dropboxPending);
+  }
+
+  function renderArchiveState() {
+    const st = archive.state;
+    if (!st) {
+      if (archiveProgressEl) archiveProgressEl.hidden = true;
+      if (archiveLogEl) archiveLogEl.innerHTML = "";
+      if (archiveLogEmptyEl) archiveLogEmptyEl.hidden = false;
+      updateArchiveButtons();
+      return;
+    }
+    const progress = st.progress || {};
+    const hasReport = Boolean(st.running || st.result || st.error);
+    if (archiveProgressEl) archiveProgressEl.hidden = !hasReport;
+    if (hasReport) {
+      const total = (Number(progress.mediaTotal) || 0) + (Number(progress.dropboxEntriesTotal) || 0);
+      const done =
+        (Number(progress.mediaDone) || 0) +
+        (Number(progress.mediaFailed) || 0) +
+        (Number(progress.dropboxEntriesDone) || 0) +
+        (Number(progress.dropboxEntriesFailed) || 0);
+      const percent = total > 0 ? Math.round(Math.min(1, done / total) * 100) : st.running ? 5 : 100;
+      if (archiveBarEl) archiveBarEl.style.width = `${percent}%`;
+      const parts = [];
+      if (st.running) parts.push(`En cours : ${archivePhaseLabel(st.phase)}`);
+      if ((Number(progress.mediaTotal) || 0) > 0) {
+        parts.push(
+          `Médias / archives : ${Number(progress.mediaDone) || 0} sur ${Number(progress.mediaTotal) || 0}${
+            Number(progress.mediaFailed) ? ` · ${Number(progress.mediaFailed)} échec(s)` : ""
+          }`
+        );
+      }
+      if ((Number(progress.imagesTotal) || 0) > 0) {
+        parts.push(
+          `Images TikTok : ${Number(progress.imagesDone) || 0} sur ${Number(progress.imagesTotal) || 0}${
+            Number(progress.imagesFailed) ? ` · ${Number(progress.imagesFailed)} échec(s)` : ""
+          }`
+        );
+      }
+      if ((Number(progress.dropboxEntriesTotal) || 0) > 0) {
+        parts.push(
+          `Dropbox : ${Number(progress.dropboxEntriesDone) || 0} entrée(s) supprimée(s) sur ${Number(progress.dropboxEntriesTotal) || 0} (${Number(progress.dropboxFilesDeleted) || 0} fichier(s), ${formatBytes(progress.dropboxBytesDeleted || 0)})${
+            Number(progress.dropboxEntriesFailed) ? ` · ${Number(progress.dropboxEntriesFailed)} échec(s)` : ""
+          }`
+        );
+      }
+      if (st.result?.summary) parts.push(st.result.summary);
+      if (st.error) parts.push(`Erreur : ${st.error}`);
+      if (archiveProgressTextEl) archiveProgressTextEl.textContent = parts.join(" · ");
+      const failures = Array.isArray(st.result?.failures) ? st.result.failures : [];
+      if (archiveFailuresEl) {
+        if (failures.length > 0) {
+          const lines = failures.slice(0, 6).map((failure) => {
+            const label = failure.name || failure.path || failure.id || "élément";
+            return `${label}${failure.error ? ` : ${failure.error}` : ""}`;
+          });
+          const more = (st.result.failuresTotal || failures.length) > lines.length
+            ? ` … et ${(st.result.failuresTotal || failures.length) - lines.length} autre(s) échec(s).`
+            : "";
+          archiveFailuresEl.textContent = `Échecs : ${lines.join(" | ")}${more}`;
+          archiveFailuresEl.hidden = false;
+        } else {
+          archiveFailuresEl.textContent = "";
+          archiveFailuresEl.hidden = true;
+        }
+      }
+    }
+    const log = Array.isArray(st.log) ? st.log.slice(-200) : [];
+    if (archiveLogEmptyEl) archiveLogEmptyEl.hidden = log.length > 0;
+    if (archiveLogEl) {
+      archiveLogEl.hidden = log.length === 0;
+      archiveLogEl.innerHTML = log
+        .map((line) => {
+          const time = timeFmt.format(new Date(line.at || Date.now()));
+          const levelClass = line.level === "warn" ? " is-warn" : line.level === "error" ? " is-error" : "";
+          return `<li class="${levelClass.trim()}"><time>${escapeHtml(time)}</time><span>${escapeHtml(line.text || "")}</span></li>`;
+        })
+        .join("");
+      if (log.length > 0) archiveLogEl.scrollTop = archiveLogEl.scrollHeight;
+    }
+    updateArchiveButtons();
+  }
+
+  async function loadArchiveInventory({ remote = false, fresh = false, silent = false } = {}) {
+    if (archive.inventoryLoading) return;
+    archive.inventoryLoading = true;
+    updateArchiveButtons();
+    try {
+      const query = new URLSearchParams();
+      if (!remote) query.set("remote", "0");
+      if (fresh) query.set("fresh", "1");
+      const response = await fetch(`/api/archive-cleanup/inventory${query.toString() ? `?${query}` : ""}`, {
+        cache: "no-store",
+      });
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(payload.error || `Erreur HTTP ${response.status}`);
+      archive.inventory = payload;
+      renderArchiveSummary();
+    } catch (err) {
+      if (!silent && archiveMessageEl) {
+        archiveMessageEl.textContent = `Inventaire des archives impossible : ${err.message}`;
+        archiveMessageEl.className = "callout error";
+        archiveMessageEl.hidden = false;
+      }
+    } finally {
+      archive.inventoryLoading = false;
+      renderArchiveSummary();
+    }
+  }
+
+  function stopArchivePolling() {
+    if (archive.pollTimer) clearInterval(archive.pollTimer);
+    archive.pollTimer = null;
+  }
+
+  function startArchivePolling() {
+    if (archive.pollTimer) return;
+    archive.pollTimer = setInterval(async () => {
+      if (archive.pollLoading) return;
+      archive.pollLoading = true;
+      try {
+        await loadArchiveState();
+      } finally {
+        archive.pollLoading = false;
+      }
+    }, 1000);
+  }
+
+  async function loadArchiveState() {
+    try {
+      const response = await fetch("/api/archive-cleanup/state", { cache: "no-store" });
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(payload.error || `Erreur HTTP ${response.status}`);
+      const wasRunning = Boolean(archive.state?.running);
+      archive.state = payload.state || null;
+      renderArchiveState();
+      if (archive.state?.running) {
+        startArchivePolling();
+      } else {
+        stopArchivePolling();
+        if (wasRunning) {
+          archive.submitting = false;
+          await load({ silent: true });
+          await loadArchiveInventory({ remote: false, silent: true });
+          window.TkMedia?.refreshIfLoaded?.();
+          const summary = archive.state?.result?.summary || "";
+          toast(
+            summary ? `Nettoyage des archives terminé : ${summary}` : "Nettoyage des archives terminé.",
+            archive.state?.error || archive.state?.result?.failuresTotal ? "error" : "ok"
+          );
+        }
+      }
+    } catch {
+      // serveur momentanément injoignable : le prochain sondage réessaie
+    }
+  }
+
+  function updateArchiveDialogConfirm() {
+    const ready =
+      !archive.dialogLoading &&
+      Boolean(archive.dialogInventory) &&
+      !archive.dialogBlocker &&
+      !archive.submitting &&
+      archiveConfirmInput?.value.trim() === "SUPPRIMER";
+    if (archiveDialogOk) archiveDialogOk.disabled = !ready;
+  }
+
+  async function loadArchiveDialogInventory() {
+    archive.dialogLoading = true;
+    archive.dialogBlocker = null;
+    if (archiveDialogLoading) {
+      archiveDialogLoading.hidden = false;
+      archiveDialogLoading.textContent = "Inventaire des archives, de TikTok et de Dropbox (/tk-cdn)…";
+    }
+    if (archiveDialogError) {
+      archiveDialogError.hidden = true;
+      archiveDialogError.textContent = "";
+    }
+    try {
+      const response = await fetch("/api/archive-cleanup/inventory?fresh=1", { cache: "no-store" });
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(payload.error || `Erreur HTTP ${response.status}`);
+      archive.dialogInventory = payload;
+      archive.inventory = payload;
+      renderArchiveSummary();
+      const counts = payload.counts || {};
+      const dbx = payload.dropbox || {};
+      const items = [];
+      items.push(`<li><span>Archives / médias à supprimer (fiches, jobs, liens publics, fichiers locaux)</span><strong>${Number(counts.media) || 0}</strong></li>`);
+      items.push(`<li><span>Images TikTok associées (segments et couvertures)</span><strong>${Number(counts.images) || 0}</strong></li>`);
+      if (dbx.available) {
+        items.push(`<li><span>Entrées Dropbox à purger sous /tk-cdn</span><strong>${Number(counts.dropboxEntries) || 0} · ${escapeHtml(formatBytes(counts.dropboxBytes || 0))}</strong></li>`);
+        items.push(`<li><span>Entrées Dropbox protégées (médias du tableau de bord + sauvegarde d'état)</span><strong>${Number(dbx.protectedCount) || 0}</strong></li>`);
+        if (Number(dbx.ignoredCount) > 0) {
+          items.push(`<li><span>Entrées Dropbox non reconnues (jamais touchées)</span><strong>${Number(dbx.ignoredCount) || 0}</strong></li>`);
+        }
+        items.push(`<li><span>Sauvegarde d'état tkcdn-state.zip</span><strong>${dbx.stateBackup?.present ? "conservée puis reconstruite" : "absente"}</strong></li>`);
+        for (const entry of (dbx.targets || []).slice(0, 15)) {
+          items.push(`<li><span><code>${escapeHtml(entry.path)}</code></span><strong>${entry.type === "folder" ? "dossier" : "fichier"} · ${escapeHtml(formatBytes(entry.bytes))}</strong></li>`);
+        }
+        if ((dbx.targets || []).length > 15) {
+          items.push(`<li><span>… et ${(dbx.targets || []).length - 15} autre(s) entrée(s) Dropbox</span><strong>—</strong></li>`);
+        }
+      } else if (payload.config?.dropboxConfigured) {
+        items.push(`<li><span>Dropbox</span><strong>non lue</strong></li>`);
+      } else {
+        items.push(`<li><span>Dropbox</span><strong>non configuré (ignoré)</strong></li>`);
+      }
+
+      if (payload.config?.tiktokConfigured && payload.libraryError) {
+        archive.dialogBlocker = `Bibliothèque TikTok indisponible : ${payload.libraryError}. Réessaie quand TikTok répond.`;
+      } else if (payload.config?.dropboxConfigured && !dbx.available) {
+        archive.dialogBlocker = `Lecture Dropbox impossible : ${dbx.error || "erreur inconnue"}. Aucune suppression n'a été lancée.`;
+      } else if ((Number(counts.media) || 0) === 0 && (Number(counts.dropboxEntries) || 0) === 0) {
+        archive.dialogBlocker = "Rien à nettoyer : aucun média archivé restant et aucune entrée Dropbox à purger.";
+      }
+      if (archiveDialogList) archiveDialogList.innerHTML = items.join("");
+    } catch (err) {
+      archive.dialogInventory = null;
+      archive.dialogBlocker = `Inventaire impossible : ${err.message}`;
+      if (archiveDialogList) archiveDialogList.innerHTML = "";
+    } finally {
+      archive.dialogLoading = false;
+      if (archiveDialogLoading) archiveDialogLoading.hidden = true;
+      if (archiveDialogError) {
+        if (archive.dialogBlocker) {
+          archiveDialogError.textContent = archive.dialogBlocker;
+          archiveDialogError.hidden = false;
+        } else {
+          archiveDialogError.hidden = true;
+          archiveDialogError.textContent = "";
+        }
+      }
+      updateArchiveDialogConfirm();
+    }
+  }
+
+  function openArchiveDialog() {
+    if (archive.submitting || archive.state?.running) return;
+    archive.dialogInventory = null;
+    archive.dialogBlocker = null;
+    archive.dialogLoading = true;
+    if (archiveDialogLoading) archiveDialogLoading.hidden = false;
+    if (archiveDialogList) archiveDialogList.innerHTML = "";
+    if (archiveDialogError) {
+      archiveDialogError.hidden = true;
+      archiveDialogError.textContent = "";
+    }
+    if (archiveConfirmInput) archiveConfirmInput.value = "";
+    if (archiveDialogOk) {
+      archiveDialogOk.disabled = true;
+      archiveDialogOk.textContent = "Lancer le nettoyage";
+    }
+    archiveDialog?.showModal();
+    loadArchiveDialogInventory();
+  }
+
+  async function submitArchiveDialog() {
+    if (
+      archive.submitting ||
+      archive.dialogLoading ||
+      !archive.dialogInventory ||
+      archive.dialogBlocker
+    ) {
+      return;
+    }
+    if (archiveConfirmInput?.value.trim() !== "SUPPRIMER") {
+      updateArchiveDialogConfirm();
+      return;
+    }
+    archive.submitting = true;
+    updateArchiveButtons();
+    updateArchiveDialogConfirm();
+    if (archiveDialogError) {
+      archiveDialogError.hidden = true;
+      archiveDialogError.textContent = "";
+    }
+    if (archiveDialogOk) {
+      archiveDialogOk.disabled = true;
+      archiveDialogOk.textContent = "Lancement…";
+    }
+    try {
+      const response = await fetch("/api/archive-cleanup/start", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ confirmation: archiveConfirmInput.value.trim() }),
+      });
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(payload.error || `Erreur HTTP ${response.status}`);
+      archive.state = payload.state || archive.state;
+      archiveDialog?.close();
+      archive.dialogInventory = null;
+      renderArchiveState();
+      startArchivePolling();
+      toast("Nettoyage des archives lancé. Suivi de la progression dans Stockage.", "ok");
+    } catch (err) {
+      if (archiveDialogError) {
+        archiveDialogError.textContent = `Nettoyage impossible : ${err.message}`;
+        archiveDialogError.hidden = false;
+      }
+      toast(`Nettoyage impossible : ${err.message}`, "error");
+      archive.submitting = false;
+      if (archiveDialogOk) archiveDialogOk.textContent = "Lancer le nettoyage";
+      updateArchiveButtons();
+      updateArchiveDialogConfirm();
+    }
+  }
+
+  archiveRefreshBtn?.addEventListener("click", () => {
+    loadArchiveState();
+    loadArchiveInventory({ remote: false });
+  });
+  archiveBtn?.addEventListener("click", () => openArchiveDialog());
+  archiveDialogCancel?.addEventListener("click", () => {
+    if (!archive.submitting) archiveDialog?.close();
+  });
+  archiveDialog?.addEventListener("click", (event) => {
+    if (event.target === archiveDialog && !archive.submitting) archiveDialog.close();
+  });
+  archiveDialog?.addEventListener("close", () => {
+    if (!archive.submitting) {
+      archive.dialogInventory = null;
+      archive.dialogLoading = false;
+    }
+  });
+  archiveConfirmInput?.addEventListener("input", updateArchiveDialogConfirm);
+  archiveConfirmInput?.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      submitArchiveDialog();
+    }
+  });
+  archiveDialogOk?.addEventListener("click", () => submitArchiveDialog());
+
   let pollTimer = null;
   function schedule() {
     if (pollTimer) clearTimeout(pollTimer);
@@ -847,6 +1320,8 @@
       load({ silent: state.loaded }).finally(schedule);
       loadLegacyState();
       loadLegacyInventory({ remote: false, silent: true });
+      loadArchiveState();
+      loadArchiveInventory({ remote: false, silent: true });
     },
     activate() {
       if (state.activeTab) return;
@@ -855,6 +1330,8 @@
         load({ silent: state.loaded }).finally(schedule);
         loadLegacyState();
         loadLegacyInventory({ remote: false, silent: true });
+        loadArchiveState();
+        loadArchiveInventory({ remote: false, silent: true });
       }
     },
     deactivate() {
@@ -865,6 +1342,8 @@
         load({ silent: state.loaded }).finally(schedule);
         loadLegacyState();
         loadLegacyInventory({ remote: false, silent: true });
+        loadArchiveState();
+        loadArchiveInventory({ remote: false, silent: true });
       }
     },
   };

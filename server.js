@@ -116,6 +116,11 @@ import {
   getLegacyCleanupState,
   startLegacyCleanup,
 } from "./lib/legacy-cleanup.js";
+import {
+  buildArchiveCleanupInventory,
+  getArchiveCleanupState,
+  startArchiveCleanup,
+} from "./lib/archive-cleanup.js";
 import { installConsoleCapture, queryServerLogs } from "./lib/server-log.js";
 import { sendTelegramTest } from "./lib/telegram.js";
 import {
@@ -3496,6 +3501,62 @@ app.post("/api/legacy-cleanup/start", express.json({ limit: "16kb" }), async (re
       mode,
       hooks: { rememberDeleted },
     });
+    res.status(202).json({ ok: true, state });
+  } catch (err) {
+    res.status(err.statusCode || 500).json({ error: err.message || "Nettoyage impossible." });
+  }
+});
+
+// ---------- Nettoyage des archives restantes et purge Dropbox (admin) ----------
+
+// Inventaire avant confirmation : archives TikTok / jobs sans lecture locale,
+// fiches Médias orphelines, images associées et entrées Dropbox sous /tk-cdn
+// rattachées à un média absent du tableau de bord. `?remote=0` évite la liste
+// Dropbox, `?fresh=1` force une relecture TikTok.
+app.get("/api/archive-cleanup/inventory", async (req, res) => {
+  res.setHeader("Cache-Control", "no-store");
+  if (!isAdminUser(req.user)) {
+    return res.status(403).json({
+      error: "Le nettoyage des archives restantes est réservé à l'administrateur.",
+    });
+  }
+  try {
+    const includeRemote = String(req.query.remote || "") !== "0";
+    const freshLibrary = String(req.query.fresh || "") === "1";
+    res.json(await buildArchiveCleanupInventory({ includeRemote, freshLibrary }));
+  } catch (err) {
+    console.error("[archive-cleanup]", err.message);
+    res.status(500).json({ error: "Impossible de préparer l'inventaire du nettoyage." });
+  }
+});
+
+app.get("/api/archive-cleanup/state", (req, res) => {
+  res.setHeader("Cache-Control", "no-store");
+  if (!isAdminUser(req.user)) {
+    return res.status(403).json({
+      error: "Le nettoyage des archives restantes est réservé à l'administrateur.",
+    });
+  }
+  res.json({ ok: true, state: getArchiveCleanupState() });
+});
+
+// Démarre le nettoyage après confirmation exacte SUPPRIMER. Une seule
+// exécution à la fois ; le travail continue en arrière-plan.
+app.post("/api/archive-cleanup/start", express.json({ limit: "16kb" }), async (req, res) => {
+  res.setHeader("Cache-Control", "no-store");
+  if (!isAdminUser(req.user)) {
+    return res.status(403).json({
+      error: "Le nettoyage des archives restantes est réservé à l'administrateur.",
+    });
+  }
+  const confirmation = typeof req.body?.confirmation === "string" ? req.body.confirmation.trim() : "";
+  if (confirmation !== "SUPPRIMER") {
+    return res.status(400).json({
+      error: "Confirmation incorrecte : tape SUPPRIMER en majuscules pour lancer le nettoyage.",
+    });
+  }
+  try {
+    const state = await startArchiveCleanup({ hooks: { rememberDeleted } });
     res.status(202).json({ ok: true, state });
   } catch (err) {
     res.status(err.statusCode || 500).json({ error: err.message || "Nettoyage impossible." });

@@ -1,5 +1,13 @@
 # Journal des modifications
 
+## Nettoyage des archives restantes et purge Dropbox
+
+- **Outil admin dans Stockage** (`lib/archive-cleanup.js`, `public/index.html`, `public/js/storage.js`, `server.js`) : nouvelle carte **Nettoyer les archives restantes et Dropbox** avec inventaire avant/après, confirmation `SUPPRIMER`, suivi de progression et journal `data/archive-cleanup.json`. API `GET /api/archive-cleanup/inventory`, `GET /api/archive-cleanup/state`, `POST /api/archive-cleanup/start`, réservées à l'administrateur.
+- **Archives et anciens médias** : suppression des archives TikTok / jobs sans lecture locale complète (images TikTok segments et couvertures, `job.json`, fiche Médias, jeton public, dossier `outputs/<id>` avec playlist, segments, `enc.key`) et des fiches Médias orphelines. Les jobs actifs, contenus ad-site et vidéos encore lisibles localement sont protégés.
+- **Dropbox** (`lib/dropbox.js`) : ajout de `listRemoteTree()` et `deleteRemoteEntry()` limités strictement à `/tk-cdn`. Purge des archives et dossiers des anciens médias absents du tableau de bord (`/tk-cdn/<id>.zip`, `/tk-cdn/<id>/…`) ; `tkcdn-state.zip`, archives des médias encore présents et fichiers non reconnus sont conservés. Aucune opération hors `/tk-cdn`.
+- **Sauvegarde saine** : `tkcdn-state.zip` est reconstruit après le nettoyage pour que la restauration Dropbox ne recrée pas les archives supprimées ; en cas d'échec local/TikTok, l'archive Dropbox du média est conservée.
+- **Tests** (`tests/full/test-full.mjs`, `tests/full/mock-server.mjs`) : inventaire, contrôle admin, confirmation, suppression locale/TikTok/Dropbox (fichier et dossier), protections (`keepId.zip`, `tkcdn-state.zip`, fichier inconnu, données hors `/tk-cdn`), reconstruction et intégrité de `tkcdn-state.zip`.
+
 ## Protection de la liste publique des médias par clé API et limite par IP
 
 - **Clé secrète** (`server.js`, `lib/config.js`) : `GET /api/public/status` exige `PUBLIC_STATUS_KEY`, transmise par l'en-tête `X-API-Key` (ou `?key=`), avec comparaison SHA-256 en temps constant. Sans clé valide, ou si `PUBLIC_STATUS_KEY` n'est pas défini, la route répond `401`. La route par média `GET /api/public/status/<id>?t=<jeton>`, le player public, les contenus, l'admin et les workers ne changent pas.

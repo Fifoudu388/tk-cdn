@@ -655,6 +655,38 @@
 
         <div id="storageSummary" class="storage-summary"></div>
 
+        <section class="card legacy-cleanup-card" id="archiveCleanupCard" aria-labelledby="archiveCleanupTitle">
+          <div class="card-head">
+            <div>
+              <h2 id="archiveCleanupTitle">Nettoyer les archives restantes et Dropbox</h2>
+              <p class="muted">
+                Supprime les médias encore marqués « Archive » (archives TikTok ou contenus sans
+                lecture locale complète), leurs images TikTok, leurs fiches Médias, leurs liens
+                publics et leurs fichiers locaux. Purge aussi dans Dropbox (<code>/tk-cdn</code>)
+                les archives des anciens médias absents du tableau de bord, puis reconstruit
+                <code>tkcdn-state.zip</code>. Les médias encore dans le tableau de bord, les contenus
+                ad-site, les conversions en cours et la sauvegarde d'état sont conservés.
+              </p>
+            </div>
+            <button type="button" id="archiveCleanupRefresh" class="btn ghost btn-sm" title="Relire les compteurs locaux">Actualiser l'inventaire</button>
+          </div>
+          <div id="archiveCleanupSummary" class="legacy-cleanup-summary"></div>
+          <p id="archiveCleanupMessage" class="callout" hidden></p>
+          <div class="legacy-cleanup-actions">
+            <button type="button" id="archiveCleanupBtn" class="btn danger btn-sm" disabled>Nettoyer les archives et Dropbox</button>
+          </div>
+          <div id="archiveCleanupProgress" class="legacy-cleanup-progress" hidden>
+            <div class="legacy-cleanup-bar" aria-hidden="true"><span id="archiveCleanupBar"></span></div>
+            <p id="archiveCleanupProgressText" class="muted" aria-live="polite"></p>
+            <p id="archiveCleanupFailures" class="callout error" hidden></p>
+          </div>
+          <div class="legacy-cleanup-log-wrap">
+            <h3>Journal du dernier nettoyage d'archives</h3>
+            <p id="archiveCleanupLogEmpty" class="muted">Aucun nettoyage d'archives lancé pour le moment.</p>
+            <ul id="archiveCleanupLog" class="legacy-cleanup-log" aria-live="off"></ul>
+          </div>
+        </section>
+
         <section class="card legacy-cleanup-card" id="legacyCleanupCard" aria-labelledby="legacyCleanupTitle">
           <div class="card-head">
             <div>
@@ -1046,6 +1078,34 @@
         <div class="dialog-actions">
           <button type="button" class="btn ghost" id="storageCleanupCancel">Annuler</button>
           <button type="button" class="btn danger" id="storageCleanupOk">Libérer l'espace</button>
+        </div>
+      </div>
+    </dialog>
+
+    <dialog id="archiveCleanupDialog" class="dialog legacy-cleanup-dialog" aria-labelledby="archiveCleanupDialogTitle">
+      <div class="dialog-body">
+        <div class="dialog-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 9v4m0 4h.01M10.3 3.9 2.5 17.4A1.8 1.8 0 0 0 4.1 20h15.8a1.8 1.8 0 0 0 1.6-2.6L13.7 3.9a2 2 0 0 0-3.4 0Z" /></svg>
+        </div>
+        <h2 id="archiveCleanupDialogTitle">Supprimer les archives restantes et purger Dropbox ?</h2>
+        <p class="muted" id="archiveCleanupDialogText">
+          Vérifie ce qui sera supprimé. Les archives des médias encore dans le tableau de bord,
+          les contenus ad-site, les conversions en cours et <code>tkcdn-state.zip</code> restent intacts.
+        </p>
+        <p id="archiveCleanupDialogLoading" class="muted legacy-cleanup-loading">Lecture de l'inventaire local, TikTok et Dropbox…</p>
+        <ul id="archiveCleanupDialogList" class="confirm-list"></ul>
+        <p class="dialog-warn" id="archiveCleanupDialogWarn">
+          Action définitive : les archives supprimées ne pourront plus être lues ni restaurées.
+          Tape SUPPRIMER pour confirmer.
+        </p>
+        <label class="rename-field">
+          <span>Pour confirmer, tape <strong>SUPPRIMER</strong> en majuscules</span>
+          <input id="archiveCleanupConfirmInput" type="text" autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="SUPPRIMER" maxlength="20" />
+        </label>
+        <p id="archiveCleanupDialogError" class="callout error" hidden></p>
+        <div class="dialog-actions">
+          <button type="button" class="btn ghost" id="archiveCleanupDialogCancel">Annuler</button>
+          <button type="button" class="btn danger" id="archiveCleanupDialogOk" disabled>Lancer le nettoyage</button>
         </div>
       </div>
     </dialog>

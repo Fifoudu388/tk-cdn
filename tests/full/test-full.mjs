@@ -15296,6 +15296,275 @@ process.exit(0);`,
     }
   }
 
+  console.log("7z6. Nettoyage des archives restantes et purge Dropbox");
+  {
+    const DIR34 = path.join(FULL_DIR, "run34");
+    fs.rmSync(DIR34, { recursive: true, force: true });
+    fs.mkdirSync(path.join(DIR34, "outputs"), { recursive: true });
+    fs.mkdirSync(path.join(DIR34, "data"), { recursive: true });
+    const uid34 = (n) => `a0000000-0000-4000-8000-${String(n).padStart(12, "0")}`;
+    const arc1 = uid34(1);
+    const arc2 = uid34(2);
+    const recJob = uid34(3);
+    const keepId = uid34(4);
+    const old1 = uid34(5);
+    const old2 = uid34(6);
+    const old3 = uid34(7);
+    const token34 = (name) => `${name}Token_0123456789abcdefghijklmnopqrstuv`;
+    let server34 = null;
+    try {
+      createUserInDir(DIR34, BOB_USER, BOB_PASS);
+      const writeJob34 = (id, job) => {
+        const dir = path.join(DIR34, "outputs", id);
+        fs.mkdirSync(dir, { recursive: true });
+        fs.writeFileSync(path.join(dir, "job.json"), JSON.stringify({ id, ...job }, null, 2));
+      };
+      writeJob34(recJob, {
+        status: "recovered",
+        stage: "recovered",
+        name: "Ancienne archive HLS",
+        owner: ADMIN_USER,
+        createdAt: Date.now() - 86_400_000,
+        segments: [],
+      });
+      writeJob34(keepId, {
+        status: "done",
+        stage: "done",
+        name: "Vidéo conservée",
+        owner: ADMIN_USER,
+        createdAt: Date.now() - 3600_000,
+        segments: [],
+        segmentsTotal: 1,
+        segmentsUploaded: 1,
+      });
+      fs.writeFileSync(path.join(DIR34, "outputs", keepId, "master.m3u8"), "#EXTM3U\n");
+      fs.writeFileSync(path.join(DIR34, "outputs", keepId, "enc.key"), Buffer.alloc(16, 0x4b));
+      fs.writeFileSync(path.join(DIR34, "outputs", keepId, "public-token"), token34("keep"));
+      fs.mkdirSync(path.join(DIR34, "outputs", arc1), { recursive: true });
+      fs.writeFileSync(path.join(DIR34, "outputs", arc1, "master.m3u8"), "#EXTM3U\n");
+      fs.writeFileSync(path.join(DIR34, "outputs", arc1, "enc.key"), Buffer.alloc(16, 0x41));
+      fs.writeFileSync(path.join(DIR34, "outputs", arc1, "seg_00000.ts"), Buffer.from("segment"));
+      fs.writeFileSync(path.join(DIR34, "outputs", arc1, "public-token"), token34("arc1"));
+      fs.writeFileSync(path.join(DIR34, "outputs", recJob, "public-token"), token34("recjob"));
+      const mediaStore34 = {
+        version: 1,
+        users: {
+          [ADMIN_USER]: {
+            seeded: true,
+            folders: [],
+            items: {
+              [arc1]: { folderId: null, description: "", trashedAt: null, createdAt: 1, updatedAt: 1, title: "Archive fdc5cfff", publicToken: token34("arc1") },
+              [arc2]: { folderId: null, description: "", trashedAt: null, createdAt: 1, updatedAt: 1, title: "Archive 5afc6fb4", publicToken: token34("arc2") },
+              [recJob]: { folderId: null, description: "", trashedAt: null, createdAt: 1, updatedAt: 1, title: "Archive 56fbe681", publicToken: token34("recjob") },
+              [keepId]: { folderId: null, description: "", trashedAt: null, createdAt: 1, updatedAt: 1, title: "Vidéo conservée", publicToken: token34("keep") },
+              [old3]: { folderId: null, description: "", trashedAt: null, createdAt: 1, updatedAt: 1, title: "Ancienne fiche orpheline", publicToken: token34("old3") },
+            },
+          },
+          [BOB_USER]: { seeded: true, folders: [], items: {} },
+        },
+      };
+      fs.writeFileSync(path.join(DIR34, "data", "media.json"), JSON.stringify(mediaStore34));
+      await mockCall("/__mock/reset", { method: "POST", json: {} });
+      await mockCall("/__mock/seed-images", {
+        method: "POST",
+        json: {
+          images: [
+            { webUri: "arc1_0", name: `${arc1}-seg_00000`, fileId: "943001" },
+            { webUri: "arc1_1", name: `${arc1}-seg_00001`, fileId: "943002" },
+            { webUri: "arc1_cov", name: `${arc1}-cover-ab12`, fileId: "943003" },
+            { webUri: "arc2_0", name: `${arc2}-seg_00000`, fileId: "943004" },
+            { webUri: "arc2_1", name: `${arc2}-seg_00001`, fileId: "943005" },
+            { webUri: "recjob_0", name: `${recJob}-seg_00000`, fileId: "943006" },
+            { webUri: "keep_0", name: `${keepId}-seg_00000`, fileId: "943007" },
+          ],
+        },
+      });
+      await mockCall("/__mock/seed-dropbox", {
+        method: "POST",
+        json: {
+          files: [
+            { path: "/tk-cdn/tkcdn-state.zip", data: "ancienne sauvegarde" },
+            { path: `/tk-cdn/${keepId}.zip`, data: "archive conservee" },
+            { path: `/tk-cdn/${arc1}.zip`, data: "archive a supprimer" },
+            { path: `/tk-cdn/${old1}.zip`, data: "archive ancienne" },
+            { path: `/tk-cdn/${old2}/playlist.m3u8`, data: "#EXTM3U" },
+            { path: `/tk-cdn/${old2}/seg_00000.ts`, data: "segment" },
+            { path: `/tk-cdn/${old2}/enc.key`, data: "1234567890abcdef" },
+            { path: "/tk-cdn/notes-important.txt", data: "a conserver" },
+            { path: "/content.json", data: "{\"site\":\"visionary\"}" },
+            { path: "/Autres/backup-comptes.zip", data: "comptes" },
+          ],
+        },
+      });
+
+      server34 = await startServer(DIR34, 3340, {});
+      const admin34 = makeClient(server34.base);
+      const anon34 = makeClient(server34.base);
+      const bob34 = makeClient(server34.base);
+      eq((await admin34.login(ADMIN_USER, ADMIN_PASS)).status, 200, "Connexion admin sur le serveur 34 (nettoyage archives)");
+      eq((await bob34.login(BOB_USER, BOB_PASS)).status, 200, "Connexion bob sur le serveur 34 (nettoyage archives)");
+      const anonInv34 = await anon34.request("GET", "/api/archive-cleanup/inventory?remote=0");
+      const bobInv34 = await bob34.request("GET", "/api/archive-cleanup/inventory?remote=0");
+      const bobStart34 = await bob34.request("POST", "/api/archive-cleanup/start", {
+        json: { confirmation: "SUPPRIMER" },
+      });
+      check(
+        [401, 403].includes(anonInv34.status) &&
+          bobInv34.status === 403 &&
+          bobStart34.status === 403,
+        "Nettoyage des archives réservé à l'administrateur (401/403 sans session ou compte non-admin)"
+      );
+
+      const inv34 = await admin34.request("GET", "/api/archive-cleanup/inventory");
+      const invData34 = inv34.data || {};
+      const invDropbox34 = invData34.dropbox || {};
+      check(
+        inv34.status === 200 &&
+          invData34.counts?.media === 6 &&
+          invData34.counts?.images === 6 &&
+          invData34.counts?.dropboxEntries === 3 &&
+          invData34.counts?.dropboxFiles === 5 &&
+          invData34.counts?.protectedJobs === 1 &&
+          invDropbox34.protected?.some((entry) => entry.path === `/tk-cdn/${keepId}.zip`) &&
+          invDropbox34.protected?.some((entry) => entry.path === "/tk-cdn/tkcdn-state.zip") &&
+          invDropbox34.ignored?.some((entry) => entry.path === "/tk-cdn/notes-important.txt") &&
+          invDropbox34.targets?.some((entry) => entry.path === `/tk-cdn/${old2}` && entry.type === "folder" && entry.files === 3),
+        "Inventaire avant : 6 archives/anciens médias, 6 images TikTok, 3 entrées Dropbox (5 fichiers), protections keepId et tkcdn-state.zip"
+      );
+      check(
+        !JSON.stringify(invData34).includes("content.json") &&
+          !JSON.stringify(invData34).includes("backup-comptes") &&
+          (await mockState()).files.some((f) => f.path === `/tk-cdn/${arc1}.zip`) &&
+          fs.existsSync(path.join(DIR34, "outputs", arc1, "enc.key")),
+        "Inventaire en lecture seule : rien n'est supprimé, et les fichiers Dropbox hors /tk-cdn ne sont jamais listés"
+      );
+
+      const badArchiveStart34 = await admin34.request("POST", "/api/archive-cleanup/start", {
+        json: { confirmation: "oui" },
+      });
+      eq(badArchiveStart34.status, 400, "Confirmation incorrecte refusée (400), aucun nettoyage lancé");
+
+      const startArchive34 = await admin34.request("POST", "/api/archive-cleanup/start", {
+        json: { confirmation: "SUPPRIMER" },
+      });
+      check(
+        startArchive34.status === 202 && startArchive34.data?.state?.mode === "archives",
+        "Nettoyage des archives et de Dropbox lancé avec confirmation SUPPRIMER (202)"
+      );
+      const finalArchive34 = await waitFor(
+        async () => {
+          const res = await admin34.request("GET", "/api/archive-cleanup/state");
+          const st = res.data?.state;
+          return st && !st.running && st.result ? st : null;
+        },
+        30_000,
+        "fin du nettoyage des archives"
+      );
+      const result34 = finalArchive34.result || {};
+      check(
+        finalArchive34.phase === "done" &&
+          result34.mediaDeleted === 6 &&
+          result34.mediaFailed === 0 &&
+          result34.imagesDeleted === 6 &&
+          result34.imagesFailed === 0 &&
+          result34.dropboxEntriesDeleted === 3 &&
+          result34.dropboxEntriesFailed === 0 &&
+          result34.dropboxFilesDeleted === 5 &&
+          result34.dropboxBytesDeleted > 0 &&
+          result34.stateBackup?.updated === true &&
+          result34.inventoryAfter?.counts?.media === 0 &&
+          result34.inventoryAfter?.counts?.images === 0 &&
+          result34.inventoryAfter?.counts?.dropboxEntries === 0 &&
+          result34.inventoryAfter?.dropbox?.stateBackup?.present === true,
+        "Nettoyage terminé : 6 médias/archives supprimés, 6 images TikTok, 3 entrées Dropbox (5 fichiers), inventaire après vide et tkcdn-state.zip présent"
+      );
+
+      const mockAfter34 = await mockState();
+      const remotePaths34 = mockAfter34.files.map((file) => file.path);
+      check(
+        !remotePaths34.includes(`/tk-cdn/${arc1}.zip`) &&
+          !remotePaths34.includes(`/tk-cdn/${old1}.zip`) &&
+          !remotePaths34.some((p) => p.startsWith(`/tk-cdn/${old2}/`)) &&
+          remotePaths34.includes(`/tk-cdn/${keepId}.zip`) &&
+          remotePaths34.includes("/tk-cdn/tkcdn-state.zip") &&
+          remotePaths34.includes("/tk-cdn/notes-important.txt") &&
+          remotePaths34.includes("/content.json") &&
+          remotePaths34.includes("/Autres/backup-comptes.zip"),
+        "Dropbox après : archives des anciens médias et dossier supprimés ; keepId, tkcdn-state.zip, fichier inconnu et données hors /tk-cdn intacts"
+      );
+      const deletedDropbox34 = [...new Set(mockAfter34.hits.dropboxDeletePaths || [])].sort();
+      check(
+        deletedDropbox34.join(",") === [`/tk-cdn/${arc1}.zip`, `/tk-cdn/${old1}.zip`, `/tk-cdn/${old2}`].sort().join(","),
+        "Appels de suppression Dropbox limités aux seules cibles sous /tk-cdn (jamais tkcdn-state.zip ni keepId.zip)"
+      );
+      check(
+        !mockAfter34.images.some((image) => [arc1, arc2, recJob].some((id) => image.name.startsWith(`${id}-`))) &&
+          mockAfter34.images.some((image) => image.name === `${keepId}-seg_00000`),
+        "Images TikTok des archives supprimées ; image de la vidéo conservée intacte"
+      );
+
+      check(
+        !fs.existsSync(path.join(DIR34, "outputs", arc1)) &&
+          !fs.existsSync(path.join(DIR34, "outputs", arc2)) &&
+          !fs.existsSync(path.join(DIR34, "outputs", recJob)) &&
+          fs.existsSync(path.join(DIR34, "outputs", keepId, "master.m3u8")) &&
+          fs.existsSync(path.join(DIR34, "outputs", keepId, "enc.key")) &&
+          fs.existsSync(path.join(DIR34, "outputs", keepId, "job.json")),
+        "Fichiers locaux des archives supprimés (playlist, segments, clé, jeton public, job) ; vidéo conservée intacte"
+      );
+      const mediaDisk34 = JSON.parse(fs.readFileSync(path.join(DIR34, "data", "media.json"), "utf8"));
+      const mediaItems34 = mediaDisk34.users?.[ADMIN_USER]?.items || {};
+      check(
+        ![arc1, arc2, recJob, old3].some((id) => Object.prototype.hasOwnProperty.call(mediaItems34, id)) &&
+          Boolean(mediaItems34[keepId]) &&
+          ![arc1, arc2, recJob, old3].some((id) => JSON.stringify(mediaDisk34).includes(token34(id === arc1 ? "arc1" : id === arc2 ? "arc2" : id === recJob ? "recjob" : "old3"))),
+        "Fiches Médias et jetons publics des archives retirés ; fiche et jeton de la vidéo conservée intacts"
+      );
+      const mediaApi34 = await admin34.request("GET", "/api/media?light=1");
+      const mediaItemsApi34 = Array.isArray(mediaApi34.data?.items) ? mediaApi34.data.items : [];
+      check(
+        ![arc1, arc2, recJob, old3].some((id) => mediaItemsApi34.some((item) => item.id === id)) &&
+          mediaItemsApi34.some((item) => item.id === keepId),
+        "Onglet Médias après nettoyage : plus aucune archive ciblée, vidéo conservée toujours présente"
+      );
+
+      const stateZip34 = await mockDownload("/tk-cdn/tkcdn-state.zip");
+      const zipEntries34 = new Map((readZip(stateZip34) || []).map((entry) => [entry.name, entry.data]));
+      const usersSaved34 = JSON.parse(zipEntries34.get("users.json")?.toString("utf8") || "{}");
+      const mediaSaved34 = JSON.parse(zipEntries34.get("media.json")?.toString("utf8") || "{}");
+      const manifestSaved34 = JSON.parse(zipEntries34.get("manifest.json")?.toString("utf8") || "{}");
+      const savedItems34 = mediaSaved34.users?.[ADMIN_USER]?.items || {};
+      const savedJobNames34 = [...zipEntries34.keys()].filter((name) => name.startsWith("jobs/"));
+      check(
+        manifestSaved34.format === "tkcdn-state" &&
+          Array.isArray(usersSaved34.users) &&
+          usersSaved34.users.some((user) => user.username === ADMIN_USER) &&
+          usersSaved34.users.some((user) => user.username === BOB_USER) &&
+          zipEntries34.has("workers.json") &&
+          !savedJobNames34.some((name) => name.includes(arc1) || name.includes(recJob)) &&
+          savedJobNames34.some((name) => name.includes(keepId)) &&
+          Object.keys(savedItems34).includes(keepId) &&
+          ![arc1, arc2, recJob, old3].some((id) => Object.prototype.hasOwnProperty.call(savedItems34, id)),
+        "tkcdn-state.zip reconstruit et sain : comptes (admin + bob), workers et vidéo conservée gardés ; archives supprimées absentes (restauration sans résurrection)"
+      );
+      const journalDisk34 = JSON.parse(fs.readFileSync(path.join(DIR34, "data", "archive-cleanup.json"), "utf8"));
+      check(
+        journalDisk34.result?.inventoryBefore?.counts?.media === 6 &&
+          journalDisk34.result?.inventoryAfter?.counts?.media === 0 &&
+          Array.isArray(journalDisk34.log) &&
+          journalDisk34.log.some((line) => line.text.includes("Inventaire avant")) &&
+          journalDisk34.log.some((line) => line.text.includes("Inventaire après")) &&
+          journalDisk34.log.some((line) => line.text.includes("supprimé")) &&
+          !JSON.stringify(journalDisk34).includes(token34("arc1")) &&
+          !JSON.stringify(journalDisk34).includes(token34("keep")),
+        "Journal du nettoyage conservé sur disque : inventaire avant/après et éléments supprimés, sans jeton public en clair"
+      );
+    } finally {
+      await stopServer(server34);
+      await mockCall("/__mock/reset", { method: "POST", json: {} }).catch(() => {});
+    }
+  }
+
   console.log("7z4. Sécurité : changement du mot de passe admin et invalidation des sessions");
   {
     const DIR32 = path.join(FULL_DIR, "run32");
