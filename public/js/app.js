@@ -914,6 +914,7 @@ function renderJob(job) {
   }
   if (stage === "converting") {
     const parts = [job.workerName ? `Conversion FFmpeg (${job.workerName})` : "Conversion FFmpeg"];
+    if (job.encodeLabel) parts.push(job.encodeLabel);
     parts.push(percent != null ? `${percent} %` : "calcul…");
     if (Number.isFinite(job.speed) && job.speed > 0) {
       parts.push(`vitesse ${job.speed.toFixed(1).replace(".", ",")}×`);

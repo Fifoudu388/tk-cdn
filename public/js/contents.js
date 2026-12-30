@@ -299,6 +299,7 @@
             <div class="content-meta">
               ${statusTag(item)}
               ${item.queuePosition ? `<span class="status-tag live" title="Position dans la file d'envoi">File n° ${escapeHtml(String(item.queuePosition))}${item.queueTotal ? ` / ${escapeHtml(String(item.queueTotal))}` : ""}</span>` : ""}
+              ${item.encodeMode ? `<span class="status-tag ${item.encodeMode === "copy" ? "ok" : "warn"}" title="${escapeHtml(item.encodeLabel || (item.encodeMode === "copy" ? "Copié sans perte" : "Converti"))}">${escapeHtml(item.encodeMode === "copy" ? (item.audioAction === "convert" ? "Vidéo copiée, son converti" : "Copié sans perte") : "Converti")}</span>` : ""}
               ${missingImage > 0 ? `<span class="status-tag warn" title="Segments sans image TikTok associée">${missingImage} sans image</span>` : ""}
               ${dropboxSent ? `<span class="status-tag ${dropboxOutdated ? "warn" : "ok"}" title="${dropboxOutdated ? "Archive Dropbox à mettre à jour" : "Archive envoyée sur Dropbox"}">Dropbox</span>` : ""}
               ${dropboxSending ? '<span class="status-tag live">Dropbox…</span>' : ""}

@@ -22,15 +22,21 @@ import {
 import { adSiteUrlExpiresAt, adSiteUrlFromWebUri } from "../../lib/tiktok.js";
 import { collectMediaUrlRefreshCandidates } from "../../lib/url-refresh.js";
 import {
-  LOW_CPU_MAX_OUTPUT_EDGE,
-  MAX_OUTPUT_EDGE,
+  COPY_MAX_KEYFRAME_GAP_SECONDS,
+  ENCODE_AUDIO_BITRATE,
+  ENCODE_CRF,
+  chooseHlsPlan,
   detectFfmpegLimits,
   ffmpegResourceSummary,
+  ffmpegSpawnEnv,
   ffmpegThreadCount,
   hlsEncodeArgs,
   hlsEncodeProfile,
   mp4DurationStateFromHeader,
+  planHlsFileInput,
+  planHlsStreamInput,
 } from "../../lib/ffmpeg.js";
+import { Readable } from "node:stream";
 import { WORKER_PACKAGE_FILES, computeInstalledWorkerVersion } from "../../lib/worker-package.js";
 import { verifyWorkerPackage } from "../../lib/worker-update.js";
 import { MAX_UPLOAD_BYTES } from "../../lib/pipeline.js";
@@ -911,6 +917,13 @@ try {
   const mediaB = await uploadMedia(admin1, server1.base, samplePath, "Brouillon série.mp4", 2);
   const idA = mediaA.id;
   const idB = mediaB.id;
+  check(
+    mediaA.job.encodeMode === "copy" &&
+      mediaA.job.videoAction === "copy" &&
+      mediaA.job.audioAction === "copy" &&
+      mediaA.job.encodeLabel === "Copié sans perte (H.264 + AAC)",
+    "Pipeline local : vidéo H.264/AAC copiée sans perte (encodeMode copy, libellé affiché)"
+  );
   const mediaState = await admin1.request("GET", "/api/media");
   eq(mediaState.status, 200, "GET /api/media admin répond 200");
   const initialItems = mediaState.data.items || [];
@@ -947,6 +960,11 @@ try {
     contentsInitial.data.contents.find((content) => content.id === idA)?.publicPlayerUrl,
     publicLinkA,
     "Onglet Contenus : même lien public que dans Médias"
+  );
+  const contentAInitial = contentsInitial.data.contents.find((content) => content.id === idA);
+  check(
+    contentAInitial?.encodeMode === "copy" && /Copié sans perte/.test(contentAInitial?.encodeLabel || ""),
+    "Onglet Contenus : information « Copié sans perte » présente avec son libellé"
   );
 
   console.log("2b. Lecteur public : jetons de lecture éphémères liés à l'IP");
@@ -6166,110 +6184,400 @@ try {
     });
     const argText = sampleArgs.join(" ");
     check(
-      argText.includes("-filter_threads 2") &&
+      ENCODE_CRF === 19 &&
+        ENCODE_AUDIO_BITRATE === "192k" &&
+        argText.includes("-filter_threads 2") &&
         argText.includes("-threads 2 -i /tmp/source.mp4") &&
-        argText.includes("-vf scale=w='min(1920,iw)':h='min(1920,ih)'") &&
+        argText.includes("-vf scale=w='trunc(iw/2)*2':h='trunc(ih/2)*2',format=yuv420p") &&
+        !argText.includes("min(1920") &&
+        !argText.includes("min(1280") &&
+        argText.includes("-crf 19") &&
+        argText.includes("-c:a aac -b:a 192k -ac 2") &&
         argText.includes("-x264-params rc-lookahead=10:sync-lookahead=0") &&
+        /planHlsFileInput\(/.test(uploadJs) &&
+        /planHlsStreamInput\(/.test(uploadJs) &&
+        /planHlsFileInput\(/.test(runnerJs) &&
+        /planHlsStreamInput\(/.test(runnerJs) &&
+        /encodeMode: hlsPlan\.mode/.test(uploadJs) &&
+        /progress\.encodeMode = hlsPlan\.mode/.test(runnerJs) &&
+        /encodeLabel/.test(serverJs) &&
+        /encodeMode/.test(fs.readFileSync(path.join(ROOT, "public", "js", "status.js"), "utf8")) &&
+        /encodeMode/.test(fs.readFileSync(path.join(ROOT, "public", "js", "contents.js"), "utf8")) &&
         /hlsEncodeArgs\(/.test(uploadJs) &&
         /hlsEncodeArgs\(/.test(runnerJs) &&
         /ffmpegResourceSummary\(\)/.test(runnerJs) &&
         /SIGKILL\) : le worker a manqué de mémoire/.test(ffmpegJs) &&
         /WORKER_FULL_SPOOL_MB/.test(runnerJs),
-      "Arguments FFmpeg partagés Dashboard/worker : threads limités, x264 sans gros lookahead, diagnostic mémoire et réception complète des gros fichiers"
+      "Arguments FFmpeg partagés Dashboard/worker : conversion H.264 CRF 19 à la même résolution, AAC 192 kbit/s, détection avant FFmpeg et information copié/converti dans l'interface"
     );
     check(
       /threads/.test(ffmpegResourceSummary().cpu + ffmpegResourceSummary().mem) ||
         typeof ffmpegResourceSummary().threads === "number",
       "Ressources FFmpeg résumées dans les journaux du worker"
     );
-    const memDir = path.join(FULL_DIR, "ffmpeg-mem");
-    fs.mkdirSync(memDir, { recursive: true });
-    const src4k = path.join(memDir, "source4k.mp4");
-    const gen4k = spawnSync(
-      FFMPEG,
-      [
-        "-y", "-hide_banner", "-loglevel", "error",
-        "-f", "lavfi", "-i", "testsrc2=size=3840x2160:rate=24:duration=1",
-        "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", src4k,
-      ],
-      { encoding: "utf8" }
-    );
-    const keyPath = path.join(memDir, "enc.key");
-    fs.writeFileSync(keyPath, Buffer.alloc(16, 7));
-    fs.writeFileSync(path.join(memDir, "enc.keyinfo"), `http://127.0.0.1/key/mem\n${keyPath}\n`);
-    const memArgs = hlsEncodeArgs({
-      inputArg: src4k,
-      jobDir: memDir,
-      playlistPath: path.join(memDir, "master.m3u8"),
-      segDuration: 2,
-      threads: 2,
+
+    // Choix copie sans perte / conversion : règles navigateur réelles (H.264
+    // 8 bits 4:2:0 progressif sans rotation + AAC-LC seulement).
+    const mkMedia = (videoOver = {}, audioOver = undefined) => ({
+      duration: 60,
+      video: {
+        codec: "h264",
+        profile: "High",
+        pixFmt: "yuv420p",
+        bitDepth: 8,
+        chroma: "420",
+        rotation: 0,
+        interlaced: false,
+        ...videoOver,
+      },
+      audio:
+        audioOver === null
+          ? null
+          : { codec: "aac", profile: "LC", channels: 2, ...audioOver },
     });
-    const memRun = spawnSync(FFMPEG, memArgs, { encoding: "utf8", timeout: 60_000 });
-    const memPlaylist = fs.existsSync(path.join(memDir, "master.m3u8"));
+    const copyPlan = chooseHlsPlan(mkMedia());
+    const hevc10Plan = chooseHlsPlan(mkMedia({ codec: "hevc", profile: "Main 10", bitDepth: 10, pixFmt: "yuv420p10le" }));
+    const av1Plan = chooseHlsPlan(mkMedia({ codec: "av1", profile: "Main", pixFmt: "yuv420p" }));
+    const tenBitPlan = chooseHlsPlan(mkMedia({ profile: "High 10", bitDepth: 10, pixFmt: "yuv420p10le" }));
+    const chroma422Plan = chooseHlsPlan(mkMedia({ profile: "High 4:2:2", chroma: "422", pixFmt: "yuv422p" }));
+    const rotatedPlan = chooseHlsPlan(mkMedia({ rotation: 90 }));
+    const mp3Plan = chooseHlsPlan(mkMedia({}, { codec: "mp3", profile: null }));
+    const heAacPlan = chooseHlsPlan(mkMedia({}, { profile: "HE-AAC", channels: 6 }));
+    const silentPlan = chooseHlsPlan(mkMedia({}, null));
+    const sparsePlan = chooseHlsPlan(mkMedia(), {
+      keyframes: { ok: true, complete: true, count: 3, first: 0, maxGap: COPY_MAX_KEYFRAME_GAP_SECONDS + 5 },
+    });
+    const lateKeyPlan = chooseHlsPlan(mkMedia(), {
+      keyframes: { ok: true, complete: true, count: 2, first: 4, maxGap: 2 },
+    });
+    const unverifiedPlan = chooseHlsPlan(mkMedia(), {
+      keyframes: { ok: false, complete: true, count: 0, first: null, maxGap: null },
+    });
+    const copyArgsText = hlsEncodeArgs({
+      inputArg: "/tmp/copied.mp4",
+      jobDir: "/tmp/job",
+      playlistPath: "/tmp/job/master.m3u8",
+      segDuration: 10,
+      plan: copyPlan,
+    }).join(" ");
+    const mp3ArgsText = hlsEncodeArgs({
+      inputArg: "/tmp/mp3.mp4",
+      jobDir: "/tmp/job",
+      playlistPath: "/tmp/job/master.m3u8",
+      segDuration: 10,
+      plan: mp3Plan,
+    }).join(" ");
+    const silentArgsText = hlsEncodeArgs({
+      inputArg: "/tmp/silent.mp4",
+      jobDir: "/tmp/job",
+      playlistPath: "/tmp/job/master.m3u8",
+      segDuration: 10,
+      plan: silentPlan,
+    }).join(" ");
     check(
-      gen4k.status === 0 &&
-        memRun.status === 0 &&
-        memPlaylist &&
-        ffmpegThreadCount() <= 4 &&
-        memArgs.join(" ").includes("-x264-params rc-lookahead=10:sync-lookahead=0"),
-      "Charge mémoire simulée : encodage HLS 4K avec les arguments réels du worker (threads et lookahead bornés) réussi"
+      copyPlan.mode === "copy" &&
+        copyPlan.videoAction === "copy" &&
+        copyPlan.audioAction === "copy" &&
+        copyPlan.label === "Copié sans perte (H.264 + AAC)" &&
+        copyPlan.reasons.length === 0 &&
+        copyArgsText.includes("-c:v copy -c:a copy") &&
+        copyArgsText.includes("-hls_flags independent_segments+temp_file") &&
+        silentPlan.mode === "copy" &&
+        silentPlan.audioAction === "none" &&
+        silentArgsText.includes("-c:v copy -an"),
+      "Copie sans perte : H.264 8 bits 4:2:0 + AAC-LC copiés tels quels en HLS chiffré (sans son : -an)"
     );
-    // Source 4K : le filtre de sortie réellement passé à FFmpeg ramène bien la
-    // vidéo à 1920 px au plus (une image PNG de contrôle suffit à lire la taille).
-    const scaleArg = sampleArgs[sampleArgs.indexOf("-vf") + 1];
-    const scalePng = path.join(memDir, "scale-check.png");
-    const scaleRun = spawnSync(
-      FFMPEG,
-      ["-y", "-hide_banner", "-loglevel", "error", "-i", src4k, "-vf", scaleArg, "-frames:v", "1", scalePng],
-      { encoding: "utf8", timeout: 30_000 }
-    );
-    const scalePngBytes = fs.existsSync(scalePng) ? fs.readFileSync(scalePng) : Buffer.alloc(0);
-    const scaleWidth = scalePngBytes.length > 24 ? scalePngBytes.readUInt32BE(16) : 0;
-    const scaleHeight = scalePngBytes.length > 24 ? scalePngBytes.readUInt32BE(20) : 0;
     check(
-      scaleRun.status === 0 && scaleWidth === 1920 && scaleHeight === 1080,
-      `Source 4K HEVC/H.264 : sortie HLS ramenée à 1080p par le vrai filtre FFmpeg (${scaleWidth}×${scaleHeight}), au lieu d'encoder du 4K très lent`
+      hevc10Plan.mode === "convert" &&
+        av1Plan.mode === "convert" &&
+        tenBitPlan.mode === "convert" &&
+        chroma422Plan.mode === "convert" &&
+        rotatedPlan.mode === "convert" &&
+        /hevc/.test(hevc10Plan.reasons.join(" ")) &&
+        /10 bits/.test(hevc10Plan.reasons.join(" ")) &&
+        /av1/.test(av1Plan.reasons.join(" ")) &&
+        /10 bits/.test(tenBitPlan.reasons.join(" ")) &&
+        /422/.test(chroma422Plan.reasons.join(" ")) &&
+        /pivotée/.test(rotatedPlan.reasons.join(" ")) &&
+        hevc10Plan.label.includes("Converti en H.264 (CRF 19)"),
+      "Conversion obligatoire : HEVC Main 10/HDR10, AV1, H.264 10 bits ou 4:2:2 et vidéos pivotées ne sont pas copiés"
     );
-    // Profil adapté aux faibles cœurs : 1,25 cœur → superfast 720p (un seul
-    // passage swscale avec format=yuv420p), 2 cœurs → superfast 1080p,
-    // serveur puissant → veryfast 1080p.
+    check(
+      mp3Plan.mode === "copy" &&
+        mp3Plan.videoAction === "copy" &&
+        mp3Plan.audioAction === "convert" &&
+        /son converti en AAC 192 kbit/.test(mp3Plan.label) &&
+        mp3ArgsText.includes("-c:v copy") &&
+        mp3ArgsText.includes("-c:a aac -b:a 192k -ac 2") &&
+        heAacPlan.mode === "copy" &&
+        heAacPlan.audioAction === "convert",
+      "Audio : AAC-LC copié, MP3/HE-AAC/multicanal converti en AAC 192 kbit/s même quand la vidéo est copiée"
+    );
+    check(
+      sparsePlan.mode === "convert" &&
+        /trop espacées/.test(sparsePlan.reasons.join(" ")) &&
+        lateKeyPlan.mode === "convert" &&
+        /première image clé/.test(lateKeyPlan.reasons.join(" ")) &&
+        unverifiedPlan.mode === "convert" &&
+        /non vérifiées/.test(unverifiedPlan.reasons.join(" ")),
+      "Images clés trop espacées, première image clé tardive ou non vérifiées : conversion au lieu d'une copie découpée trop loin"
+    );
+
+    // Profil adapté aux faibles cœurs : le preset reste superfast sous 3,5 cœurs
+    // et veryfast au-delà, mais la résolution d'origine est toujours conservée.
     const lowLimits = { effectiveCpus: 1.25, effectiveMemBytes: 4 * gb };
     const midLimits = { effectiveCpus: 2, effectiveMemBytes: 4 * gb };
     const highLimits = { effectiveCpus: 8, effectiveMemBytes: 9 * gb };
     const lowProfile = hlsEncodeProfile({}, lowLimits);
     const midProfile = hlsEncodeProfile({}, midLimits);
     const highProfile = hlsEncodeProfile({}, highLimits);
-    const lowArgs = hlsEncodeArgs({
-      inputArg: "/tmp/source.mp4",
-      jobDir: "/tmp/job",
-      playlistPath: "/tmp/job/master.m3u8",
-      segDuration: 6,
-      limits: lowLimits,
-    });
-    const lowArgText = lowArgs.join(" ");
-    const lowScaleArg = lowArgs[lowArgs.indexOf("-vf") + 1];
-    const lowPng = path.join(memDir, "scale-low.png");
-    const lowRun = spawnSync(
-      FFMPEG,
-      ["-y", "-hide_banner", "-loglevel", "error", "-i", src4k, "-vf", lowScaleArg, "-frames:v", "1", lowPng],
-      { encoding: "utf8", timeout: 30_000 }
-    );
-    const lowPngBytes = fs.existsSync(lowPng) ? fs.readFileSync(lowPng) : Buffer.alloc(0);
-    const lowWidth = lowPngBytes.length > 24 ? lowPngBytes.readUInt32BE(16) : 0;
-    const lowHeight = lowPngBytes.length > 24 ? lowPngBytes.readUInt32BE(20) : 0;
     check(
       lowProfile.preset === "superfast" &&
-        lowProfile.maxEdge === LOW_CPU_MAX_OUTPUT_EDGE &&
-        midProfile.maxEdge === MAX_OUTPUT_EDGE &&
         midProfile.preset === "superfast" &&
         highProfile.preset === "veryfast" &&
-        lowArgText.includes("-preset superfast") &&
-        lowArgText.includes("-vf scale=w='min(1280,iw)'") &&
-        argText.includes(",format=yuv420p") &&
-        lowRun.status === 0 &&
-        lowWidth === 1280 &&
-        lowHeight === 720,
-      `Encodage adapté aux faibles cœurs : 1,25 cœur → superfast 720p (${lowWidth}×${lowHeight} vérifié), 2 cœurs → superfast 1080p, serveur puissant → veryfast, conversion 10 bits → 8 bits en un seul passage`
+        lowProfile.crf === 19 &&
+        lowProfile.audioBitrate === "192k" &&
+        !("maxEdge" in lowProfile) &&
+        argText.includes("-preset superfast") &&
+        argText.includes("-crf 19") &&
+        argText.includes(",format=yuv420p"),
+      "Preset x264 adapté aux cœurs (superfast / veryfast) avec CRF 19, AAC 192 kbit/s et résolution d'origine conservée"
+    );
+
+    // Échantillons réels : copie H.264/AAC, conversion d'une vidéo pivotée,
+    // audio MP3 converti, HEVC 10 bits et images clés trop espacées.
+    const copyDir = path.join(FULL_DIR, "ffmpeg-copy");
+    fs.mkdirSync(copyDir, { recursive: true });
+    const copySource = path.join(copyDir, "copy-source.mp4");
+    const genCopy = spawnSync(
+      FFMPEG,
+      [
+        "-y", "-hide_banner", "-loglevel", "error",
+        "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=15:duration=12",
+        "-f", "lavfi", "-i", "sine=frequency=440:duration=12",
+        "-c:v", "libx264", "-preset", "ultrafast", "-g", "15", "-keyint_min", "15",
+        "-sc_threshold", "0", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "96k",
+        "-movflags", "+faststart", copySource,
+      ],
+      { encoding: "utf8", timeout: 30_000 }
+    );
+    const copyKey = path.join(copyDir, "enc.key");
+    fs.writeFileSync(copyKey, Buffer.alloc(16, 7));
+    fs.writeFileSync(path.join(copyDir, "enc.keyinfo"), `http://127.0.0.1/key/copy\n${copyKey}\n`);
+    const fileCopyPlan = await planHlsFileInput(copySource);
+    const copyPlaylistPath = path.join(copyDir, "master.m3u8");
+    const copyRun = spawnSync(
+      FFMPEG,
+      hlsEncodeArgs({
+        inputArg: copySource,
+        jobDir: copyDir,
+        playlistPath: copyPlaylistPath,
+        segDuration: 10,
+        threads: 2,
+        plan: fileCopyPlan,
+      }),
+      { encoding: "utf8", timeout: 30_000 }
+    );
+    const copyPlaylist = fs.existsSync(copyPlaylistPath) ? fs.readFileSync(copyPlaylistPath, "utf8") : "";
+    const copyDurations = [...copyPlaylist.matchAll(/#EXTINF:([\d.]+)/g)].map((match) => Number(match[1]));
+    const copySeg0 = path.join(copyDir, "seg_00000.ts");
+    let copySegDec = "";
+    if (fs.existsSync(copySeg0)) {
+      const decipher = crypto.createDecipheriv("aes-128-cbc", Buffer.alloc(16, 7), Buffer.alloc(16, 0));
+      const clear = Buffer.concat([decipher.update(fs.readFileSync(copySeg0)), decipher.final()]);
+      copySegDec = path.join(copyDir, "seg_00000.clear.ts");
+      fs.writeFileSync(copySegDec, clear);
+    }
+    const copySegCheck = copySegDec
+      ? spawnSync(FFMPEG, ["-v", "error", "-i", copySegDec, "-f", "null", "-"], {
+          encoding: "utf8",
+          timeout: 20_000,
+          env: ffmpegSpawnEnv(FFMPEG),
+        })
+      : { status: null };
+    check(
+      genCopy.status === 0 &&
+        fileCopyPlan.mode === "copy" &&
+        fileCopyPlan.videoAction === "copy" &&
+        fileCopyPlan.audioAction === "copy" &&
+        fileCopyPlan.keyframes?.complete === true &&
+        fileCopyPlan.keyframes.maxGap <= 1.1 &&
+        copyRun.status === 0 &&
+        copyDurations.length >= 2 &&
+        copyDurations[0] >= 9.5 && copyDurations[0] <= 10.5 &&
+        copyDurations.reduce((sum, value) => sum + value, 0) >= 11.5 &&
+        copySegCheck.status === 0,
+      `Échantillon H.264/AAC réel : copie sans perte en segments HLS ~10 s (${copyDurations.join(" + ")} s), segments déchiffrés lisibles`
+    );
+    const preparedStream = await planHlsStreamInput(Readable.from(fs.readFileSync(copySource)), { probeDir: copyDir });
+    let replayBytes = 0;
+    for await (const chunk of preparedStream.stream) replayBytes += chunk.length;
+    check(
+      preparedStream.plan.mode === "copy" &&
+        preparedStream.plan.videoAction === "copy" &&
+        replayBytes === fs.statSync(copySource).size,
+      "Flux d'envoi : format détecté sans perdre un octet, début mémorisé puis rejoué devant FFmpeg pour la copie sans perte"
+    );
+    const rotatedSource = path.join(copyDir, "rotated.mp4");
+    const genRot = spawnSync(
+      FFMPEG,
+      [
+        "-y", "-hide_banner", "-loglevel", "error",
+        "-display_rotation", "90", "-i", copySource, "-t", "2", "-c", "copy",
+        "-movflags", "+faststart", rotatedSource,
+      ],
+      { encoding: "utf8", timeout: 30_000 }
+    );
+    const fileRotPlan = await planHlsFileInput(rotatedSource);
+    const rotDir = path.join(copyDir, "rot");
+    fs.mkdirSync(rotDir, { recursive: true });
+    const rotKey = path.join(rotDir, "enc.key");
+    fs.writeFileSync(rotKey, Buffer.alloc(16, 9));
+    fs.writeFileSync(path.join(rotDir, "enc.keyinfo"), `http://127.0.0.1/key/rot\n${rotKey}\n`);
+    const rotRun = spawnSync(
+      FFMPEG,
+      hlsEncodeArgs({
+        inputArg: rotatedSource,
+        jobDir: rotDir,
+        playlistPath: path.join(rotDir, "master.m3u8"),
+        segDuration: 10,
+        threads: 2,
+        plan: fileRotPlan,
+      }),
+      { encoding: "utf8", timeout: 30_000 }
+    );
+    const rotSeg0 = path.join(rotDir, "seg_00000.ts");
+    let rotClear = "";
+    if (fs.existsSync(rotSeg0)) {
+      const decipher = crypto.createDecipheriv("aes-128-cbc", Buffer.alloc(16, 9), Buffer.alloc(16, 0));
+      rotClear = path.join(rotDir, "seg_00000.clear.ts");
+      fs.writeFileSync(rotClear, Buffer.concat([decipher.update(fs.readFileSync(rotSeg0)), decipher.final()]));
+    }
+    const rotInfo = rotClear
+      ? spawnSync(FFMPEG, ["-hide_banner", "-nostdin", "-i", rotClear], {
+          encoding: "utf8",
+          timeout: 20_000,
+          env: ffmpegSpawnEnv(FFMPEG),
+        })
+      : { stderr: "" };
+    const rotVideoLine = rotInfo.stderr.split(/\r?\n/).find((line) => /Stream #.*Video: h264/.test(line)) || "";
+    const rotDim = /,\s*(\d{2,5})x(\d{2,5})/.exec(rotVideoLine);
+    const rotArgs = hlsEncodeArgs({
+      inputArg: rotatedSource,
+      jobDir: rotDir,
+      playlistPath: path.join(rotDir, "master.m3u8"),
+      segDuration: 10,
+      plan: fileRotPlan,
+    }).join(" ");
+    check(
+      genRot.status === 0 &&
+        fileRotPlan.mode === "convert" &&
+        fileRotPlan.videoAction === "convert" &&
+        fileRotPlan.audioAction === "copy" &&
+        /pivotée/.test(fileRotPlan.reasons.join(" ")) &&
+        rotArgs.includes("-c:v libx264") &&
+        rotArgs.includes("-crf 19") &&
+        rotArgs.includes("-c:a copy") &&
+        rotRun.status === 0 &&
+        rotDim &&
+        Number(rotDim[1]) === 180 && Number(rotDim[2]) === 320,
+      `Vidéo pivotée réelle : convertie en H.264 CRF 19 dans le bon sens (${rotDim ? `${rotDim[1]}×${rotDim[2]}` : "?"}), son AAC copié`
+    );
+    const mp3Source = path.join(copyDir, "mp3-source.mp4");
+    const genMp3 = spawnSync(
+      FFMPEG,
+      [
+        "-y", "-hide_banner", "-loglevel", "error",
+        "-i", copySource, "-t", "2", "-c:v", "copy", "-c:a", "libmp3lame", "-b:a", "96k",
+        "-movflags", "+faststart", mp3Source,
+      ],
+      { encoding: "utf8", timeout: 30_000 }
+    );
+    const fileMp3Plan = await planHlsFileInput(mp3Source);
+    const mp3Dir = path.join(copyDir, "mp3");
+    fs.mkdirSync(mp3Dir, { recursive: true });
+    const mp3Key = path.join(mp3Dir, "enc.key");
+    fs.writeFileSync(mp3Key, Buffer.alloc(16, 5));
+    fs.writeFileSync(path.join(mp3Dir, "enc.keyinfo"), `http://127.0.0.1/key/mp3\n${mp3Key}\n`);
+    const mp3Run = spawnSync(
+      FFMPEG,
+      hlsEncodeArgs({
+        inputArg: mp3Source,
+        jobDir: mp3Dir,
+        playlistPath: path.join(mp3Dir, "master.m3u8"),
+        segDuration: 10,
+        threads: 2,
+        plan: fileMp3Plan,
+      }),
+      { encoding: "utf8", timeout: 30_000 }
+    );
+    const mp3Seg0 = path.join(mp3Dir, "seg_00000.ts");
+    let mp3Clear = "";
+    let mp3AudioCodec = "";
+    if (fs.existsSync(mp3Seg0)) {
+      const decipher = crypto.createDecipheriv("aes-128-cbc", Buffer.alloc(16, 5), Buffer.alloc(16, 0));
+      mp3Clear = path.join(mp3Dir, "seg_00000.clear.ts");
+      fs.writeFileSync(mp3Clear, Buffer.concat([decipher.update(fs.readFileSync(mp3Seg0)), decipher.final()]));
+      const info = spawnSync(FFMPEG, ["-hide_banner", "-nostdin", "-i", mp3Clear], {
+        encoding: "utf8",
+        timeout: 20_000,
+        env: ffmpegSpawnEnv(FFMPEG),
+      });
+      const audioLine = info.stderr.split(/\r?\n/).find((line) => /Stream #.*Audio:/.test(line)) || "";
+      mp3AudioCodec = /Audio:\s*([A-Za-z0-9_]+)(?:\s*\(([^)]*)\))?/.exec(audioLine) || [];
+      mp3AudioCodec = mp3AudioCodec[1] === "aac" ? `aac ${mp3AudioCodec[2] || ""}`.trim() : mp3AudioCodec[1] || "";
+    }
+    check(
+      genMp3.status === 0 &&
+        fileMp3Plan.mode === "copy" &&
+        fileMp3Plan.videoAction === "copy" &&
+        fileMp3Plan.audioAction === "convert" &&
+        /son converti en AAC 192 kbit/.test(fileMp3Plan.label) &&
+        mp3Run.status === 0 &&
+        /^aac( LC)?$/.test(mp3AudioCodec),
+      `Vidéo H.264 + audio MP3 réelle : vidéo copiée sans perte, audio converti en AAC (${mp3AudioCodec || "?"})`
+    );
+    const hevcSource = path.join(copyDir, "hevc10.mp4");
+    const genHevc = spawnSync(
+      FFMPEG,
+      [
+        "-y", "-hide_banner", "-loglevel", "error",
+        "-f", "lavfi", "-i", "testsrc2=size=160x90:rate=10:duration=1",
+        "-f", "lavfi", "-i", "sine=frequency=440:duration=1",
+        "-c:v", "libx265", "-pix_fmt", "yuv420p10le", "-x265-params", "log-level=error",
+        "-c:a", "aac", "-movflags", "+faststart", hevcSource,
+      ],
+      { encoding: "utf8", timeout: 30_000 }
+    );
+    const fileHevcPlan = genHevc.status === 0 ? await planHlsFileInput(hevcSource) : null;
+    check(
+      genHevc.status === 0 &&
+        fileHevcPlan?.mode === "convert" &&
+        fileHevcPlan.videoAction === "convert" &&
+        fileHevcPlan.audioAction === "copy" &&
+        /hevc/.test(fileHevcPlan.reasons.join(" ")) &&
+        /10 bits/.test(fileHevcPlan.reasons.join(" ")),
+      "Échantillon HEVC Main 10 réel : détecté 10 bits et converti en H.264 CRF 19 (son AAC-LC copié)"
+    );
+    const sparseSource = path.join(copyDir, "sparse.mp4");
+    const genSparse = spawnSync(
+      FFMPEG,
+      [
+        "-y", "-hide_banner", "-loglevel", "error",
+        "-f", "lavfi", "-i", "testsrc2=size=64x64:rate=1:duration=25",
+        "-c:v", "libx264", "-preset", "ultrafast", "-g", "20", "-keyint_min", "20",
+        "-sc_threshold", "0", "-pix_fmt", "yuv420p", "-movflags", "+faststart", sparseSource,
+      ],
+      { encoding: "utf8", timeout: 30_000 }
+    );
+    const fileSparsePlan = genSparse.status === 0 ? await planHlsFileInput(sparseSource) : null;
+    check(
+      genSparse.status === 0 &&
+        fileSparsePlan?.mode === "convert" &&
+        fileSparsePlan.keyframes?.ok === true &&
+        fileSparsePlan.keyframes.maxGap > COPY_MAX_KEYFRAME_GAP_SECONDS &&
+        /trop espacées/.test(fileSparsePlan.reasons.join(" ")),
+      `Images clés trop espacées réelles (${fileSparsePlan?.keyframes?.maxGap ?? "?"} s) : conversion automatique au lieu d'une copie`
     );
   }
 
@@ -13935,7 +14243,8 @@ process.exit(0);`,
         "-y", "-v", "error",
         "-f", "lavfi", "-i", "testsrc=size=320x180:rate=15",
         "-f", "lavfi", "-i", "sine=frequency=440",
-        "-t", "6", "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+        "-t", "6", "-c:v", "libx264", "-preset", "ultrafast", "-g", "15", "-keyint_min", "15",
+        "-sc_threshold", "0", "-pix_fmt", "yuv420p",
         "-c:a", "aac", "-b:a", "64k", "-movflags", "+faststart",
         adsiteSample,
       ],
@@ -13992,8 +14301,12 @@ process.exit(0);`,
       const j29 = job29.job;
       const state29 = await mockState();
       check(
-        j29.status === "done" && j29.segmentsTotal >= 2 && j29.workerName === "Worker ad-site",
-        `Job ad-site terminé par le worker (${j29.segmentsTotal} segments)`
+        j29.status === "done" &&
+          j29.segmentsTotal >= 2 &&
+          j29.workerName === "Worker ad-site" &&
+          j29.encodeMode === "copy" &&
+          /Copié sans perte/.test(j29.encodeLabel || ""),
+        `Job ad-site terminé par le worker (${j29.segmentsTotal} segments, copie sans perte annoncée par le worker)`
       );
       check(
         state29.hits.adSiteUpload >= 1 &&
@@ -14714,6 +15027,85 @@ process.exit(0);`,
     } finally {
       await stopServer(server30);
       await mockConfig({ adsListFail: false, adsListRateLimitOnce: false, adsDeleteFail: false, adsDeleteFailId: "" }).catch(() => {});
+      await mockCall("/__mock/reset", { method: "POST", json: {} }).catch(() => {});
+    }
+  }
+
+  console.log("7z3. Pipeline local : copie sans perte et conversion d'une vidéo pivotée");
+  {
+    await mockCall("/__mock/reset", { method: "POST", json: {} });
+    const DIR31 = path.join(FULL_DIR, "run31");
+    fs.rmSync(DIR31, { recursive: true, force: true });
+    fs.mkdirSync(DIR31, { recursive: true });
+    const pipeDir = path.join(FULL_DIR, "pipeline-encode");
+    fs.rmSync(pipeDir, { recursive: true, force: true });
+    fs.mkdirSync(pipeDir, { recursive: true });
+    const copyPath = path.join(pipeDir, "copy.mp4");
+    const genPipeCopy = spawnSync(
+      FFMPEG,
+      [
+        "-y", "-hide_banner", "-loglevel", "error",
+        "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=15:duration=12",
+        "-f", "lavfi", "-i", "sine=frequency=440:duration=12",
+        "-c:v", "libx264", "-preset", "ultrafast", "-g", "15", "-keyint_min", "15",
+        "-sc_threshold", "0", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "96k",
+        "-movflags", "+faststart", copyPath,
+      ],
+      { encoding: "utf8", timeout: 30_000 }
+    );
+    const rotPath = path.join(pipeDir, "rotated.mp4");
+    const genPipeRot = spawnSync(
+      FFMPEG,
+      [
+        "-y", "-hide_banner", "-loglevel", "error",
+        "-display_rotation", "90", "-i", copyPath, "-t", "2", "-c", "copy",
+        "-movflags", "+faststart", rotPath,
+      ],
+      { encoding: "utf8", timeout: 30_000 }
+    );
+    let server31 = null;
+    try {
+      server31 = await startServer(DIR31, 3336);
+      const admin31 = makeClient(server31.base);
+      eq((await admin31.login(ADMIN_USER, ADMIN_PASS)).status, 200, "Connexion admin pour le test copie / conversion");
+      check(genPipeCopy.status === 0 && genPipeRot.status === 0, "Échantillons pipeline générés (copie H.264/AAC et vidéo pivotée)");
+      const copied31 = await uploadMedia(admin31, server31.base, copyPath, "Copie sans perte pipeline.mp4", 10);
+      const copiedPlaylist = fs.readFileSync(path.join(DIR31, "outputs", copied31.id, "master.m3u8"), "utf8");
+      const copiedDurations = [...copiedPlaylist.matchAll(/#EXTINF:([\d.]+)/g)].map((match) => Number(match[1]));
+      check(
+        copied31.job.encodeMode === "copy" &&
+          copied31.job.videoAction === "copy" &&
+          copied31.job.audioAction === "copy" &&
+          /Copié sans perte/.test(copied31.job.encodeLabel || "") &&
+          copiedDurations.length >= 2 &&
+          copiedDurations[0] >= 9.5 && copiedDurations[0] <= 10.5,
+        "Pipeline local (flux navigateur) : H.264/AAC copié sans perte, segments HLS d'environ 10 s"
+      );
+      const rotated31 = await uploadMedia(admin31, server31.base, rotPath, "Vidéo pivotée pipeline.mp4", 2);
+      const contents31 = await admin31.request("GET", "/api/contents");
+      const rotContent31 = contents31.data?.contents?.find((content) => content.id === rotated31.id);
+      check(
+        rotated31.job.encodeMode === "convert" &&
+          rotated31.job.videoAction === "convert" &&
+          rotated31.job.audioAction === "copy" &&
+          /Converti en H.264 \(CRF 19\)/.test(rotated31.job.encodeLabel || "") &&
+          rotContent31?.encodeMode === "convert" &&
+          /Converti/.test(rotContent31?.encodeLabel || "") &&
+          server31.logs.join("").includes("vidéo pivotée"),
+        "Pipeline local : vidéo pivotée convertie en H.264 CRF 19, son AAC copié, état « Converti » exposé dans Contenus"
+      );
+      const status31 = await admin31.request("GET", "/api/status");
+      const jobStatus31 = (status31.data?.jobs || []).find((job) => job.id === copied31.id);
+      check(
+        jobStatus31?.encodeMode === "copy" && /Copié sans perte/.test(jobStatus31?.encodeLabel || ""),
+        "Onglet Status : information « Copié sans perte » exposée pour le job terminé"
+      );
+      check(
+        !/Unhandled|ERR_UNHANDLED/i.test(server31.logs.join("")),
+        "Journaux du pipeline copie / conversion : aucune erreur non gérée"
+      );
+    } finally {
+      await stopServer(server31);
       await mockCall("/__mock/reset", { method: "POST", json: {} }).catch(() => {});
     }
   }

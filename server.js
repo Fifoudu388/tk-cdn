@@ -2178,6 +2178,10 @@ function contentFromJob(job, libraryByJob = new Map(), { includeSegments = true,
           ? `${Math.round(job.width)}×${Math.round(job.height)}`
           : null,
     audioTracks: Number.isFinite(job.audioTracks) ? job.audioTracks : null,
+    encodeMode: ["copy", "convert"].includes(job.encodeMode) ? job.encodeMode : null,
+    encodeLabel: typeof job.encodeLabel === "string" && job.encodeLabel ? job.encodeLabel : null,
+    videoAction: ["copy", "convert"].includes(job.videoAction) ? job.videoAction : null,
+    audioAction: ["copy", "convert", "none"].includes(job.audioAction) ? job.audioAction : null,
     segDuration: job.segDuration || null,
     status:
       job.status === "done" ? "done" : job.status === "error" ? "error" : "processing",

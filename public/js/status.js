@@ -228,15 +228,17 @@
         ];
       }
       if (item.stage === "converting" || item.stage === "queued") {
-        const metrics = [
+        const metrics = [];
+        if (item.encodeLabel) metrics.push(["Traitement", item.encodeLabel]);
+        metrics.push(
           ["Vitesse", formatSpeed(item.speed)],
           [
             "Segments générés",
             segTotal ? `${segDone ?? 0} / ${segTotal}` : `${segDone ?? 0}`,
           ],
           ["Écoulé", formatDuration(item.elapsedSeconds) || "—"],
-          ["Restant", formatEta(item.etaSeconds)],
-        ];
+          ["Restant", formatEta(item.etaSeconds)]
+        );
         if (item.downloadReceived != null) {
           const received = Number(item.downloadReceived) || 0;
           const sourceTotal = Number(item.downloadTotal) || 0;
@@ -283,12 +285,14 @@
       ];
     }
 
-    return [
+    const doneMetrics = [
       ["Durée vidéo", item.duration ? formatDuration(item.duration) : "—"],
       ["Segments", item.segmentsTotal ? `${item.segmentsTotal}` : "—"],
       ["Temps total", formatDuration(item.elapsedSeconds) || "—"],
       ["Taille", formatSize(item.size)],
     ];
+    if (item.encodeLabel) doneMetrics.unshift(["Traitement", item.encodeLabel]);
+    return doneMetrics;
   }
 
   function cardInnerHtml(item) {
@@ -305,6 +309,10 @@
       metaParts.push(
         `<span>File : n° ${escapeHtml(String(item.queuePosition))}${item.queueTotal ? ` / ${escapeHtml(String(item.queueTotal))}` : ""}</span>`
       );
+    }
+    if (item.encodeMode) {
+      const short = item.encodeMode === "copy" ? (item.audioAction === "convert" ? "Vidéo copiée, son converti" : "Copié sans perte") : "Converti";
+      metaParts.push(`<span title="${escapeHtml(item.encodeLabel || short)}">${escapeHtml(short)}</span>`);
     }
     if (item.duration) metaParts.push(`<span>${escapeHtml(formatDuration(item.duration))}</span>`);
     if (item.size && !item.localUpload) metaParts.push(`<span>${escapeHtml(formatSize(item.size))}</span>`);
@@ -372,6 +380,8 @@
       item.downloadReceived,
       item.downloadTotal,
       item.downloadSpeed ? Math.round(item.downloadSpeed) : null,
+      item.encodeMode || null,
+      item.encodeLabel || null,
       item.error,
       item.playerUrl,
     ]);
