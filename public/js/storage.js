@@ -881,6 +881,7 @@
     dialogPlanB: false,
     dialogPlanBTargets: 0,
     dialogWaitStartedAt: 0,
+    dialogReadStartedAt: 0,
   };
 
   function archivePhaseLabel(phase) {
@@ -1258,6 +1259,7 @@
     archive.dialogPending = false;
     archive.dialogLoading = false;
     archive.dialogWaitStartedAt = 0;
+    archive.dialogReadStartedAt = 0;
     archive.dialogPlanB = false;
     archive.dialogFullError =
       message ||
@@ -1296,7 +1298,8 @@
       archive.dialogPlanB = false;
       archive.dialogRetryAvailable = false;
       archive.dialogBlocker = null;
-      archive.dialogWaitStartedAt = Date.now();
+      archive.dialogWaitStartedAt = 0;
+      archive.dialogReadStartedAt = 0;
       clearArchiveDialogPoll();
       if (archiveDialogLoading) {
         archiveDialogLoading.hidden = false;
@@ -1391,8 +1394,22 @@
         archive.dialogLoading = true;
         archive.dialogBlocker = null;
         archive.dialogRetryAvailable = false;
-        if (!archive.dialogWaitStartedAt) archive.dialogWaitStartedAt = Date.now();
-        const waitedMs = Date.now() - archive.dialogWaitStartedAt;
+        archive.dialogFullError = null;
+        // Le délai maximal se base sur la lecture réellement en cours côté
+        // serveur (startedAt/elapsedMs), pas sur l'ouverture de la fenêtre.
+        const serverStartedAt = Number(lib.startedAt) || 0;
+        if (serverStartedAt > 0 && serverStartedAt !== archive.dialogReadStartedAt) {
+          archive.dialogReadStartedAt = serverStartedAt;
+          archive.dialogWaitStartedAt = serverStartedAt;
+        }
+        if (!archive.dialogWaitStartedAt) {
+          archive.dialogWaitStartedAt = Date.now();
+          archive.dialogReadStartedAt = archive.dialogReadStartedAt || archive.dialogWaitStartedAt;
+        }
+        const waitedMs = Math.max(
+          Date.now() - archive.dialogWaitStartedAt,
+          Number(lib.elapsedMs) || 0
+        );
         if (waitedMs >= ARCHIVE_DIALOG_MAX_WAIT_MS) {
           stillPending = false;
           failArchiveDialogWait(
@@ -1419,22 +1436,37 @@
       archive.dialogPending = false;
       archive.dialogLoading = false;
       archive.dialogWaitStartedAt = 0;
+      archive.dialogReadStartedAt = 0;
       clearArchiveDialogPoll();
       archive.dialogRetryAvailable = false;
       archive.dialogBlocker = null;
       archive.dialogFullError = null;
       archive.dialogPlanB = false;
-      if (payload.config?.tiktokConfigured && (payload.libraryError || lib.error)) {
-        const reason = payload.libraryError || lib.error;
-        archive.dialogFullError = lib.timedOut
-          ? `La lecture complète de la bibliothèque TikTok a dépassé le délai maximal (${Number(lib.pages) || 0} page(s) lue(s), ${Number(lib.images) || 0} image(s)).`
-          : `Lecture complète de la bibliothèque TikTok impossible : ${reason}.`;
+      const fullReady =
+        !payload.config?.tiktokConfigured ||
+        (Boolean(lib.full) && !lib.pending && !lib.error);
+      if (!fullReady && payload.config?.tiktokConfigured) {
+        if (payload.libraryError || lib.error) {
+          const reason = payload.libraryError || lib.error;
+          archive.dialogFullError = lib.timedOut
+            ? `La lecture complète de la bibliothèque TikTok a dépassé le délai maximal (${Number(lib.pages) || 0} page(s) lue(s), ${Number(lib.images) || 0} image(s)).`
+            : `Lecture complète de la bibliothèque TikTok impossible : ${reason}.`;
+        } else {
+          archive.dialogFullError =
+            "La lecture complète de la bibliothèque TikTok n'a pas abouti. Tu peux réessayer, ou utiliser le plan B sur les cibles confirmées par la lecture courte.";
+        }
         archive.dialogRetryAvailable = true;
       } else if (payload.config?.dropboxConfigured && !dbx.available) {
         archive.dialogBlocker = `Lecture Dropbox impossible : ${dbx.error || "erreur inconnue"}. Aucune suppression n'a été lancée.`;
         archive.dialogRetryAvailable = true;
       } else if ((Number(counts.media) || 0) === 0 && (Number(counts.dropboxEntries) || 0) === 0) {
         archive.dialogBlocker = "Rien à nettoyer : aucun média archivé restant et aucune entrée Dropbox à purger.";
+      } else if (fullReady) {
+        // Lecture complète prête (ou réutilisée) : la confirmation s'active
+        // tout de suite et reste active tant que le champ contient SUPPRIMER.
+        archive.dialogBlocker = null;
+        archive.dialogFullError = null;
+        archive.dialogRetryAvailable = false;
       }
       renderArchiveDialogErrorBox();
     } catch (err) {
@@ -1442,6 +1474,7 @@
       archive.dialogPending = false;
       archive.dialogLoading = false;
       archive.dialogWaitStartedAt = 0;
+      archive.dialogReadStartedAt = 0;
       archive.dialogPlanB = false;
       clearArchiveDialogPoll();
       const timedOut = err?.name === "AbortError" || /délai|timeout|abort/i.test(String(err?.message || ""));
@@ -1478,6 +1511,7 @@
     archive.dialogPending = false;
     archive.dialogLoading = true;
     archive.dialogWaitStartedAt = 0;
+    archive.dialogReadStartedAt = 0;
     if (archiveDialogLoading) {
       archiveDialogLoading.hidden = false;
       archiveDialogLoading.textContent = "Inventaire des archives, de TikTok et de Dropbox (/tk-cdn)…";
@@ -1600,6 +1634,7 @@
       archive.dialogRetryAvailable = false;
       archive.dialogPlanBTargets = 0;
       archive.dialogWaitStartedAt = 0;
+      archive.dialogReadStartedAt = 0;
       if (archiveDialogRetry) archiveDialogRetry.hidden = true;
       if (archiveDialogPlanB) archiveDialogPlanB.hidden = true;
     }

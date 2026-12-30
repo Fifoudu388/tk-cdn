@@ -15892,6 +15892,151 @@ process.exit(0);`,
       await mockConfig({ tiktokListFail: false, tiktokListDelayMs: 0 }).catch(() => {});
       await mockCall("/__mock/reset", { method: "POST", json: {} }).catch(() => {});
     }
+
+    // Lecture complète réussie une fois : le sondage répété de la fenêtre
+    // (?fresh=1), même au-delà du TTL de sondage, ne doit jamais relancer
+    // TikTok ni remettre pending=true ; le bouton de la fenêtre reste actif.
+    const DIR34D = path.join(FULL_DIR, "run34d");
+    fs.rmSync(DIR34D, { recursive: true, force: true });
+    fs.mkdirSync(path.join(DIR34D, "outputs"), { recursive: true });
+    fs.mkdirSync(path.join(DIR34D, "data"), { recursive: true });
+    let server34d = null;
+    try {
+      const uid34d = (n) => `d0000000-0000-4000-8000-${String(n).padStart(12, "0")}`;
+      const keepD = uid34d(1);
+      const arcD = uid34d(2);
+      const tokenD = (name) => `${name}Token_0123456789abcdefghijklmnopqrstuv`;
+      createUserInDir(DIR34D, BOB_USER, BOB_PASS);
+      const writeJobD = (id, job) => {
+        const dir = path.join(DIR34D, "outputs", id);
+        fs.mkdirSync(dir, { recursive: true });
+        fs.writeFileSync(path.join(dir, "job.json"), JSON.stringify({ id, ...job }, null, 2));
+      };
+      writeJobD(keepD, {
+        status: "done",
+        stage: "done",
+        name: "Vidéo du tableau de bord",
+        owner: ADMIN_USER,
+        createdAt: Date.now() - 3600_000,
+        segments: [],
+        segmentsTotal: 1,
+        segmentsUploaded: 1,
+      });
+      fs.writeFileSync(path.join(DIR34D, "outputs", keepD, "master.m3u8"), "#EXTM3U\n");
+      fs.writeFileSync(path.join(DIR34D, "outputs", keepD, "enc.key"), Buffer.alloc(16, 0x4b));
+      fs.writeFileSync(path.join(DIR34D, "outputs", keepD, "public-token"), tokenD("keep"));
+      writeJobD(arcD, {
+        status: "recovered",
+        stage: "recovered",
+        name: "Archive confirmée par la lecture complète",
+        owner: ADMIN_USER,
+        createdAt: Date.now() - 86_400_000,
+        segments: [],
+      });
+      fs.writeFileSync(path.join(DIR34D, "outputs", arcD, "public-token"), tokenD("arc"));
+      fs.writeFileSync(
+        path.join(DIR34D, "data", "media.json"),
+        JSON.stringify({
+          version: 1,
+          users: {
+            [ADMIN_USER]: {
+              seeded: true,
+              folders: [],
+              items: {
+                [arcD]: { folderId: null, description: "", trashedAt: null, createdAt: 1, updatedAt: 1, title: "Archive d", publicToken: tokenD("arc") },
+                [keepD]: { folderId: null, description: "", trashedAt: null, createdAt: 1, updatedAt: 1, title: "Vidéo du tableau de bord", publicToken: tokenD("keep") },
+              },
+            },
+            [BOB_USER]: { seeded: true, folders: [], items: {} },
+          },
+        })
+      );
+      await mockCall("/__mock/reset", { method: "POST", json: {} });
+      await mockConfig({ tiktokListDelayMs: 0, tiktokListFail: false });
+      await mockCall("/__mock/seed-images", {
+        method: "POST",
+        json: {
+          images: [
+            { webUri: "arcd_0", name: `${arcD}-seg_00000`, fileId: "954001" },
+            { webUri: "arcd_1", name: `${arcD}-seg_00001`, fileId: "954002" },
+            { webUri: "keepd_0", name: `${keepD}-seg_00000`, fileId: "954003" },
+          ],
+        },
+      });
+      await mockCall("/__mock/seed-dropbox", {
+        method: "POST",
+        json: {
+          files: [
+            { path: "/tk-cdn/tkcdn-state.zip", data: "ancienne sauvegarde" },
+            { path: `/tk-cdn/${keepD}.zip`, data: "archive conservee" },
+          ],
+        },
+      });
+      server34d = await startServer(DIR34D, 3343, {});
+      const admin34d = makeClient(server34d.base);
+      eq((await admin34d.login(ADMIN_USER, ADMIN_PASS)).status, 200, "Connexion admin sur le serveur 34d (sondage sans relance de la lecture complète)");
+      const freshStart34d = await admin34d.request("GET", "/api/archive-cleanup/inventory?fresh=1");
+      check(
+        freshStart34d.status === 200 && freshStart34d.data?.library?.pending === true,
+        "Sondage 34d : le premier inventaire ?fresh=1 démarre la lecture complète (pending=true)"
+      );
+      const freshDone34d = await waitFor(
+        async () => {
+          const res = await admin34d.request("GET", "/api/archive-cleanup/inventory?fresh=1");
+          const data = res.data;
+          return data?.library && !data.library.pending && data.library.full ? data : null;
+        },
+        20_000,
+        "lecture complète réussie sur 34d"
+      );
+      check(
+        freshDone34d.library.full === true &&
+          freshDone34d.library.pending === false &&
+          !freshDone34d.library.error &&
+          freshDone34d.counts?.media === 1 &&
+          freshDone34d.counts?.images === 2,
+        "Sondage 34d : lecture complète réussie (1 archive, 2 images), pending=false, aucune erreur"
+      );
+      const hits34dBefore = (await mockState()).hits.materialList;
+      const startsBefore34d = (server34d.logs.join("").match(/lecture complète de la bibliothèque TikTok démarrée/g) || []).length;
+      // Attend au-delà de l'ancien TTL de 90 s qui relançait la lecture : avec
+      // le TTL de sondage de 10 min, la lecture réussie doit être réutilisée.
+      await sleep(91_000);
+      const polled34d = [];
+      for (let i = 0; i < 3; i += 1) {
+        const res = await admin34d.request("GET", "/api/archive-cleanup/inventory?fresh=1");
+        polled34d.push(res.data);
+        if (i < 2) await sleep(300);
+      }
+      const hits34dAfter = (await mockState()).hits.materialList;
+      const startsAfter34d = (server34d.logs.join("").match(/lecture complète de la bibliothèque TikTok démarrée/g) || []).length;
+      check(
+        polled34d.every(
+          (data) =>
+            data?.library?.pending === false &&
+            data?.library?.full === true &&
+            !data?.library?.error &&
+            data?.counts?.media === 1 &&
+            data?.counts?.images === 2
+        ) &&
+          hits34dAfter === hits34dBefore &&
+          startsBefore34d === 1 &&
+          startsAfter34d === 1,
+        "Après une lecture complète réussie, les ?fresh=1 espacés au-delà de l'ancien TTL de 90 s réutilisent le résultat (pending=false, full=true) sans aucun nouvel appel TikTok ni nouveau démarrage"
+      );
+      const storageJs34d = fs.readFileSync(path.join(ROOT, "public", "js", "storage.js"), "utf8");
+      check(
+        storageJs34d.includes("Boolean(lib.full) && !lib.pending && !lib.error") &&
+          storageJs34d.includes("archive.dialogReadStartedAt = serverStartedAt") &&
+          storageJs34d.includes("archiveDialogPlanB.hidden = !canPlanB") &&
+          /réessayer la lecture complète[\s\S]{0,160}cible\(s\) confirmée\(s\)/.test(storageJs34d),
+        "Fenêtre de confirmation : bouton actif dès que la lecture complète est prête, délai basé sur la lecture en cours, erreur + bouton plan B visibles après échec"
+      );
+    } finally {
+      await stopServer(server34d);
+      await mockConfig({ tiktokListFail: false, tiktokListDelayMs: 0 }).catch(() => {});
+      await mockCall("/__mock/reset", { method: "POST", json: {} }).catch(() => {});
+    }
   }
 
   console.log("7z4. Sécurité : changement du mot de passe admin et invalidation des sessions");
