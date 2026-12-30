@@ -11,14 +11,20 @@ import path from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 import { createZip, readZip, sanitizeArchiveBundles } from "../../lib/archive.js";
 import { createPublicPlayToken } from "../../lib/media.js";
-import { extractSegment } from "../../lib/png.js";
+import { embedSegment, extractSegment } from "../../lib/png.js";
+import "../../public/js/jpeg-blocks.js";
 import { parseEnvContent } from "../../lib/env.js";
 import { validateWorkerPlaylist } from "../../lib/workers.js";
 import {
   buildBundlePlaylist,
-  BUNDLE_PNG_TRAILER_BYTES,
-  bundlePngDataOffset,
+  BUNDLE_BLOCK_BYTES,
+  BUNDLE_CHUNK_BYTES,
+  BUNDLE_EOI_BYTES,
   SegmentBundler,
+  bundleEncodedLength,
+  bundleJpegHeader,
+  bundleJpegHeaderLength,
+  bundleRangeLength,
 } from "../../lib/bundle.js";
 import {
   buildFallbackPlaylist,
@@ -380,89 +386,64 @@ function cdnSegmentUrls(playlistText) {
     .filter((line) => line && !line.startsWith("#"));
 }
 
-// Analyse le PNG d'un bundle ad-site : signature, blocs complets avec CRC,
-// IHDR 8 bits RVBA, IDAT décompressable à la bonne taille, bloc privé tkTs et
-// IEND. Renvoie la charge utile tkTs et l'offset où elle commence.
-function inspectAdSiteBundlePng(buffer) {
+// Analyse le JPEG d'un bundle ad-site : image de base valide, commentaires
+// FF FE de 188 octets devant chaque tranche (format Vodix), EOI final.
+function inspectAdSiteBundleJpeg(buffer) {
   const result = {
     valid: false,
-    width: 0,
-    height: 0,
-    chunks: [],
-    payload: null,
-    payloadOffset: -1,
-    trailingBytes: -1,
+    startsJpeg: false,
+    endsEoi: false,
+    baseMatches: false,
+    comments: 0,
+    commentBytes: 0,
+    size: 0,
   };
-  const signature = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
-  if (!Buffer.isBuffer(buffer) || buffer.length < 33) return result;
-  if (!buffer.subarray(0, 8).equals(signature)) return result;
-  let offset = 8;
-  let ihdr = null;
-  let sawEnd = false;
-  let payload = null;
-  let payloadOffset = -1;
-  const idat = [];
-  while (offset + 12 <= buffer.length) {
-    const length = buffer.readUInt32BE(offset);
-    const type = buffer.toString("ascii", offset + 4, offset + 8);
-    const dataStart = offset + 8;
-    const dataEnd = dataStart + length;
-    const crcEnd = dataEnd + 4;
-    if (!/^[A-Za-z]{4}$/.test(type) || dataEnd < dataStart || crcEnd > buffer.length) return result;
-    const expected = buffer.readUInt32BE(dataEnd);
-    const actual = zlib.crc32(buffer.subarray(offset + 4, dataEnd)) >>> 0;
-    if (expected !== actual) return result;
-    result.chunks.push(type);
-    if (!ihdr) {
-      if (type !== "IHDR" || length !== 13) return result;
-      ihdr = {
-        width: buffer.readUInt32BE(dataStart),
-        height: buffer.readUInt32BE(dataStart + 4),
-        bitDepth: buffer[dataStart + 8],
-        colorType: buffer[dataStart + 9],
-        compression: buffer[dataStart + 10],
-        filter: buffer[dataStart + 11],
-        interlace: buffer[dataStart + 12],
-      };
-      if (ihdr.width < 1 || ihdr.height < 1) return result;
-      if (
-        ihdr.bitDepth !== 8 ||
-        ihdr.colorType !== 6 ||
-        ihdr.compression !== 0 ||
-        ihdr.filter !== 0 ||
-        ihdr.interlace !== 0
-      ) {
-        return result;
-      }
-    } else if (type === "IHDR") {
-      return result;
+  if (!Buffer.isBuffer(buffer) || buffer.length < 20) return result;
+  result.size = buffer.length;
+  result.startsJpeg = buffer[0] === 0xff && buffer[1] === 0xd8;
+  result.endsEoi = buffer[buffer.length - 2] === 0xff && buffer[buffer.length - 1] === 0xd9;
+  const header = bundleJpegHeader();
+  result.baseMatches =
+    buffer.length >= header.length && buffer.subarray(0, header.length).equals(header);
+  if (!result.startsJpeg || !result.endsEoi || !result.baseMatches) return result;
+  let offset = header.length;
+  while (offset < buffer.length - 2) {
+    if (buffer[offset] !== 0xff || buffer[offset + 1] !== 0xfe) break;
+    if (offset + BUNDLE_BLOCK_BYTES > buffer.length - 2) return result;
+    const length = buffer.readUInt16BE(offset + 2);
+    const chunkLength = length - (BUNDLE_BLOCK_BYTES - 2);
+    if (chunkLength < 1 || chunkLength > BUNDLE_CHUNK_BYTES) break;
+    if (offset + 2 + length > buffer.length - 2) break;
+    for (let i = offset + 4; i < offset + BUNDLE_BLOCK_BYTES; i++) {
+      if (buffer[i] !== 0) return result;
     }
-    if (type === "IDAT") idat.push(buffer.subarray(dataStart, dataEnd));
-    if (type === "tkTs") {
-      payload = Buffer.from(buffer.subarray(dataStart, dataEnd));
-      payloadOffset = dataStart;
-    }
-    offset = crcEnd;
-    if (type === "IEND") {
-      sawEnd = true;
-      break;
-    }
+    result.comments++;
+    result.commentBytes += length;
+    offset += 2 + length;
   }
-  if (!ihdr || !sawEnd || offset !== buffer.length || !payload || idat.length === 0) return result;
-  let raw;
-  try {
-    raw = zlib.inflateSync(Buffer.concat(idat));
-  } catch {
-    return result;
-  }
-  if (raw.length !== ihdr.height * (ihdr.width * 4 + 1)) return result;
-  result.valid = true;
-  result.width = ihdr.width;
-  result.height = ihdr.height;
-  result.payload = payload;
-  result.payloadOffset = payloadOffset;
-  result.trailingBytes = buffer.length - (payloadOffset + payload.length);
+  result.valid = offset === buffer.length - 2;
   return result;
+}
+
+// Lit une plage #EXT-X-BYTERANGE sur le CDN TikTok simulé comme le service
+// worker : récupère la réponse 206 (sans Content-Range, éventuellement jusqu'à
+// la fin du fichier), l'extrait, puis retire les blocs de marqueur de 188 o.
+async function readAdSiteRange(url, offset, length) {
+  const parsed = new URL(url);
+  const res = await fetch(`${MOCK_BASE}/cdn${parsed.pathname}${parsed.search}`, {
+    headers: { Range: `bytes=${offset}-${offset + length - 1}` },
+  });
+  const raw = Buffer.from(await res.arrayBuffer());
+  const sliced = Buffer.from(
+    globalThis.TkCdnJpegBlocks.sliceRange(raw, {
+      status: res.status,
+      contentRange: res.headers.get("content-range") || "",
+      start: offset,
+      end: offset + length - 1,
+    })
+  );
+  const clean = Buffer.from(globalThis.TkCdnJpegBlocks.stripBlocks(sliced));
+  return { res, raw, sliced, clean };
 }
 
 // Lit le premier segment directement sur le CDN TikTok simulé, comme le ferait
@@ -1119,6 +1100,8 @@ try {
   eq((await anon.request("GET", "/vendor/hls.min.js")).status, 200, "hls.js accessible sans session");
   eq((await anon.request("GET", "/sw.js")).status, 200, "Service worker accessible sans session");
   eq((await anon.request("GET", "/js/png-payload.js")).status, 200, "Décodeur PNG accessible sans session");
+  const jpegBlocksRes = await anon.request("GET", "/js/jpeg-blocks.js");
+  check(jpegBlocksRes.status === 200 && String(jpegBlocksRes.data).includes("TkCdnJpegBlocks") && String(jpegBlocksRes.data).includes("stripBlocks"), "Retrait des blocs JPEG accessible sans session (service worker)");
 
   console.log("2a-bis. Page et API de statut publiques");
   const statusPageAnon = await anon.request("GET", "/status.html");
@@ -9358,7 +9341,15 @@ console.log(JSON.stringify({
       });
       check(css304.status === 304 && css304.body.length === 0 && Boolean(cssBr.headers.etag), "Asset : ETag et réponse 304 sans corps");
       const swRes = await rawHttp("/sw.js", { "Accept-Encoding": "identity" });
-      check(swRes.status === 200 && swRes.headers["cache-control"] === "no-cache", "Service worker : servi avec no-cache");
+      const swText = Buffer.from(swRes.body || "").toString("utf8");
+      check(
+        swRes.status === 200 &&
+          swRes.headers["cache-control"] === "no-cache" &&
+          swText.includes("/js/jpeg-blocks.js") &&
+          swText.includes("stripBlocks") &&
+          swText.includes("handleAdSiteRange"),
+        "Service worker : servi avec no-cache, intercepte les Range ad-site et retire les blocs JPEG"
+      );
       const hlsIdentity = await rawHttp("/vendor/hls.min.js", { "Accept-Encoding": "identity" });
       const hlsBr = await rawHttp("/vendor/hls.min.js", { "Accept-Encoding": "br" });
       check(
@@ -14291,39 +14282,85 @@ process.exit(0);`,
     const unitJob = { id: unitId, token: unitToken, segDuration: 2 };
     const s0 = Buffer.alloc(400, 0x47);
     const s1 = Buffer.alloc(350, 0x48);
-    const bundler = new SegmentBundler({ jobId: unitId, maxBytes: 1000, maxSegments: 8 });
+    const baseLen = bundleJpegHeaderLength();
+    const threshold = baseLen + bundleEncodedLength(400) + bundleEncodedLength(600) + BUNDLE_EOI_BYTES;
+    const bundler = new SegmentBundler({ jobId: unitId, maxBytes: threshold, maxSegments: 8 });
     bundler.push("seg_00000.ts", s0);
     check(
-      bundler.count === 1 && bundler.currentBytes === 400 && !bundler.wouldOverflow(600) && bundler.wouldOverflow(601) && !bundler.shouldFlush(),
-      "Bundler ad-site : un segment suivant qui dépasse la taille cible déclenche l'envoi du bundle courant"
+      bundler.count === 1 &&
+        bundler.currentBytes === 400 &&
+        !bundler.wouldOverflow(600) &&
+        bundler.wouldOverflow(601) &&
+        !bundler.shouldFlush(),
+      "Bundler ad-site : un segment suivant qui dépasse la taille réelle du JPEG déclenche l'envoi du bundle courant"
     );
     bundler.push("seg_00001.ts", s1);
     const b0 = bundler.take();
-    const png0 = inspectAdSiteBundlePng(b0?.buffer);
-    const dataOffset = bundlePngDataOffset();
+    const jpeg0 = inspectAdSiteBundleJpeg(b0?.buffer);
+    const dataOffset = baseLen + BUNDLE_BLOCK_BYTES;
+    const secondOffset = dataOffset + 400 + BUNDLE_BLOCK_BYTES;
     check(
       b0 &&
         b0.id === "bundle_00000" &&
         b0.name === `${unitId}-bundle_00000.image` &&
         b0.bytes === b0.buffer.length &&
-        b0.bytes === dataOffset + 750 + BUNDLE_PNG_TRAILER_BYTES &&
+        b0.bytes === baseLen + bundleEncodedLength(400) + bundleEncodedLength(350) + BUNDLE_EOI_BYTES &&
         b0.segments.length === 2 &&
         b0.segments[0].offset === dataOffset &&
-        b0.segments[1].offset === dataOffset + 400 &&
+        b0.segments[0].length === 400 &&
+        b0.segments[1].offset === secondOffset &&
+        b0.segments[1].length === 350 &&
         bundler.take() === null,
-      "Bundler ad-site : deux segments contigus dans un seul bundle (offsets décalés de l'en-tête PNG, taille totale cohérente)"
+      "Bundler ad-site : deux segments contigus dans un seul JPEG (plage après le bloc de 188 o, bloc suivant entre les deux)"
     );
     check(
-      png0.valid &&
-        png0.width === 640 &&
-        png0.height === 640 &&
-        png0.chunks.join(",") === "IHDR,IDAT,tkTs,IEND" &&
-        png0.payloadOffset === dataOffset &&
-        png0.payload.equals(Buffer.concat([s0, s1])) &&
-        png0.trailingBytes === BUNDLE_PNG_TRAILER_BYTES &&
+      jpeg0.valid &&
+        jpeg0.startsJpeg &&
+        jpeg0.endsEoi &&
+        jpeg0.baseMatches &&
+        jpeg0.comments === 2 &&
         b0.buffer.subarray(b0.segments[0].offset, b0.segments[0].offset + 400).equals(s0) &&
         b0.buffer.subarray(b0.segments[1].offset, b0.segments[1].offset + 350).equals(s1),
-      "Bundler ad-site : le fichier envoyé est un vrai PNG valide (640×640 RVBA, IDAT, CRC) avec les octets TS intacts aux offsets #EXT-X-BYTERANGE"
+      "Bundler ad-site : le fichier envoyé est un vrai JPEG (en-tête 640×640, commentaires FF FE, EOI) avec les octets TS intacts aux offsets #EXT-X-BYTERANGE"
+    );
+    // Segment plus long qu'une tranche (65 236 o) : blocs de 188 o entre les
+    // tranches, retirés par le lecteur (comme Vodix Blocks).
+    const bigPayload = Buffer.alloc(BUNDLE_CHUNK_BYTES * 3 + 500);
+    for (let i = 0; i < bigPayload.length; i++) bigPayload[i] = (i * 31 + 7) & 0xff;
+    const bigBundler = new SegmentBundler({ jobId: unitId, maxBytes: 10_000_000, maxSegments: 8 });
+    bigBundler.push("seg_00009.ts", bigPayload);
+    const bigBundle = bigBundler.take();
+    const bigSeg = bigBundle.segments[0];
+    const bigRange = bigBundle.buffer.subarray(bigSeg.offset, bigSeg.offset + bigSeg.length);
+    const bigClean = Buffer.from(globalThis.TkCdnJpegBlocks.stripBlocks(bigRange));
+    const bigJpeg = inspectAdSiteBundleJpeg(bigBundle.buffer);
+    check(
+      bigSeg.length === bundleRangeLength(bigPayload.length) &&
+        bigSeg.length === bigPayload.length + 3 * BUNDLE_BLOCK_BYTES &&
+        globalThis.TkCdnJpegBlocks.hasBlocks(bigRange) &&
+        bigClean.length === bigPayload.length &&
+        bigClean.equals(bigPayload) &&
+        bigJpeg.valid &&
+        bigJpeg.comments === 4,
+      "Format Vodix : segment de 3 tranches + 500 o, 4 blocs COM de 188 o dans le JPEG, blocs internes retirés à l'identique (octets TS retrouvés)"
+    );
+    const rangeStart = 1000;
+    const rangeEnd = rangeStart + bigSeg.length - 1;
+    const sliced206 = Buffer.from(
+      globalThis.TkCdnJpegBlocks.sliceRange(
+        Buffer.concat([bigRange, Buffer.from([0xaa, 0xbb, 0xcc])]),
+        { status: 206, contentRange: "", start: rangeStart, end: rangeEnd }
+      )
+    );
+    const sliced200 = Buffer.from(
+      globalThis.TkCdnJpegBlocks.sliceRange(
+        Buffer.concat([Buffer.alloc(500, 1), bigRange, Buffer.alloc(50, 2)]),
+        { status: 200, contentRange: "", start: 500, end: 500 + bigSeg.length - 1 }
+      )
+    );
+    check(
+      sliced206.equals(bigRange) && sliced200.equals(bigRange),
+      "Lecture Range tolérante : réponse 206 sans Content-Range (même avec octets suivants) et réponse 200 complète découpées exactement"
     );
     const bundler2 = new SegmentBundler({ jobId: unitId, maxBytes: 10_000_000, maxSegments: 2 });
     bundler2.push("seg_00000.ts", s0);
@@ -14352,7 +14389,7 @@ process.exit(0);`,
     ].join("\n");
     const entries = [
       { segment: "seg_00000.ts", bundle: b0.id, offset: dataOffset, length: 400 },
-      { segment: "seg_00001.ts", bundle: b0.id, offset: dataOffset + 400, length: 350 },
+      { segment: "seg_00001.ts", bundle: b0.id, offset: secondOffset, length: 350 },
     ];
     const signed1 =
       "https://p16-ad-site-sign-sg.tiktokcdn.com/ad-site-i18n-sg/aaa~tplv-d5opwmad15-ttam-origin.image?lk3s=6d71dd51&x-expires=1829907429&x-signature=aaa";
@@ -14368,9 +14405,9 @@ process.exit(0);`,
       built.startsWith("#EXTM3U\n#EXT-X-VERSION:7\n") &&
         !/EXT-X-MAP/.test(built) &&
         built.includes(`#EXT-X-BYTERANGE:400@${dataOffset}\n${unitId}-bundle_00000.image`) &&
-        built.includes(`#EXT-X-BYTERANGE:350@${dataOffset + 400}\n${unitId}-bundle_00000.image`) &&
+        built.includes(`#EXT-X-BYTERANGE:350@${secondOffset}\n${unitId}-bundle_00000.image`) &&
         !/https?:\/\//.test(built),
-      "Playlist bundle : version 7, #EXT-X-BYTERANGE par segment (offsets dans le PNG), même fichier .image réutilisé, aucune URL signée stockée"
+      "Playlist bundle : version 7, #EXT-X-BYTERANGE par segment (offsets dans le JPEG), même fichier .image réutilisé, aucune URL signée stockée"
     );
     check(
       validateWorkerPlaylist(built, bundleJob) === null &&
@@ -14381,11 +14418,11 @@ process.exit(0);`,
     check(
       Boolean(
         validateWorkerPlaylist(
-          built.replace(`#EXT-X-BYTERANGE:350@${dataOffset + 400}`, `#EXT-X-BYTERANGE:350@${dataOffset + 401}`),
+          built.replace(`#EXT-X-BYTERANGE:350@${secondOffset}`, `#EXT-X-BYTERANGE:350@${secondOffset + 1}`),
           bundleJob
         )
       ) &&
-        Boolean(validateWorkerPlaylist(built, { ...bundleJob, segments: [entries[0], { ...entries[1], offset: dataOffset + 399 }] })) &&
+        Boolean(validateWorkerPlaylist(built, { ...bundleJob, segments: [entries[0], { ...entries[1], offset: secondOffset - 2 }] })) &&
         Boolean(validateWorkerPlaylist(built.replace(`${unitId}-bundle_00000.image`, "https://evil.example/x.image"), bundleJob)) &&
         Boolean(
           validateWorkerPlaylist(built.replace(`#EXT-X-BYTERANGE:400@${dataOffset}\n`, ""), bundleJob)
@@ -14397,7 +14434,7 @@ process.exit(0);`,
     const served2 = rewritePlaylist(built, bundleJob, { keyUri, bundleUrls: { [b0.id]: signed2 } });
     check(
       served1.includes(`#EXT-X-BYTERANGE:400@${dataOffset}\n${signed1}`) &&
-        served1.includes(`#EXT-X-BYTERANGE:350@${dataOffset + 400}\n${signed1}`) &&
+        served1.includes(`#EXT-X-BYTERANGE:350@${secondOffset}\n${signed1}`) &&
         served1.includes(`#EXT-X-KEY:METHOD=AES-128,URI="${keyUri}"`) &&
         served1.includes("#EXT-X-VERSION:7") &&
         !served1.includes(`${unitId}-bundle_00000.image`),
@@ -14452,7 +14489,7 @@ process.exit(0);`,
     check(
       fallbackBundle.includes("#EXT-X-VERSION:7") &&
         fallbackBundle.includes(`#EXT-X-BYTERANGE:400@${dataOffset}`) &&
-        fallbackBundle.includes(`#EXT-X-BYTERANGE:350@${dataOffset + 400}`) &&
+        fallbackBundle.includes(`#EXT-X-BYTERANGE:350@${secondOffset}`) &&
         validateWorkerPlaylist(fallbackBundle, bundleJob) === null,
       "Playlist reconstruite (reprise, sans master.m3u8) : #EXT-X-BYTERANGE et bundle conservés"
     );
@@ -14474,14 +14511,90 @@ process.exit(0);`,
       "Renouvellement 30 min : un contenu en bundles ad-site n'est jamais candidat (aucun appel TikTok inutile)"
     );
 
-    // Refus réel simulé : un fichier non PNG envoyé à l'endpoint ad-site reçoit
-    // HTTP 200, code 50002 « Le tableau est incomplet. » (cas de production
-    // avec les anciens bundles TS bruts).
+    // Mock TikTok : un PNG envoyé sur l'ad-site est accepté puis réencodé en
+    // JPEG (bloc privé tkTs et pixels perdus), comme en production.
+    const legacySecret = Buffer.from("TKCDNP01-SECRET-PNG-PAYLOAD-" + "X".repeat(300));
+    const legacyPng = embedSegment(legacySecret);
+    const legacyForm = new FormData();
+    legacyForm.append(
+      "Filedata",
+      new Blob([legacyPng], { type: "image/png" }),
+      `${unitId}-legacy.png`
+    );
+    const legacyUploadRes = await fetch(
+      `${MOCK_BASE}/ads/mi/api/v2/i18n/material/image/upload/?aadvid=7721009989862866996&is_compressed=0`,
+      { method: "POST", body: legacyForm }
+    );
+    const legacyJson = await legacyUploadRes.json().catch(() => ({}));
+    const legacyUrl = legacyJson?.data?.url || "";
+    const legacyGet = legacyUrl
+      ? await fetch(legacyUrl.replace("https://mockcdn.tiktok.test", `${MOCK_BASE}/cdn`))
+      : null;
+    const legacyBytes = legacyGet ? Buffer.from(await legacyGet.arrayBuffer()) : Buffer.alloc(0);
+    const stateLegacy = await mockState();
+    const legacyFile = stateLegacy.adSiteFiles.find((file) => file.fileName === `${unitId}-legacy.png`);
+    check(
+      legacyUploadRes.status === 200 &&
+        legacyJson.code === 0 &&
+        legacyFile?.reencodedFromPng === true &&
+        legacyGet?.status === 200 &&
+        /image\/jpeg/.test(String(legacyGet.headers.get("content-type") || "")) &&
+        legacyBytes.length > 0 &&
+        legacyBytes[0] === 0xff &&
+        legacyBytes[1] === 0xd8 &&
+        legacyBytes.length !== legacyPng.length &&
+        !legacyBytes.includes(legacySecret),
+      "Mock TikTok comme en production : un PNG valide contenant les segments est réencodé en JPEG, son bloc privé tkTs et ses pixels sont perdus"
+    );
+
+    // Mock TikTok : un JPEG Vodix envoyé tel quel est conservé octet pour
+    // octet, commentaires FF FE compris, et la lecture Range est fidèle.
+    const jpegForm = new FormData();
+    jpegForm.append(
+      "Filedata",
+      new Blob([b0.buffer], { type: "image/jpeg" }),
+      `${unitId}-bundle_00000.jpg`
+    );
+    const jpegUploadRes = await fetch(
+      `${MOCK_BASE}/ads/mi/api/v2/i18n/material/image/upload/?aadvid=7721009989862866996&is_compressed=0`,
+      { method: "POST", body: jpegForm }
+    );
+    const jpegJson = await jpegUploadRes.json().catch(() => ({}));
+    const jpegUrl = jpegJson?.data?.url || "";
+    const jpegGet = jpegUrl
+      ? await fetch(jpegUrl.replace("https://mockcdn.tiktok.test", `${MOCK_BASE}/cdn`))
+      : null;
+    const jpegBytes = jpegGet ? Buffer.from(await jpegGet.arrayBuffer()) : Buffer.alloc(0);
+    const stateJpeg = await mockState();
+    const jpegFile = stateJpeg.adSiteFiles.find((file) => file.fileName === `${unitId}-bundle_00000.jpg`);
+    const jpegRange0 = jpegUrl
+      ? await readAdSiteRange(jpegUrl, b0.segments[0].offset, b0.segments[0].length)
+      : null;
+    check(
+      jpegUploadRes.status === 200 &&
+        jpegJson.code === 0 &&
+        jpegFile?.reencodedFromPng === false &&
+        jpegFile?.jpeg?.format === "jpeg" &&
+        jpegFile?.jpeg?.width === 640 &&
+        jpegFile?.jpeg?.height === 640 &&
+        jpegFile?.jpeg?.comments === 3 &&
+        jpegGet?.status === 200 &&
+        /image\/jpeg/.test(String(jpegGet.headers.get("content-type") || "")) &&
+        jpegBytes.equals(b0.buffer) &&
+        jpegRange0?.res.status === 206 &&
+        !String(jpegRange0?.res.headers.get("content-range") || "").includes("bytes") &&
+        jpegRange0?.raw.length === b0.segments[0].length &&
+        jpegRange0?.clean.equals(s0),
+      "Mock TikTok comme Vodix : le JPEG envoyé est conservé octet pour octet (commentaires compris), Range 206 sans Content-Range rend les octets TS exacts"
+    );
+
+    // Refus réel simulé : un fichier qui n'est ni PNG ni JPEG envoyé à
+    // l'endpoint ad-site reçoit HTTP 200, code 50002 « Le tableau est incomplet. ».
     const badAdSiteForm = new FormData();
     badAdSiteForm.append(
       "Filedata",
-      new Blob([crypto.randomBytes(5000)], { type: "image/png" }),
-      "bundle_00000.png"
+      new Blob([crypto.randomBytes(5000)], { type: "image/jpeg" }),
+      "bundle_00000.jpg"
     );
     const badAdSiteRes = await fetch(
       `${MOCK_BASE}/ads/mi/api/v2/i18n/material/image/upload/?aadvid=7721009989862866996&is_compressed=0`,
@@ -14492,7 +14605,7 @@ process.exit(0);`,
       badAdSiteRes.status === 200 &&
         badAdSiteJson.code === 50002 &&
         badAdSiteJson.msg === "Le tableau est incomplet.",
-      "Stockage ad-site simulé : un fichier non PNG (octets TS bruts) est refusé HTTP 200 code 50002 comme en production"
+      "Stockage ad-site simulé : un fichier non image (octets TS bruts) est refusé HTTP 200 code 50002 comme en production"
     );
 
     // ----- B) Intégration : worker réel + stockage ad-site simulé + lecture par morceaux -----
@@ -14501,7 +14614,7 @@ process.exit(0);`,
       FFMPEG,
       [
         "-y", "-v", "error",
-        "-f", "lavfi", "-i", "testsrc=size=320x180:rate=15",
+        "-f", "lavfi", "-i", "testsrc2=size=480x270:rate=25",
         "-f", "lavfi", "-i", "sine=frequency=440",
         "-t", "6", "-c:v", "libx264", "-preset", "ultrafast", "-g", "15", "-keyint_min", "15",
         "-sc_threshold", "0", "-pix_fmt", "yuv420p",
@@ -14510,7 +14623,7 @@ process.exit(0);`,
       ],
       { encoding: "utf8" }
     );
-    check(genAds.status === 0 && fs.existsSync(adsiteSample), "Vidéo de test de 6 s générée pour le regroupement ad-site");
+    check(genAds.status === 0 && fs.existsSync(adsiteSample), "Vidéo de test de 6 s générée pour le regroupement ad-site (segments de plusieurs tranches)");
     await mockCall("/__mock/reset", { method: "POST", json: {} });
     const DIR29 = path.join(FULL_DIR, "run29");
     const DIR29_WORKER = path.join(FULL_DIR, "worker29");
@@ -14585,14 +14698,15 @@ process.exit(0);`,
         state29.adSiteFiles.every(
           (file) =>
             file.size > 0 &&
+            file.uploadedBytes === file.size &&
+            file.reencodedFromPng === false &&
             file.field === "Filedata" &&
-            file.fileType === "image/png" &&
-            /-bundle_\d{5}\.png$/.test(file.fileName) &&
-            file.png?.width === 640 &&
-            file.png?.height === 640 &&
-            file.png?.colorType === 6 &&
-            file.png?.bitDepth === 8 &&
-            file.png?.chunkTypes?.join(",") === "IHDR,IDAT,tkTs,IEND" &&
+            file.fileType === "image/jpeg" &&
+            /-bundle_\d{5}\.jpg$/.test(file.fileName) &&
+            file.jpeg?.format === "jpeg" &&
+            file.jpeg?.width === 640 &&
+            file.jpeg?.height === 640 &&
+            file.jpeg?.comments >= 2 &&
             file.csrf === "adsitecsrf" &&
             file.origin === "https://ads.tiktok.com" &&
             file.referer ===
@@ -14600,11 +14714,11 @@ process.exit(0);`,
             /sessionid_ads=adsite-session/.test(file.cookie) &&
             file.aadvid === "7721009989862866996"
         ),
-        "Envoi ad-site réel : Filedata .png image/png valide (640×640 RVBA, blocs IHDR/IDAT/tkTs/IEND, CRC), x-csrftoken lu dans le cookie, origin/referer/cookie ads et aadvid transmis"
+        "Envoi ad-site réel : Filedata .jpg image/jpeg valide (JPEG 640×640 avec commentaires FF FE), conservé octet pour octet (non réencodé), x-csrftoken lu dans le cookie, origin/referer/cookie ads et aadvid transmis"
       );
       check(
         state29.hits.adSiteInvalid === 0,
-        "Envoi ad-site : aucun bundle refusé par la validation PNG simulée (code 50002)"
+        "Envoi ad-site : aucun bundle refusé par la validation image simulée (code 50002)"
       );
       const dir29 = path.join(DIR29, "outputs", id29);
       const disk29 = JSON.parse(fs.readFileSync(path.join(dir29, "job.json"), "utf8"));
@@ -14616,12 +14730,12 @@ process.exit(0);`,
               /^bundle_\d{5}$/.test(bundle.id) &&
               /^https:\/\/mockcdn\.tiktok\.test\/ad-site-i18n-sg\/.*~tplv-d5opwmad15-ttam-origin\.image\?/.test(bundle.url) &&
               bundle.expiresAt > Date.now() + 300 * 86_400_000 &&
-              bundle.bytes > bundlePngDataOffset() &&
+              bundle.bytes > bundleJpegHeaderLength() + BUNDLE_BLOCK_BYTES &&
               bundle.bytes ===
-                state29.adSiteFiles.find((file) => new RegExp(`${bundle.id}\\.png$`).test(file.fileName))?.size &&
+                state29.adSiteFiles.find((file) => new RegExp(`${bundle.id}\\.jpg$`).test(file.fileName))?.size &&
               bundle.segmentCount >= 1
           ),
-        "job.json : bundles ad-site avec URL signée (~1 an), expiration et taille du PNG envoyé"
+        "job.json : bundles ad-site avec URL signée (~1 an), expiration et taille du JPEG envoyé"
       );
       check(
         disk29.storage === "adsite" &&
@@ -14632,13 +14746,13 @@ process.exit(0);`,
               /^bundle_\d{5}$/.test(segment.bundle) &&
               !segment.webUri &&
               Number.isInteger(segment.offset) &&
-              segment.offset >= bundlePngDataOffset() &&
+              segment.offset >= bundleJpegHeaderLength() + BUNDLE_BLOCK_BYTES &&
               Number.isInteger(segment.length) &&
               segment.length > 0
           ) &&
           disk29.segments.find((segment) => segment.bundle === disk29.bundles[0].id)?.offset ===
-            bundlePngDataOffset(),
-        "job.json : segments rangés en plages dans le PNG (storage adsite, bundle, offset après l'en-tête PNG, length), aucun webUri Creative"
+            bundleJpegHeaderLength() + BUNDLE_BLOCK_BYTES,
+        "job.json : segments rangés en plages dans le JPEG (storage adsite, bundle, offset après l'en-tête JPEG + bloc, length), aucun webUri Creative"
       );
       const stored29 = fs.readFileSync(path.join(dir29, "master.m3u8"), "utf8");
       check(
@@ -14707,26 +14821,20 @@ process.exit(0);`,
         `/api/public/player/${id29}/key?t=${encodeURIComponent(playToken29)}`
       );
       let rangesOk29 = rangeLines29.length > 0 && publicKey29.status === 200 && Buffer.isBuffer(publicKey29.data) && publicKey29.data.length === 16;
+      let rangesWithBlocks29 = 0;
       for (let i = 0; i < rangeLines29.length && rangesOk29; i++) {
         const range = rangeLines29[i];
-        const parsed = new URL(range.url);
-        const response = await fetch(`${MOCK_BASE}/cdn${parsed.pathname}${parsed.search}`, {
-          headers: { Range: `bytes=${range.offset}-${range.offset + range.length - 1}` },
-        });
-        const part = Buffer.from(await response.arrayBuffer());
-        if (
-          response.status !== 206 ||
-          part.length !== range.length ||
-          !String(response.headers.get("content-range") || "").startsWith(`bytes ${range.offset}-${range.offset + range.length - 1}/`)
-        ) {
+        const responseRange = await readAdSiteRange(range.url, range.offset, range.length);
+        if (responseRange.res.status !== 206 || responseRange.raw.length !== range.length) {
           rangesOk29 = false;
           break;
         }
+        if (globalThis.TkCdnJpegBlocks.hasBlocks(responseRange.sliced)) rangesWithBlocks29++;
         try {
           const iv = Buffer.alloc(16);
           iv.writeUInt32BE(i, 12);
           const decipher = crypto.createDecipheriv("aes-128-cbc", publicKey29.data, iv);
-          const ts = Buffer.concat([decipher.update(part), decipher.final()]);
+          const ts = Buffer.concat([decipher.update(responseRange.clean), decipher.final()]);
           if (ts.length < 100 || ts[0] !== 0x47) rangesOk29 = false;
         } catch {
           rangesOk29 = false;
@@ -14737,26 +14845,32 @@ process.exit(0);`,
         rangesOk29 &&
           stateAfterRanges29.hits.adSiteRange >= rangeLines29.length &&
           stateAfterRanges29.hits.adSiteFull === 0,
-        `Lecture par morceaux : ${stateAfterRanges29.hits.adSiteRange} requêtes Range 206 sur le CDN ad-site, chaque plage du PNG donne un flux TS valide (AES déchiffré)`
+        `Lecture par morceaux : ${stateAfterRanges29.hits.adSiteRange} requêtes Range 206 sur le CDN ad-site, chaque plage du JPEG (dont ${rangesWithBlocks29} avec blocs de 188 o retirés) donne un flux TS valide (AES déchiffré)`
       );
-      // Un fichier ad-site complet est bien un PNG lisible (octets du CDN) :
-      // signature et blocs vérifiés sur le fichier réellement stocké.
+      check(
+        rangesOk29 && rangesWithBlocks29 >= 1,
+        "Lecture fidèle : au moins un segment dépasse une tranche et ses blocs FF FE intermédiaires sont bien retirés côté lecteur"
+      );
+      // Un fichier ad-site complet est bien un JPEG lisible (octets du CDN) :
+      // en-tête, blocs COM et EOI vérifiés sur le fichier réellement stocké.
       const storedBundles29 = [];
       for (const file of state29.adSiteFiles) {
         const fullRes = await fetch(`${MOCK_BASE}/cdn/${file.path}`);
         storedBundles29.push(Buffer.from(await fullRes.arrayBuffer()));
       }
-      const parsedBundles29 = storedBundles29.map((bytes) => inspectAdSiteBundlePng(bytes));
+      const parsedBundles29 = storedBundles29.map((bytes) => inspectAdSiteBundleJpeg(bytes));
+      const firstStoredJpegPath = path.join(DIR29, "bundle-stored-check.jpg");
+      if (storedBundles29[0]) fs.writeFileSync(firstStoredJpegPath, storedBundles29[0]);
+      const ffprobeStored29 = storedBundles29[0]
+        ? spawnSync(FFMPEG, ["-v", "error", "-i", firstStoredJpegPath, "-f", "null", "-"], { encoding: "utf8" })
+        : { status: 1, stderr: "absent" };
       check(
         parsedBundles29.length === disk29.bundles.length &&
           parsedBundles29.every(
-            (info) =>
-              info.valid &&
-              info.chunks.join(",") === "IHDR,IDAT,tkTs,IEND" &&
-              info.payloadOffset === bundlePngDataOffset() &&
-              info.trailingBytes === BUNDLE_PNG_TRAILER_BYTES
-          ),
-        "Fichiers ad-site stockés : vrais PNG valides (IHDR/IDAT/tkTs/IEND, CRC), charge utile TS dans le bloc tkTs"
+            (info) => info.valid && info.startsJpeg && info.endsEoi && info.baseMatches && info.comments >= 2
+          ) &&
+          ffprobeStored29.status === 0,
+        "Fichiers ad-site stockés : vrais JPEG valides (base 640×640, commentaires FF FE de 188 o, EOI, décodage FFmpeg), charge utile TS dans les commentaires"
       );
 
       // Reconstruction après corruption de la playlist stockée.

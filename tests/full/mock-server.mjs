@@ -1,8 +1,17 @@
 // Mock local des API TikTok Business et Dropbox pour les tests d'intégration.
 // Aucun compte réel n'est utilisé : les requêtes du serveur sont redirigées ici.
 import crypto from "node:crypto";
+import fs from "node:fs";
 import http from "node:http";
 import zlib from "node:zlib";
+
+// Fichier JPEG fixe qui simule le réencodage TikTok d'un PNG envoyé sur
+// l'ad-site (TikTok décode l'image et la réencode en JPEG : les blocs privés
+// et tout ce qui suit l'EOI disparaissent). Un JPEG envoyé tel quel est, lui,
+// conservé octet pour octet par TikTok (commentaires FF FE compris).
+const TIKTOK_REENCODED_JPEG = fs.readFileSync(
+  new URL("./fixtures/tiktok-reencode.jpg", import.meta.url)
+);
 
 const PORT = Number(process.env.MOCK_PORT || 4599);
 const images = new Map(); // webUri -> { webUri, fileId, name, uploadName, bytes, createdAt }
@@ -179,6 +188,76 @@ function parsePngUpload(buffer) {
   };
 }
 
+// Valide une image JPEG (SOI, marqueurs complets, SOF, SOS et EOI final) et
+// relève ses dimensions et le nombre de commentaires COM (FF FE). Un JPEG
+// valide est accepté par l'ad-site et conservé tel quel par TikTok.
+function parseJpegUpload(buffer) {
+  if (!Buffer.isBuffer(buffer) || buffer.length < 20) return null;
+  if (buffer[0] !== 0xff || buffer[1] !== 0xd8) return null;
+  let offset = 2;
+  let width = 0;
+  let height = 0;
+  let sawSof = false;
+  let sawSos = false;
+  let sawEoi = false;
+  let comments = 0;
+  let commentBytes = 0;
+  while (offset < buffer.length) {
+    if (buffer[offset] !== 0xff) return null;
+    while (offset < buffer.length && buffer[offset] === 0xff) offset++;
+    if (offset >= buffer.length) return null;
+    const marker = buffer[offset++];
+    if (marker === 0xd9) {
+      sawEoi = true;
+      break;
+    }
+    if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) continue;
+    if (offset + 2 > buffer.length) return null;
+    const length = buffer.readUInt16BE(offset);
+    if (length < 2 || offset + length > buffer.length) return null;
+    const payloadStart = offset + 2;
+    const payloadEnd = offset + length;
+    if (marker === 0xfe) {
+      comments++;
+      commentBytes += length;
+    }
+    if (marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc) {
+      if (length < 7) return null;
+      height = buffer.readUInt16BE(payloadStart + 1);
+      width = buffer.readUInt16BE(payloadStart + 3);
+      sawSof = true;
+    }
+    offset = payloadEnd;
+    if (marker === 0xda) {
+      sawSos = true;
+      // Données entropiques : tout est octet jusqu'au prochain marqueur réel
+      // (FF suivi d'autre chose que 00 ou RSTn). Les commentaires COM ajoutés
+      // après le scan avant l'EOI sont ainsi relus comme marqueurs.
+      while (offset < buffer.length) {
+        if (buffer[offset] !== 0xff) {
+          offset++;
+          continue;
+        }
+        let next = offset + 1;
+        while (next < buffer.length && buffer[next] === 0xff) next++;
+        if (next >= buffer.length) {
+          offset = next;
+          break;
+        }
+        const code = buffer[next];
+        if (code === 0x00 || (code >= 0xd0 && code <= 0xd7)) {
+          offset = next + 1;
+          continue;
+        }
+        break;
+      }
+    }
+  }
+  if (!sawSof || !sawSos || !sawEoi || width < 1 || height < 1) return null;
+  if (offset !== buffer.length) return null;
+  return { width, height, comments, commentBytes, format: "jpeg", size: buffer.length };
+}
+
 function materialInfos() {
   return [...images.values()].map((image) => ({
     base_info: {
@@ -235,7 +314,9 @@ const server = http.createServer(async (req, res) => {
           aadvid: entry.aadvid,
           orgId: entry.orgId,
           advertiserId: entry.advertiserId,
-          png: entry.png,
+          jpeg: entry.jpeg,
+          uploadedBytes: entry.uploadedBytes,
+          reencodedFromPng: entry.reencodedFromPng,
         })),
       });
     }
@@ -522,13 +603,20 @@ const server = http.createServer(async (req, res) => {
       } catch {
         // corps non multipart : on garde les valeurs par défaut
       }
-      // Comme l'endpoint réel : tout ce qui n'est pas une vraie image PNG est
-      // refusé (HTTP 200, code 50002 « Le tableau est incomplet. »).
-      const png = parsePngUpload(fileBytes);
-      if (!png) {
+      // Comme l'endpoint réel : tout ce qui n'est pas une vraie image (PNG ou
+      // JPEG) est refusé (HTTP 200, code 50002 « Le tableau est incomplet. »).
+      // Un PNG valide est accepté puis réencodé en JPEG par TikTok : son bloc
+      // privé tkTs et ses pixels sont perdus. Un JPEG valide est conservé tel
+      // quel, commentaires FF FE compris (méthode Vodix).
+      const uploadedPng = parsePngUpload(fileBytes);
+      const uploadedJpeg = uploadedPng ? null : parseJpegUpload(fileBytes);
+      if (!uploadedPng && !uploadedJpeg) {
         hits.adSiteInvalid++;
         return json(res, 200, { msg: "Le tableau est incomplet.", code: 50002, data: {}, extra: {} });
       }
+      const reencodedFromPng = Boolean(uploadedPng);
+      const storedBytes = reencodedFromPng ? TIKTOK_REENCODED_JPEG : fileBytes;
+      const jpeg = reencodedFromPng ? parseJpegUpload(storedBytes) : uploadedJpeg;
       const index = nextAdSite++;
       const hash = crypto
         .createHash("sha1")
@@ -538,12 +626,14 @@ const server = http.createServer(async (req, res) => {
       const webUri = `ad-site-i18n-sg/20261230${hash}`;
       const key = `${webUri}~tplv-d5opwmad15-ttam-origin.image`;
       adSiteFiles.set(key, {
-        bytes: fileBytes,
+        bytes: storedBytes,
+        uploadedBytes: fileBytes.length,
+        reencodedFromPng,
         name: uploadName,
         fileName,
         fileType,
         field,
-        png,
+        jpeg,
         csrf: String(req.headers["x-csrftoken"] || ""),
         origin: String(req.headers["origin"] || ""),
         referer: String(req.headers["referer"] || ""),
@@ -562,10 +652,10 @@ const server = http.createServer(async (req, res) => {
           image_info: {
             hash,
             name: fileName,
-            format: "png",
-            height: png.height,
-            width: png.width,
-            size: fileBytes.length,
+            format: "jpeg",
+            height: jpeg.height,
+            width: jpeg.width,
+            size: storedBytes.length,
             web_uri: webUri,
             web_uri_v2: webUri,
           },
@@ -684,7 +774,7 @@ const server = http.createServer(async (req, res) => {
         if (!entry) return text(res, 404, "Fichier ad-site introuvable");
         const total = entry.bytes.length;
         const common = {
-          "Content-Type": "application/octet-stream",
+          "Content-Type": "image/jpeg",
           "Accept-Ranges": "bytes",
           "Access-Control-Allow-Origin": "*",
           "Cache-Control": "no-store",
@@ -718,10 +808,11 @@ const server = http.createServer(async (req, res) => {
             return res.end();
           }
           hits.adSiteRange++;
+          // TikTok CDN répond 206 avec les octets à partir de start, sans
+          // toujours envoyer Content-Range, et s'arrête au bout du fichier.
           const slice = entry.bytes.subarray(start, end + 1);
           res.writeHead(206, {
             ...common,
-            "Content-Range": `bytes ${start}-${end}/${total}`,
             "Content-Length": slice.length,
           });
           return res.end(slice);
