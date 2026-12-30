@@ -3523,11 +3523,13 @@ app.get("/api/archive-cleanup/inventory", async (req, res) => {
   try {
     const includeRemote = String(req.query.remote || "") !== "0";
     const freshLibrary = String(req.query.fresh || "") === "1";
+    const retryFull = String(req.query.retry || "") === "1";
     // ?remote=0 : inventaire local immédiat depuis l'instantané mémoire (ne
     //   dépend jamais de TikTok, donc ne bloque jamais l'interface).
     // ?fresh=1 : démarre la lecture complète de la bibliothèque TikTok en
     //   arrière-plan et répond tout de suite (library.pending=true) ; le
-    //   Dashboard interroge à nouveau jusqu'à la fin.
+    //   Dashboard interroge à nouveau jusqu'à la fin. Après un échec, la
+    //   lecture n'est relancée que si ?retry=1 (bouton « Réessayer »).
     // Sans paramètre : attend la lecture complète (API directe, tests).
     const libraryMode =
       freshLibrary ? "start-full" : includeRemote ? "await-full" : "snapshot";
@@ -3536,6 +3538,7 @@ app.get("/api/archive-cleanup/inventory", async (req, res) => {
         includeRemote,
         libraryMode,
         freshLibrary: false,
+        retryFull,
       })
     );
   } catch (err) {
@@ -3569,8 +3572,11 @@ app.post("/api/archive-cleanup/start", express.json({ limit: "16kb" }), async (r
       error: "Confirmation incorrecte : tape SUPPRIMER en majuscules pour lancer le nettoyage.",
     });
   }
+  // libraryMode "snapshot" = plan B : nettoyage limité aux cibles confirmées
+  // par la lecture courte, sans lecture complète TikTok.
+  const libraryMode = req.body?.libraryMode === "snapshot" ? "snapshot" : "full";
   try {
-    const state = await startArchiveCleanup({ hooks: { rememberDeleted } });
+    const state = await startArchiveCleanup({ hooks: { rememberDeleted }, libraryMode });
     res.status(202).json({ ok: true, state });
   } catch (err) {
     res.status(err.statusCode || 500).json({ error: err.message || "Nettoyage impossible." });

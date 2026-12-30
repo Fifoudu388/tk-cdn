@@ -56,6 +56,8 @@
   const archiveConfirmInput = $("archiveCleanupConfirmInput");
   const archiveDialogError = $("archiveCleanupDialogError");
   const archiveDialogCancel = $("archiveCleanupDialogCancel");
+  const archiveDialogRetry = $("archiveCleanupDialogRetry");
+  const archiveDialogPlanB = $("archiveCleanupDialogPlanB");
   const archiveDialogOk = $("archiveCleanupDialogOk");
 
   const state = {
@@ -857,6 +859,9 @@
 
   // ---------- Nettoyage des archives restantes et purge Dropbox ----------
 
+  // Délai maximal d'attente dans la fenêtre de confirmation : au-delà, on
+  // arrête le sondage et on propose de réessayer ou le plan B (lecture courte).
+  const ARCHIVE_DIALOG_MAX_WAIT_MS = 210_000;
   const archive = {
     inventory: null,
     inventoryLoading: false,
@@ -868,8 +873,14 @@
     dialogInventory: null,
     dialogLoading: false,
     dialogPending: false,
+    dialogInFlight: false,
     dialogPollTimer: null,
     dialogBlocker: null,
+    dialogFullError: null,
+    dialogRetryAvailable: false,
+    dialogPlanB: false,
+    dialogPlanBTargets: 0,
+    dialogWaitStartedAt: 0,
   };
 
   function archivePhaseLabel(phase) {
@@ -1167,8 +1178,29 @@
       Boolean(archive.dialogInventory) &&
       !archive.dialogBlocker &&
       !archive.submitting &&
+      (archive.dialogPlanB || !archive.dialogFullError) &&
       archiveConfirmInput?.value.trim() === "SUPPRIMER";
-    if (archiveDialogOk) archiveDialogOk.disabled = !ready;
+    if (archiveDialogOk) {
+      archiveDialogOk.disabled = !ready;
+      archiveDialogOk.textContent = archive.dialogPlanB
+        ? "Lancer le nettoyage (cibles confirmées)"
+        : "Lancer le nettoyage";
+    }
+    const busy = archive.dialogLoading || archive.dialogPending || archive.submitting;
+    if (archiveDialogRetry) {
+      archiveDialogRetry.hidden = !archive.dialogRetryAvailable || archive.submitting;
+      archiveDialogRetry.disabled = busy;
+    }
+    if (archiveDialogPlanB) {
+      const canPlanB =
+        archive.dialogRetryAvailable &&
+        Number(archive.dialogPlanBTargets) > 0 &&
+        !archive.dialogPlanB &&
+        !archive.dialogBlocker;
+      archiveDialogPlanB.hidden = !canPlanB || archive.submitting;
+      archiveDialogPlanB.disabled = busy;
+      archiveDialogPlanB.textContent = `Nettoyer les ${Number(archive.dialogPlanBTargets) || 0} cible(s) confirmée(s)`;
+    }
   }
 
   function clearArchiveDialogPoll() {
@@ -1176,32 +1208,125 @@
     archive.dialogPollTimer = null;
   }
 
+  function archivePlanBAllowed(payload) {
+    if (!payload?.config?.tiktokConfigured) return false;
+    const lib = payload.library || {};
+    const dbx = payload.dropbox || {};
+    if (payload.config?.dropboxConfigured && !dbx.available && !dbx.pending) return false;
+    return (
+      Boolean(lib.loaded) &&
+      lib.source !== "none" &&
+      Number(payload.counts?.media) > 0 &&
+      Array.isArray(payload.media) &&
+      payload.media.length > 0
+    );
+  }
+
+  function renderArchiveDialogErrorBox() {
+    if (!archiveDialogError) return;
+    if (archive.dialogPlanB) {
+      archiveDialogError.className = "callout warning";
+      archiveDialogError.textContent =
+        `Plan B activé : seules les ${Number(archive.dialogPlanBTargets) || 0} cible(s) confirmée(s) par la lecture courte seront supprimées (liste ci-dessus). ` +
+        "Les archives situées au-delà des 1 000 premières images TikTok ne seront pas traitées aujourd'hui, et les médias du tableau de bord restent protégés. " +
+        "Tape SUPPRIMER puis clique sur le bouton pour lancer.";
+      archiveDialogError.hidden = false;
+      return;
+    }
+    archiveDialogError.className = "callout error";
+    if (archive.dialogFullError) {
+      const planB = Number(archive.dialogPlanBTargets) > 0;
+      archiveDialogError.textContent =
+        `${archive.dialogFullError} ` +
+        (planB
+          ? `Tu peux réessayer la lecture complète, ou lancer le nettoyage sur les ${Number(archive.dialogPlanBTargets)} cible(s) confirmée(s) par la lecture courte (liste ci-dessus). Les médias du tableau de bord restent protégés.`
+          : "Clique sur « Réessayer la lecture complète » pour relancer. Aucune suppression n'a été lancée.");
+      archiveDialogError.hidden = false;
+      return;
+    }
+    if (archive.dialogBlocker) {
+      archiveDialogError.textContent = archive.dialogBlocker;
+      archiveDialogError.hidden = false;
+      return;
+    }
+    archiveDialogError.textContent = "";
+    archiveDialogError.hidden = true;
+  }
+
+  function failArchiveDialogWait(message) {
+    clearArchiveDialogPoll();
+    archive.dialogPending = false;
+    archive.dialogLoading = false;
+    archive.dialogWaitStartedAt = 0;
+    archive.dialogPlanB = false;
+    archive.dialogFullError =
+      message ||
+      "La lecture complète de la bibliothèque TikTok n'a pas abouti dans le délai maximal (3 min 30). Aucune suppression n'a été lancée.";
+    archive.dialogRetryAvailable = true;
+    if (archiveDialogLoading) archiveDialogLoading.hidden = true;
+    renderArchiveDialogErrorBox();
+    updateArchiveDialogConfirm();
+  }
+
   function scheduleArchiveDialogPoll() {
     clearArchiveDialogPoll();
     archive.dialogPollTimer = setTimeout(() => {
       archive.dialogPollTimer = null;
       if (!archiveDialog?.open) return;
+      if (
+        archive.dialogWaitStartedAt &&
+        Date.now() - archive.dialogWaitStartedAt >= ARCHIVE_DIALOG_MAX_WAIT_MS
+      ) {
+        failArchiveDialogWait(
+          "La lecture complète de la bibliothèque TikTok n'a pas abouti dans le délai maximal (3 min 30). Aucune suppression n'a été lancée."
+        );
+        return;
+      }
       loadArchiveDialogInventory();
     }, 2500);
   }
 
-  async function loadArchiveDialogInventory() {
+  async function loadArchiveDialogInventory({ retry = false } = {}) {
+    if (archive.dialogInFlight) return;
+    archive.dialogInFlight = true;
     archive.dialogLoading = true;
-    archive.dialogBlocker = null;
     let stillPending = false;
+    if (retry) {
+      archive.dialogFullError = null;
+      archive.dialogPlanB = false;
+      archive.dialogRetryAvailable = false;
+      archive.dialogBlocker = null;
+      archive.dialogWaitStartedAt = Date.now();
+      clearArchiveDialogPoll();
+      if (archiveDialogLoading) {
+        archiveDialogLoading.hidden = false;
+        archiveDialogLoading.textContent = "Nouvelle lecture complète de la bibliothèque TikTok en cours…";
+      }
+      if (archiveDialogError) {
+        archiveDialogError.className = "callout error";
+        archiveDialogError.hidden = true;
+        archiveDialogError.textContent = "";
+      }
+    }
     if (archiveDialogLoading) {
       archiveDialogLoading.hidden = false;
       if (!archive.dialogPending) {
         archiveDialogLoading.textContent = "Inventaire des archives, de TikTok et de Dropbox (/tk-cdn)…";
       }
     }
-    if (archiveDialogError) {
+    if (archiveDialogError && !retry && !archive.dialogPending && !archive.dialogFullError && !archive.dialogBlocker) {
       archiveDialogError.hidden = true;
       archiveDialogError.textContent = "";
     }
     updateArchiveDialogConfirm();
     try {
-      const payload = await fetchJsonWithTimeout("/api/archive-cleanup/inventory?fresh=1", {}, 45_000);
+      const query = new URLSearchParams({ fresh: "1" });
+      if (retry) query.set("retry", "1");
+      const payload = await fetchJsonWithTimeout(
+        `/api/archive-cleanup/inventory?${query.toString()}`,
+        {},
+        45_000
+      );
       archive.dialogInventory = payload;
       archive.inventory = payload;
       renderArchiveSummary();
@@ -1209,9 +1334,14 @@
       const dbx = payload.dropbox || {};
       const lib = payload.library || {};
       const pending = Boolean(payload.config?.tiktokConfigured && lib.pending);
+      archive.dialogPlanBTargets = archivePlanBAllowed(payload) ? Number(counts.media) || 0 : 0;
       const items = [];
-      if (payload.config?.tiktokConfigured && (lib.source !== "full" || lib.pending)) {
-        items.push(`<li><span>Lecture complète de la bibliothèque TikTok (toutes les pages${Number(lib.pages) > 0 ? ` · ${Number(lib.pages)} page(s) lue(s)` : ""})</span><strong>${pending ? "en cours…" : lib.error ? "indisponible" : "prête"}</strong></li>`);
+      if (payload.config?.tiktokConfigured && (lib.source !== "full" || lib.pending || lib.error)) {
+        const progressBits = [];
+        if (Number(lib.pages) > 0) progressBits.push(`${Number(lib.pages)} page(s) lue(s)`);
+        if (Number(lib.images) > 0) progressBits.push(`${Number(lib.images)} image(s) repérée(s)`);
+        if (Number(lib.elapsedMs) > 0) progressBits.push(`${Math.round(Number(lib.elapsedMs) / 1000)} s écoulées`);
+        items.push(`<li><span>Lecture complète de la bibliothèque TikTok (toutes les pages${progressBits.length ? ` · ${progressBits.join(", ")}` : ""})</span><strong>${pending ? "en cours…" : lib.error ? (lib.timedOut ? "délai dépassé" : "indisponible") : "prête"}</strong></li>`);
       }
       items.push(`<li><span>Archives / médias à supprimer (fiches, jobs, liens publics, fichiers locaux)</span><strong>${Number(counts.media) || 0}</strong></li>`);
       items.push(`<li><span>Images TikTok associées (segments et couvertures)</span><strong>${Number(counts.images) || 0}</strong></li>`);
@@ -1247,7 +1377,7 @@
           items.push(`<li><span>… et ${(dbx.targets || []).length - 15} autre(s) entrée(s) Dropbox</span><strong>—</strong></li>`);
         }
       } else if (pending) {
-        items.push(`<li><span>Dropbox</span><strong>vérifiée à la fin de la lecture TikTok</strong></li>`);
+        items.push(`<li><span>Dropbox</span><strong>vérifiée à la fin de la lecture TikTok ou au plan B</strong></li>`);
       } else if (payload.config?.dropboxConfigured) {
         items.push(`<li><span>Dropbox</span><strong>non lue</strong></li>`);
       } else {
@@ -1258,52 +1388,81 @@
       if (pending) {
         stillPending = true;
         archive.dialogPending = true;
+        archive.dialogLoading = true;
         archive.dialogBlocker = null;
+        archive.dialogRetryAvailable = false;
+        if (!archive.dialogWaitStartedAt) archive.dialogWaitStartedAt = Date.now();
+        const waitedMs = Date.now() - archive.dialogWaitStartedAt;
+        if (waitedMs >= ARCHIVE_DIALOG_MAX_WAIT_MS) {
+          stillPending = false;
+          failArchiveDialogWait(
+            `La lecture complète de la bibliothèque TikTok n'a pas abouti dans le délai maximal (3 min 30 ; ${Number(lib.pages) || 0} page(s) lue(s), ${Number(lib.images) || 0} image(s)).`
+          );
+          return;
+        }
         if (archiveDialogLoading) {
           archiveDialogLoading.hidden = false;
-          archiveDialogLoading.textContent =
-            "Lecture complète de la bibliothèque TikTok en cours (toutes les pages, cela peut prendre quelques minutes)… La confirmation s'activera dès que l'inventaire sera complet.";
+          const bits = [];
+          if (Number(lib.pages) > 0) bits.push(`${Number(lib.pages)} page(s) lue(s)`);
+          if (Number(lib.images) > 0) bits.push(`${Number(lib.images)} image(s) repérée(s)`);
+          bits.push(`${Math.round(waitedMs / 1000)} s écoulées`);
+          archiveDialogLoading.textContent = `Lecture complète de la bibliothèque TikTok en cours (${bits.join(", ")}) : la confirmation s'activera dès que l'inventaire sera complet, ou tu peux réessayer / utiliser le plan B en cas d'échec.`;
         }
         if (archiveDialogError) {
           archiveDialogError.hidden = true;
           archiveDialogError.textContent = "";
         }
+        updateArchiveDialogConfirm();
         scheduleArchiveDialogPoll();
         return;
       }
       archive.dialogPending = false;
+      archive.dialogLoading = false;
+      archive.dialogWaitStartedAt = 0;
       clearArchiveDialogPoll();
+      archive.dialogRetryAvailable = false;
+      archive.dialogBlocker = null;
+      archive.dialogFullError = null;
+      archive.dialogPlanB = false;
       if (payload.config?.tiktokConfigured && (payload.libraryError || lib.error)) {
-        archive.dialogBlocker = `Bibliothèque TikTok indisponible : ${payload.libraryError || lib.error}. Aucune suppression n'a été lancée. Réessaie quand TikTok répond.`;
+        const reason = payload.libraryError || lib.error;
+        archive.dialogFullError = lib.timedOut
+          ? `La lecture complète de la bibliothèque TikTok a dépassé le délai maximal (${Number(lib.pages) || 0} page(s) lue(s), ${Number(lib.images) || 0} image(s)).`
+          : `Lecture complète de la bibliothèque TikTok impossible : ${reason}.`;
+        archive.dialogRetryAvailable = true;
       } else if (payload.config?.dropboxConfigured && !dbx.available) {
         archive.dialogBlocker = `Lecture Dropbox impossible : ${dbx.error || "erreur inconnue"}. Aucune suppression n'a été lancée.`;
+        archive.dialogRetryAvailable = true;
       } else if ((Number(counts.media) || 0) === 0 && (Number(counts.dropboxEntries) || 0) === 0) {
         archive.dialogBlocker = "Rien à nettoyer : aucun média archivé restant et aucune entrée Dropbox à purger.";
       }
+      renderArchiveDialogErrorBox();
     } catch (err) {
       archive.dialogInventory = null;
       archive.dialogPending = false;
+      archive.dialogLoading = false;
+      archive.dialogWaitStartedAt = 0;
+      archive.dialogPlanB = false;
       clearArchiveDialogPoll();
-      archive.dialogBlocker = `Inventaire impossible : ${err.message}`;
+      const timedOut = err?.name === "AbortError" || /délai|timeout|abort/i.test(String(err?.message || ""));
+      archive.dialogFullError = timedOut
+        ? "TikTok n'a pas répondu à temps (délai maximal de l'inventaire dépassé). Tu peux réessayer."
+        : `Inventaire impossible : ${err?.message || "erreur inconnue"}. Tu peux réessayer.`;
+      archive.dialogRetryAvailable = true;
+      archive.dialogPlanBTargets = 0;
+      archive.dialogBlocker = null;
       if (archiveDialogList) archiveDialogList.innerHTML = "";
+      renderArchiveDialogErrorBox();
     } finally {
+      archive.dialogInFlight = false;
       if (!stillPending) {
         archive.dialogLoading = false;
         if (archiveDialogLoading) archiveDialogLoading.hidden = true;
-        if (archiveDialogError) {
-          if (archive.dialogBlocker) {
-            archiveDialogError.textContent = archive.dialogBlocker;
-            archiveDialogError.hidden = false;
-          } else {
-            archiveDialogError.hidden = true;
-            archiveDialogError.textContent = "";
-          }
-        }
-        updateArchiveDialogConfirm();
+        renderArchiveDialogErrorBox();
       } else {
         archive.dialogLoading = true;
-        updateArchiveDialogConfirm();
       }
+      updateArchiveDialogConfirm();
     }
   }
 
@@ -1312,14 +1471,20 @@
     clearArchiveDialogPoll();
     archive.dialogInventory = null;
     archive.dialogBlocker = null;
+    archive.dialogFullError = null;
+    archive.dialogRetryAvailable = false;
+    archive.dialogPlanB = false;
+    archive.dialogPlanBTargets = 0;
     archive.dialogPending = false;
     archive.dialogLoading = true;
+    archive.dialogWaitStartedAt = 0;
     if (archiveDialogLoading) {
       archiveDialogLoading.hidden = false;
       archiveDialogLoading.textContent = "Inventaire des archives, de TikTok et de Dropbox (/tk-cdn)…";
     }
     if (archiveDialogList) archiveDialogList.innerHTML = "";
     if (archiveDialogError) {
+      archiveDialogError.className = "callout error";
       archiveDialogError.hidden = true;
       archiveDialogError.textContent = "";
     }
@@ -1328,17 +1493,20 @@
       archiveDialogOk.disabled = true;
       archiveDialogOk.textContent = "Lancer le nettoyage";
     }
+    updateArchiveDialogConfirm();
     archiveDialog?.showModal();
     loadArchiveDialogInventory();
   }
 
   async function submitArchiveDialog() {
+    const fullReadBlocked = !archive.dialogPlanB && Boolean(archive.dialogFullError);
     if (
       archive.submitting ||
       archive.dialogLoading ||
       archive.dialogPending ||
       !archive.dialogInventory ||
-      archive.dialogBlocker
+      archive.dialogBlocker ||
+      fullReadBlocked
     ) {
       return;
     }
@@ -1346,10 +1514,12 @@
       updateArchiveDialogConfirm();
       return;
     }
+    const planB = archive.dialogPlanB;
     archive.submitting = true;
     updateArchiveButtons();
     updateArchiveDialogConfirm();
     if (archiveDialogError) {
+      archiveDialogError.className = "callout error";
       archiveDialogError.hidden = true;
       archiveDialogError.textContent = "";
     }
@@ -1363,7 +1533,10 @@
         {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ confirmation: archiveConfirmInput.value.trim() }),
+          body: JSON.stringify({
+            confirmation: archiveConfirmInput.value.trim(),
+            libraryMode: planB ? "snapshot" : "full",
+          }),
         },
         15_000
       );
@@ -1372,9 +1545,15 @@
       archive.dialogInventory = null;
       renderArchiveState();
       startArchivePolling();
-      toast("Nettoyage des archives lancé. Suivi de la progression dans Stockage.", "ok");
+      toast(
+        planB
+          ? "Nettoyage plan B (cibles confirmées) lancé. Suivi de la progression dans Stockage."
+          : "Nettoyage des archives lancé. Suivi de la progression dans Stockage.",
+        "ok"
+      );
     } catch (err) {
       if (archiveDialogError) {
+        archiveDialogError.className = "callout error";
         archiveDialogError.textContent = `Nettoyage impossible : ${err.message}`;
         archiveDialogError.hidden = false;
       }
@@ -1394,6 +1573,18 @@
   archiveDialogCancel?.addEventListener("click", () => {
     if (!archive.submitting) archiveDialog?.close();
   });
+  archiveDialogRetry?.addEventListener("click", () => {
+    if (archive.dialogInFlight || archive.dialogPending || archive.submitting) return;
+    archive.dialogRetryAvailable = false;
+    archive.dialogPlanBTargets = 0;
+    loadArchiveDialogInventory({ retry: true });
+  });
+  archiveDialogPlanB?.addEventListener("click", () => {
+    if (archive.submitting || archive.dialogPending || !(Number(archive.dialogPlanBTargets) > 0)) return;
+    archive.dialogPlanB = true;
+    renderArchiveDialogErrorBox();
+    updateArchiveDialogConfirm();
+  });
   archiveDialog?.addEventListener("click", (event) => {
     if (event.target === archiveDialog && !archive.submitting) archiveDialog.close();
   });
@@ -1403,6 +1594,14 @@
       archive.dialogInventory = null;
       archive.dialogLoading = false;
       archive.dialogPending = false;
+      archive.dialogPlanB = false;
+      archive.dialogFullError = null;
+      archive.dialogBlocker = null;
+      archive.dialogRetryAvailable = false;
+      archive.dialogPlanBTargets = 0;
+      archive.dialogWaitStartedAt = 0;
+      if (archiveDialogRetry) archiveDialogRetry.hidden = true;
+      if (archiveDialogPlanB) archiveDialogPlanB.hidden = true;
     }
   });
   archiveConfirmInput?.addEventListener("input", updateArchiveDialogConfirm);
