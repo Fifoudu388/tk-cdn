@@ -114,6 +114,7 @@ const ADMIN_USER = "Rafael";
 const ADMIN_PASS = "rafael-test-pass-123";
 const BOB_USER = "bob";
 const BOB_PASS = "bob-test-pass-123";
+const PUBLIC_STATUS_TEST_KEY = "public-status-test-key-0123456789abcdef";
 
 let pass = 0;
 let filmShareToken = "";
@@ -155,6 +156,8 @@ function makeServerEnv(dir, port, extra = {}) {
     ADMIN_USER,
     ADMIN_PASSWORD: ADMIN_PASS,
     SESSION_SECRET: "integration-test-secret-0123456789abcdef",
+    PUBLIC_STATUS_KEY: PUBLIC_STATUS_TEST_KEY,
+    PUBLIC_STATUS_RATE_LIMIT: "600",
     TIKTOK_ORG_ID: "org_test_integration",
     TIKTOK_COOKIE: "csrftoken=testcsrf; sessionid=test-session",
     TIKTOK_CSRF_TOKEN: "testcsrf",
@@ -1103,7 +1106,28 @@ try {
   );
 
   console.log("2a-ter. Liste publique de tous les médias");
-  const publicList = await anon.request("GET", "/api/public/status");
+  const publicListNoKey = await anon.request("GET", "/api/public/status");
+  const publicListBadKey = await anon.request("GET", "/api/public/status", {
+    headers: { "X-API-Key": "mauvaise-cle" },
+  });
+  check(
+    publicListNoKey.status === 401 &&
+      publicListBadKey.status === 401 &&
+      publicListNoKey.data?.ok === false &&
+      publicListBadKey.data?.ok === false,
+    "Liste publique /api/public/status : refusée sans clé ou avec mauvaise clé (401)"
+  );
+  const publicList = await anon.request("GET", "/api/public/status", {
+    headers: { "X-API-Key": PUBLIC_STATUS_TEST_KEY },
+  });
+  const publicListQuery = await anon.request(
+    "GET",
+    `/api/public/status?key=${encodeURIComponent(PUBLIC_STATUS_TEST_KEY)}`
+  );
+  check(
+    publicListQuery.status === 200 && publicListQuery.data?.ok === true,
+    "Liste publique /api/public/status : clé acceptée aussi par le paramètre ?key="
+  );
   const publicListMedia = Array.isArray(publicList.data?.media) ? publicList.data.media : [];
   const publicListItemA = publicListMedia.find(
     (item) => typeof item?.publicPlayerUrl === "string" && item.publicPlayerUrl.includes(`job=${idA}&`)
@@ -1119,8 +1143,11 @@ try {
       Boolean(publicListItemA) &&
       Boolean(publicListItemB) &&
       String(publicList.headers.get("cache-control") || "").includes("no-store") &&
-      String(publicList.headers.get("x-robots-tag") || "").includes("noindex"),
-    "Liste publique /api/public/status : tous les médias accessibles sans session, sans cache"
+      String(publicList.headers.get("x-robots-tag") || "").includes("noindex") &&
+      publicList.headers.get("ratelimit-limit") === "600" &&
+      /^\d+$/.test(String(publicList.headers.get("ratelimit-remaining") || "")) &&
+      /^\d+$/.test(String(publicList.headers.get("ratelimit-reset") || "")),
+    "Liste publique /api/public/status : bonne clé, sans session, sans cache, en-têtes de limite présents"
   );
   check(
     publicListMedia.every((item) => {
@@ -1278,24 +1305,28 @@ try {
   const corsStatusList = await anon.request(
     "GET",
     "/api/public/status",
-    withOrigin(VISIONARY_ORIGIN)
+    withOrigin(VISIONARY_ORIGIN, { "X-API-Key": PUBLIC_STATUS_TEST_KEY })
   );
   check(
     corsStatusList.status === 200 &&
       corsStatusList.headers.get("access-control-allow-origin") === VISIONARY_ORIGIN &&
       Array.isArray(corsStatusList.data?.media) &&
       corsStatusList.data.media.length >= 2,
-    "CORS : liste publique de statut autorisée pour Visionary"
+    "CORS : liste publique de statut autorisée pour Visionary avec la clé API"
   );
   const preflightStatusList = await anon.request(
     "OPTIONS",
     "/api/public/status",
-    withOrigin(VISIONARY_ORIGIN, { "Access-Control-Request-Method": "GET" })
+    withOrigin(VISIONARY_ORIGIN, {
+      "Access-Control-Request-Method": "GET",
+      "Access-Control-Request-Headers": "X-API-Key",
+    })
   );
   check(
     preflightStatusList.status === 204 &&
-      preflightStatusList.headers.get("access-control-allow-origin") === VISIONARY_ORIGIN,
-    "CORS : préflight OPTIONS de la liste publique de statut accepté sans session (204)"
+      preflightStatusList.headers.get("access-control-allow-origin") === VISIONARY_ORIGIN &&
+      /x-api-key/i.test(String(preflightStatusList.headers.get("access-control-allow-headers") || "")),
+    "CORS : préflight OPTIONS de la liste publique accepte X-API-Key sans session (204)"
   );
   const corsPlaylist = await anon.request("GET", playlistUrlA, withOrigin(VISIONARY_ORIGIN));
   check(
@@ -2731,7 +2762,9 @@ try {
     ),
     "Média supprimé : lien public refusé (403/404)"
   );
-  const listAfterDeleteA = await anon3.request("GET", "/api/public/status");
+  const listAfterDeleteA = await anon3.request("GET", "/api/public/status", {
+    headers: { "X-API-Key": PUBLIC_STATUS_TEST_KEY },
+  });
   const listAfterDeleteIds = JSON.stringify(listAfterDeleteA.data?.media || []);
   check(
     listAfterDeleteA.status === 200 &&
@@ -7467,7 +7500,9 @@ try {
       hugeStatus.data?.message === null,
     "Statut public d'un job en file : état « queued », étape lisible, 0 % et temps en attente d'estimation"
   );
-  const hugeList = await anon5.request("GET", "/api/public/status");
+  const hugeList = await anon5.request("GET", "/api/public/status", {
+    headers: { "X-API-Key": PUBLIC_STATUS_TEST_KEY },
+  });
   const hugeListMedia = Array.isArray(hugeList.data?.media) ? hugeList.data.media : [];
   const hugeListItem = hugeListMedia.find(
     (item) => typeof item.publicPlayerUrl === "string" && item.publicPlayerUrl.includes(`job=${hugeId}&`)
@@ -15198,6 +15233,66 @@ process.exit(0);`,
     } finally {
       await stopServer(server31);
       await mockCall("/__mock/reset", { method: "POST", json: {} }).catch(() => {});
+    }
+  }
+
+  console.log("7z5. Liste publique : clé API obligatoire, refus par défaut et limite par IP");
+  {
+    const DIR33 = path.join(FULL_DIR, "run33");
+    fs.rmSync(DIR33, { recursive: true, force: true });
+    fs.mkdirSync(DIR33, { recursive: true });
+    let server33 = null;
+    let server34 = null;
+    try {
+      const KEY33 = "cle-limite-test-0123456789abcdef";
+      server33 = await startServer(DIR33, 3338, {
+        PUBLIC_STATUS_KEY: KEY33,
+        PUBLIC_STATUS_RATE_LIMIT: "3",
+      });
+      const client33 = makeClient(server33.base, "192.0.2.150");
+      const noKey = await client33.request("GET", "/api/public/status");
+      const badKey = await client33.request("GET", "/api/public/status", {
+        headers: { "X-API-Key": "mauvaise-cle" },
+      });
+      const goodKey = await client33.request("GET", "/api/public/status", {
+        headers: { "X-API-Key": KEY33 },
+      });
+      const overLimit = await client33.request("GET", "/api/public/status", {
+        headers: { "X-API-Key": KEY33 },
+      });
+      check(
+        noKey.status === 401 &&
+          badKey.status === 401 &&
+          goodKey.status === 200 &&
+          overLimit.status === 429 &&
+          overLimit.data?.ok === false &&
+          noKey.headers.get("ratelimit-limit") === "3" &&
+          noKey.headers.get("ratelimit-remaining") === "2" &&
+          badKey.headers.get("ratelimit-remaining") === "1" &&
+          goodKey.headers.get("ratelimit-remaining") === "0" &&
+          /^\d+$/.test(String(overLimit.headers.get("retry-after") || "")) &&
+          /^\d+$/.test(String(overLimit.headers.get("ratelimit-reset") || "")),
+        "Liste publique : clé absente/mauvaise (401) comptées dans la limite, bonne clé OK, 4e appel 429 avec Retry-After et en-têtes RateLimit"
+      );
+      const otherClient33 = makeClient(server33.base, "192.0.2.151");
+      const otherIp = await otherClient33.request("GET", "/api/public/status", {
+        headers: { "X-API-Key": KEY33 },
+      });
+      check(otherIp.status === 200, "Liste publique : la limite est par adresse IP, une autre IP reste autorisée");
+      await stopServer(server33);
+      server33 = null;
+      server34 = await startServer(DIR33, 3339, { PUBLIC_STATUS_KEY: "" });
+      const client34 = makeClient(server34.base, "192.0.2.152");
+      const withoutVar = await client34.request("GET", "/api/public/status", {
+        headers: { "X-API-Key": KEY33 },
+      });
+      check(
+        withoutVar.status === 401,
+        "PUBLIC_STATUS_KEY non définie : la liste publique est refusée par défaut (401)"
+      );
+    } finally {
+      await stopServer(server33);
+      await stopServer(server34);
     }
   }
 

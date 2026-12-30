@@ -1,5 +1,13 @@
 # Journal des modifications
 
+## Protection de la liste publique des médias par clé API et limite par IP
+
+- **Clé secrète** (`server.js`, `lib/config.js`) : `GET /api/public/status` exige `PUBLIC_STATUS_KEY`, transmise par l'en-tête `X-API-Key` (ou `?key=`), avec comparaison SHA-256 en temps constant. Sans clé valide, ou si `PUBLIC_STATUS_KEY` n'est pas défini, la route répond `401`. La route par média `GET /api/public/status/<id>?t=<jeton>`, le player public, les contenus, l'admin et les workers ne changent pas.
+- **Limite par IP** (`server.js`) : 60 appels par minute par défaut (`PUBLIC_STATUS_RATE_LIMIT`, 1 à 10 000), en-têtes `RateLimit-Limit`, `RateLimit-Policy`, `RateLimit-Remaining`, `RateLimit-Reset`, réponse `429` avec `Retry-After`. Les requêtes sans clé valide comptent aussi pour freiner le bruteforce.
+- **CORS et page publique** (`server.js`, `public/status.html`) : `X-API-Key` est autorisé en CORS et les en-têtes de limite sont exposés ; la page `/status.html` sans paramètre arrête ses requêtes sur 401/403 et affiche un message clair, et respecte `Retry-After` sur 429.
+- **Documentation** (`.env.example`, `README.md`) : variables, en-tête recommandé, compromis d'un appel navigateur direct depuis Visionary et recommandation d'un appel côté serveur Visionary.
+- **Tests** (`tests/full/test-full.mjs`) : clé absente, mauvaise clé, bonne clé, variable non définie qui refuse tout, dépassement de limite avec en-têtes 429 et comptage des requêtes invalides.
+
 ## Audit de sécurité : SSRF, sessions, secrets workers, bundles ad-site et CSRF
 
 - **SSRF et DNS rebinding** (`lib/remote-media.js`) : le nom de domaine est résolu une seule fois, les adresses privées/locales sont refusées, puis la connexion HTTP(S) est épinglée sur l'IP validée (lookup contrôlé) au lieu de relancer une résolution DNS entre le contrôle et la requête. Les redirections restent contrôlées et épinglées à chaque saut.

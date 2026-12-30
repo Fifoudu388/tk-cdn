@@ -754,9 +754,9 @@ const CORS_PUBLIC_PLAYER_PATHS = new Set([
 const CORS_ORIGINS = new Set(config.corsOrigins);
 const CORS_ALLOWED_METHODS = "GET, OPTIONS";
 const CORS_ALLOWED_HEADERS =
-  "Accept, Cache-Control, Content-Type, If-Modified-Since, If-None-Match, Pragma, Range";
+  "Accept, Cache-Control, Content-Type, If-Modified-Since, If-None-Match, Pragma, Range, X-API-Key";
 const CORS_EXPOSED_HEADERS =
-  "Accept-Ranges, Cache-Control, Content-Length, Content-Range, Content-Type, Pragma";
+  "Accept-Ranges, Cache-Control, Content-Length, Content-Range, Content-Type, Pragma, RateLimit-Limit, RateLimit-Policy, RateLimit-Remaining, RateLimit-Reset, Retry-After";
 
 function isPublicPlayerCorsPath(pathname) {
   return (
@@ -1019,14 +1019,65 @@ function sendPublicJsonError(res, status, message) {
   res.json({ ok: false, error: message });
 }
 
-// Liste publique assainie de tous les médias (page /status.html sans paramètre
-// et API pour Visionary). Sans session ; chaque média n'expose que ses huit
-// champs publics et ses deux URL publiques (player et suivi). Les médias en
-// corbeille ou supprimés sont absents.
+// Liste publique assainie de tous les médias (API pour Visionary). Protégée
+// par une clé secrète (en-tête X-API-Key ou paramètre ?key=) et limitée par
+// adresse IP ; sans PUBLIC_STATUS_KEY configurée, la route refuse tout (401).
+// Chaque média n'expose que ses huit champs publics et ses deux URL publiques
+// (player et suivi). Les médias en corbeille ou supprimés sont absents.
+const publicStatusRate = new Map(); // IP -> { count, resetAt }
+const PUBLIC_STATUS_WINDOW_MS = 60_000;
+
+function publicStatusKeyMatches(supplied, expected) {
+  const left = crypto.createHash("sha256").update(String(supplied || "")).digest();
+  const right = crypto.createHash("sha256").update(String(expected || "")).digest();
+  return Boolean(expected) && crypto.timingSafeEqual(left, right);
+}
+
+function applyPublicStatusRateLimit(req, res, now = Date.now()) {
+  const ip = clientIpFromRequest(req) || "inconnu";
+  let entry = publicStatusRate.get(ip);
+  if (!entry || entry.resetAt <= now) {
+    entry = { count: 0, resetAt: now + PUBLIC_STATUS_WINDOW_MS };
+    publicStatusRate.set(ip, entry);
+  }
+  entry.count += 1;
+  const limit = config.publicStatus.rateLimit;
+  const resetSeconds = Math.max(1, Math.ceil((entry.resetAt - now) / 1000));
+  res.setHeader("RateLimit-Limit", String(limit));
+  res.setHeader("RateLimit-Policy", `${limit};w=60`);
+  res.setHeader("RateLimit-Remaining", String(Math.max(0, limit - entry.count)));
+  res.setHeader("RateLimit-Reset", String(resetSeconds));
+  if (entry.count > limit) {
+    res.setHeader("Retry-After", String(resetSeconds));
+  }
+  if (publicStatusRate.size > 5000) {
+    for (const [key, value] of publicStatusRate) {
+      if (value.resetAt <= now) publicStatusRate.delete(key);
+    }
+    while (publicStatusRate.size > 10_000) {
+      publicStatusRate.delete(publicStatusRate.keys().next().value);
+    }
+  }
+  return entry.count <= limit;
+}
+
 app.get("/api/public/status", (req, res) => {
   res.setHeader("Cache-Control", "no-store, max-age=0");
   res.setHeader("Pragma", "no-cache");
   res.setHeader("X-Robots-Tag", "noindex, nofollow");
+  // Chaque appel compte, même sans clé valide (freine le bruteforce).
+  if (!applyPublicStatusRateLimit(req, res)) {
+    return sendPublicJsonError(res, 429, "Trop de requêtes sur la liste des médias. Réessaie plus tard.");
+  }
+  const expectedKey = config.publicStatus.key;
+  const headerKey = Array.isArray(req.headers["x-api-key"])
+    ? req.headers["x-api-key"][0]
+    : req.headers["x-api-key"];
+  const queryKey = typeof req.query.key === "string" ? req.query.key : "";
+  const suppliedKey = String(headerKey || queryKey || "").trim();
+  if (!expectedKey || suppliedKey.length > 512 || !publicStatusKeyMatches(suppliedKey, expectedKey)) {
+    return sendPublicJsonError(res, 401, "Clé API requise pour consulter la liste des médias.");
+  }
   try {
     const jobs = listJobs().filter((job) => {
       if (!job?.id) return false;
@@ -5519,6 +5570,15 @@ httpServer.listen(config.port, config.host, () => {
       ? `CORS du player public autorisé pour : ${config.corsOrigins.join(", ")}`
       : "CORS du player public : aucune origine autorisée (CORS_ORIGINS vide ou invalide)."
   );
+  if (!config.publicStatus.key) {
+    console.warn(
+      "PUBLIC_STATUS_KEY non défini : /api/public/status est refusée par défaut (401). Définis une clé pour autoriser la liste."
+    );
+  } else {
+    console.log(
+      `Liste publique /api/public/status : clé API requise, limite ${config.publicStatus.rateLimit} requêtes par minute et par IP.`
+    );
+  }
   try {
     const pkg = workerPackageInfo({ root: config.root });
     console.log(

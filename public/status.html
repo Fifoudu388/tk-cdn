@@ -297,6 +297,20 @@
             scheduleList(Math.min(LIST_ERROR_MAX_MS, LIST_ACTIVE_POLL_MS * (failures + 1)));
             return;
           }
+          if (response.status === 401 || response.status === 403) {
+            titleEl.textContent = "Liste des médias privée";
+            leadEl.textContent = "La liste complète nécessite une clé API. Ouvre un lien de suivi individuel pour consulter un média.";
+            listCountEl.textContent = "";
+            listEmptyEl.hidden = true;
+            return;
+          }
+          if (response.status === 429) {
+            const retryAfter = Number(response.headers.get("Retry-After"));
+            const delay = Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter * 1000 : LIST_ERROR_MAX_MS;
+            leadEl.textContent = "Trop de requêtes sur la liste, nouvel essai automatique…";
+            scheduleList(Math.min(60_000, Math.max(LIST_ACTIVE_POLL_MS, delay)));
+            return;
+          }
           if (!response.ok) {
             failures += 1;
             scheduleList(Math.min(LIST_ERROR_MAX_MS, LIST_ACTIVE_POLL_MS * (failures + 1)));
