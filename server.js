@@ -111,6 +111,11 @@ import {
   PUBLIC_ERROR_MESSAGE,
 } from "./lib/public-status.js";
 import { buildStorageReport, cleanupStorage } from "./lib/storage.js";
+import {
+  buildLegacyCleanupInventory,
+  getLegacyCleanupState,
+  startLegacyCleanup,
+} from "./lib/legacy-cleanup.js";
 import { installConsoleCapture, queryServerLogs } from "./lib/server-log.js";
 import { sendTelegramTest } from "./lib/telegram.js";
 import {
@@ -3357,6 +3362,58 @@ app.post("/api/storage/cleanup", express.json(), async (req, res) => {
   } catch (err) {
     console.error("[storage cleanup]", err.message);
     res.status(500).json({ error: "Nettoyage du stockage impossible." });
+  }
+});
+
+// ---------- Nettoyage des anciens médias (bascule ad-site, admin) ----------
+
+// Inventaire avant confirmation : médias anciens tk-cdn, images de la
+// bibliothèque classique et images correspondantes de la Creative Library
+// TikTok Ads. `?remote=0` évite l'appel lent à Ads Manager (compteurs locaux).
+app.get("/api/legacy-cleanup/inventory", async (req, res) => {
+  res.setHeader("Cache-Control", "no-store");
+  if (!isAdminUser(req.user)) {
+    return res.status(403).json({ error: "Le nettoyage des anciens médias est réservé à l'administrateur." });
+  }
+  try {
+    const includeCreative = String(req.query.remote || "") !== "0";
+    res.json(await buildLegacyCleanupInventory({ includeCreative }));
+  } catch (err) {
+    console.error("[legacy-cleanup]", err.message);
+    res.status(500).json({ error: "Impossible de préparer l'inventaire du nettoyage." });
+  }
+});
+
+app.get("/api/legacy-cleanup/state", (req, res) => {
+  res.setHeader("Cache-Control", "no-store");
+  if (!isAdminUser(req.user)) {
+    return res.status(403).json({ error: "Le nettoyage des anciens médias est réservé à l'administrateur." });
+  }
+  res.json({ ok: true, state: getLegacyCleanupState() });
+});
+
+// Démarre le nettoyage après double confirmation : le client doit envoyer le
+// mode (full ou library) et le mot exact SUPPRIMER. Une seule exécution à la fois.
+app.post("/api/legacy-cleanup/start", express.json({ limit: "16kb" }), async (req, res) => {
+  res.setHeader("Cache-Control", "no-store");
+  if (!isAdminUser(req.user)) {
+    return res.status(403).json({ error: "Le nettoyage des anciens médias est réservé à l'administrateur." });
+  }
+  const mode = req.body?.mode;
+  const confirmation = typeof req.body?.confirmation === "string" ? req.body.confirmation.trim() : "";
+  if (confirmation !== "SUPPRIMER") {
+    return res.status(400).json({
+      error: "Confirmation incorrecte : tape SUPPRIMER en majuscules pour lancer le nettoyage.",
+    });
+  }
+  try {
+    const state = await startLegacyCleanup({
+      mode,
+      hooks: { rememberDeleted },
+    });
+    res.status(202).json({ ok: true, state });
+  } catch (err) {
+    res.status(err.statusCode || 500).json({ error: err.message || "Nettoyage impossible." });
   }
 });
 

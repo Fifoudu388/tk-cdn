@@ -6086,6 +6086,188 @@ body.is-waiting.player-page video {
   }
 }
 
+/* Nettoyage des anciens médias (bascule ad-site) */
+
+.legacy-cleanup-card {
+  padding: 1.1rem 1.15rem;
+  margin-bottom: 1.25rem;
+}
+
+.legacy-cleanup-card .card-head {
+  align-items: flex-start;
+  gap: 0.75rem;
+  margin-bottom: 0.85rem;
+}
+
+.legacy-cleanup-card .card-head .muted {
+  margin: 0.25rem 0 0;
+  font-size: 0.84rem;
+  line-height: 1.5;
+  max-width: 78ch;
+}
+
+.legacy-cleanup-summary {
+  margin-bottom: 0.85rem;
+}
+
+.legacy-cleanup-stats {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(130px, 1fr));
+  gap: 0.55rem;
+}
+
+.legacy-cleanup-stats .stat {
+  padding: 0.6rem 0.7rem;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: rgba(255, 255, 255, 0.035);
+  min-width: 0;
+}
+
+.legacy-cleanup-stats .stat-label {
+  display: block;
+  font-size: 0.68rem;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--muted);
+  line-height: 1.35;
+}
+
+.legacy-cleanup-stats .stat-value {
+  display: block;
+  margin-top: 0.2rem;
+  font-family: var(--font-display);
+  font-weight: 600;
+  font-size: 0.95rem;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.legacy-cleanup-card .callout {
+  margin: 0 0 0.8rem;
+  font-size: 0.82rem;
+  line-height: 1.45;
+}
+
+.legacy-cleanup-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  margin-bottom: 0.85rem;
+}
+
+.legacy-cleanup-progress {
+  padding: 0.75rem 0.85rem;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: rgba(255, 255, 255, 0.025);
+  margin-bottom: 0.85rem;
+}
+
+.legacy-cleanup-bar {
+  height: 7px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.08);
+  overflow: hidden;
+  margin-bottom: 0.5rem;
+}
+
+.legacy-cleanup-bar span {
+  display: block;
+  height: 100%;
+  width: 0;
+  border-radius: inherit;
+  background: linear-gradient(90deg, var(--accent), #7fe6d0);
+  transition: width 0.25s ease;
+}
+
+.legacy-cleanup-progress .muted {
+  margin: 0;
+  font-size: 0.82rem;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.legacy-cleanup-progress .callout {
+  margin: 0.55rem 0 0;
+}
+
+.legacy-cleanup-log-wrap h3 {
+  margin: 0 0 0.35rem;
+  font-size: 0.82rem;
+  font-weight: 600;
+  color: var(--muted);
+}
+
+.legacy-cleanup-log-wrap > .muted {
+  margin: 0;
+  font-size: 0.8rem;
+}
+
+.legacy-cleanup-log {
+  list-style: none;
+  margin: 0;
+  padding: 0.55rem 0.65rem;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: rgba(0, 0, 0, 0.18);
+  max-height: 220px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  font-size: 0.78rem;
+  line-height: 1.4;
+}
+
+.legacy-cleanup-log li {
+  display: flex;
+  gap: 0.45rem;
+  align-items: baseline;
+  overflow-wrap: anywhere;
+}
+
+.legacy-cleanup-log time {
+  flex: 0 0 auto;
+  color: var(--faint);
+  font-variant-numeric: tabular-nums;
+}
+
+.legacy-cleanup-log li.is-warn {
+  color: #ffd39a;
+}
+
+.legacy-cleanup-log li.is-error {
+  color: #ff9a9a;
+}
+
+.legacy-cleanup-loading {
+  font-size: 0.84rem;
+}
+
+.legacy-cleanup-dialog .rename-field strong {
+  color: var(--text);
+}
+
+.legacy-cleanup-dialog .confirm-list {
+  max-height: 220px;
+  overflow-y: auto;
+}
+
+@media (max-width: 640px) {
+  .legacy-cleanup-card .card-head {
+    flex-direction: column;
+  }
+
+  .legacy-cleanup-actions {
+    flex-direction: column;
+  }
+
+  .legacy-cleanup-actions .btn {
+    width: 100%;
+  }
+}
+
 /* ---------- Onglet Journaux ---------- */
 .logs-toolbar {
   display: flex;

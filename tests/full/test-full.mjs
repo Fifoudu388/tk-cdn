@@ -14293,6 +14293,431 @@ process.exit(0);`,
     }
   }
 
+  console.log("7z2. Nettoyage des anciens médias (tk-cdn + Creative Library TikTok Ads)");
+  {
+    await mockCall("/__mock/reset", { method: "POST", json: {} });
+    const DIR30 = path.join(FULL_DIR, "run30");
+    fs.rmSync(DIR30, { recursive: true, force: true });
+    fs.mkdirSync(DIR30, { recursive: true });
+    createUserInDir(DIR30, BOB_USER, BOB_PASS);
+    const legacyA = crypto.randomUUID();
+    const legacyB = crypto.randomUUID();
+    const activeC = crypto.randomUUID();
+    const adsiteD = crypto.randomUUID();
+    const now30 = Date.now();
+    const writeJob30 = (id, extra) => {
+      const dir = path.join(DIR30, "outputs", id);
+      fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+      fs.writeFileSync(
+        path.join(dir, "job.json"),
+        JSON.stringify({ id, name: id, owner: "Rafael", token: `tok-${id}`, createdAt: now30, ...extra }),
+        { mode: 0o600 }
+      );
+      fs.writeFileSync(path.join(dir, "master.m3u8"), "#EXTM3U\n", { mode: 0o600 });
+    };
+    writeJob30(legacyA, {
+      name: "Ancien film A",
+      status: "done",
+      stage: "done",
+      finishedAt: now30,
+      segmentsTotal: 3,
+      segmentsUploaded: 3,
+      segments: [
+        { segment: "seg_00000.ts", name: `${legacyA}-seg_00000`, webUri: "legacyA_uri0", fileId: "7001" },
+        { segment: "seg_00001.ts", name: `${legacyA}-seg_00001`, webUri: "legacyA_uri1", fileId: "7002" },
+        { segment: "seg_00002.ts", name: `${legacyA}-seg_00002`, webUri: "legacyA_uri2", fileId: "7003" },
+      ],
+    });
+    writeJob30(legacyB, {
+      name: "Ancien film B",
+      status: "done",
+      stage: "done",
+      finishedAt: now30,
+      segmentsTotal: 1,
+      segmentsUploaded: 1,
+      segments: [
+        { segment: "seg_00000.ts", name: `${legacyB}-seg_00000`, webUri: "legacyB_uri0", fileId: "7005" },
+      ],
+    });
+    const activeJobSpec30 = {
+      name: "Conversion en cours C",
+      queue: "distributed",
+      status: "converting",
+      stage: "uploading",
+      workerId: "worker-test",
+      leaseExpiresAt: now30 + 3600_000,
+      segmentsTotal: 1,
+      segmentsUploaded: 1,
+      segments: [
+        { segment: "seg_00000.ts", name: `${activeC}-seg_00000`, webUri: "activeC_uri0", fileId: "7006" },
+      ],
+    };
+    writeJob30(adsiteD, {
+      name: "Film ad-site D",
+      status: "done",
+      stage: "done",
+      finishedAt: now30,
+      storage: "adsite",
+      segmentsTotal: 1,
+      segmentsUploaded: 1,
+      segments: [
+        { segment: "seg_00000.ts", storage: "adsite", bundle: "bundle_00000", offset: 0, length: 123 },
+      ],
+      bundles: [
+        {
+          id: "bundle_00000",
+          name: `${adsiteD}-bundle_00000.image`,
+          url: "https://mockcdn.tiktok.test/ad-site-i18n-sg/adsiteD_bundle~tplv-d5opwmad15-ttam-origin.image?lk3s=6d71dd51&x-expires=1893456000&x-signature=abc",
+          expiresAt: now30 + 300 * 86_400_000,
+          bytes: 123,
+          segments: [{ segment: "seg_00000.ts", offset: 0, length: 123 }],
+        },
+      ],
+    });
+    const mediaPath30 = path.join(DIR30, "data", "media.json");
+    fs.mkdirSync(path.dirname(mediaPath30), { recursive: true });
+    const mediaItem30 = (cover) => ({
+      folderId: null,
+      description: "",
+      trashedAt: null,
+      createdAt: now30,
+      updatedAt: now30,
+      cover,
+    });
+    fs.writeFileSync(
+      mediaPath30,
+      JSON.stringify({
+        version: 1,
+        users: {
+          Rafael: {
+            seeded: true,
+            folders: [],
+            items: {
+              [legacyA]: mediaItem30({ imageName: `${legacyA}-cover-abcd`, webUri: "legacyA_cover_uri", fileId: "7004", source: "upload", updatedAt: now30 }),
+              [legacyB]: mediaItem30(null),
+              [activeC]: mediaItem30({ imageName: `${activeC}-cover-beef`, webUri: "activeC_cover", fileId: "7007", source: "upload", updatedAt: now30 }),
+              [adsiteD]: mediaItem30({ imageName: `${adsiteD}-cover-cafe`, webUri: "adsiteD_cover", fileId: "7008", source: "upload", updatedAt: now30 }),
+            },
+          },
+        },
+      })
+    );
+    await mockCall("/__mock/seed-images", {
+      method: "POST",
+      json: {
+        images: [
+          { webUri: "legacyA_uri0", fileId: "7001", name: `${legacyA}-seg_00000` },
+          { webUri: "legacyA_uri1", fileId: "7002", name: `${legacyA}-seg_00001` },
+          { webUri: "legacyA_uri2", fileId: "7003", name: `${legacyA}-seg_00002` },
+          { webUri: "legacyA_cover_uri", fileId: "7004", name: `${legacyA}-cover-abcd` },
+          { webUri: "legacyB_uri0", fileId: "7005", name: `${legacyB}-seg_00000` },
+          { webUri: "activeC_uri0", fileId: "7006", name: `${activeC}-seg_00000` },
+          { webUri: "activeC_cover", fileId: "7007", name: `${activeC}-cover-beef` },
+          { webUri: "adsiteD_cover", fileId: "7008", name: `${adsiteD}-cover-cafe` },
+          { webUri: "orphan_classic", fileId: "7009", name: "autre-image" },
+        ],
+      },
+    });
+    await mockCall("/__mock/seed-creative", {
+      method: "POST",
+      json: {
+        images: [
+          { id: "cl_a0", name: `${legacyA}-seg_00000`, webUri: "legacyA_uri0" },
+          { id: "cl_a1", name: `${legacyA}-seg_00001.png`, webUri: "other_uri_a1" },
+          { id: "cl_a2", name: "renamed-image", webUri: "legacyA_uri2~tplv-d5opwmad15-ttam-origin.image" },
+          { id: "cl_acover", name: `${legacyA}-cover-abcd`, webUri: "legacyA_cover_uri" },
+          { id: "cl_b0", name: `${legacyB}-seg_00000`, webUri: "legacyB_uri0" },
+          { id: "cl_adsite_bundle", name: `${adsiteD}-bundle_00000.image`, webUri: "ad-site-i18n-sg/adsiteD_bundle" },
+          { id: "cl_adsite_cover", name: `${adsiteD}-cover-cafe`, webUri: "adsiteD_cover" },
+          { id: "cl_active", name: `${activeC}-seg_00000`, webUri: "activeC_uri0" },
+          { id: "cl_other", name: "autre-image-creative", webUri: "other_creative_uri" },
+        ],
+      },
+    });
+    const cleanupEnv30 = {
+      TIKTOK_ADSITE_UPLOAD_URL:
+        "https://ads.tiktok.com/mi/api/v2/i18n/material/image/upload/?aadvid=7721009989862866996&is_compressed=0",
+      TIKTOK_ADSITE_COOKIE: "sessionid_ads=adsite-session; sid_tt_ads=adsite-sid; csrftoken=adsitecsrf",
+      TIKTOK_ADSITE_ADVERTISER_ID: "7721009989862866996",
+      TIKTOK_ADSITE_CDN_HOSTS: "mockcdn.tiktok.test",
+      TIKTOK_ADSITE_LIST_PAGE_SIZE: "2",
+      TIKTOK_ADSITE_LIST_DELAY_MS: "0",
+      TIKTOK_ADSITE_DELETE_DELAY_MS: "0",
+      TIKTOK_ADSITE_DELETE_BATCH_SIZE: "3",
+      TIKTOK_ADSITE_RETRY_DELAYS_MS: "0,0",
+    };
+    let server30 = null;
+    try {
+      server30 = await startServer(DIR30, 3335, cleanupEnv30);
+      // Conversion en cours : créée après le démarrage pour que le gestionnaire
+      // des workers ne la marque pas « interrompue par le redémarrage ».
+      writeJob30(activeC, activeJobSpec30);
+      const admin30 = makeClient(server30.base);
+      const anon30 = makeClient(server30.base);
+      const bob30 = makeClient(server30.base);
+      eq((await admin30.login(ADMIN_USER, ADMIN_PASS)).status, 200, "Connexion admin pour le nettoyage des anciens médias");
+      eq((await bob30.login(BOB_USER, BOB_PASS)).status, 200, "Connexion du compte non-admin pour le nettoyage");
+      eq((await anon30.request("GET", "/api/legacy-cleanup/inventory?remote=0")).status, 401, "GET /api/legacy-cleanup/inventory sans session refusé (401)");
+      eq((await bob30.request("GET", "/api/legacy-cleanup/inventory?remote=0")).status, 403, "GET /api/legacy-cleanup/inventory refusé à un non-admin (403)");
+      eq((await bob30.request("GET", "/api/legacy-cleanup/state")).status, 403, "GET /api/legacy-cleanup/state refusé à un non-admin (403)");
+      eq((await bob30.request("POST", "/api/legacy-cleanup/start", { json: { mode: "full", confirmation: "SUPPRIMER" } })).status, 403, "POST /api/legacy-cleanup/start refusé à un non-admin (403)");
+
+      const invLocal30 = await admin30.request("GET", "/api/legacy-cleanup/inventory?remote=0");
+      const local30 = invLocal30.data || {};
+      check(
+        invLocal30.status === 200 &&
+          local30.legacy?.mediaCount === 2 &&
+          local30.counts?.segments === 4 &&
+          local30.counts?.images === 5 &&
+          local30.counts?.activeMedia === 1 &&
+          local30.counts?.adsiteMedia === 1 &&
+          local30.creativeLibrary?.pending === true &&
+          local30.config?.adsConfigured === true,
+        "Inventaire local : 2 anciens médias, 4 segments, 5 images (dont couverture), 1 contenu ad-site et 1 conversion en cours protégés"
+      );
+
+      await mockConfig({ adsListFail: true });
+      const invFail30 = await admin30.request("GET", "/api/legacy-cleanup/inventory");
+      check(
+        invFail30.status === 200 &&
+          invFail30.data?.creativeLibrary?.available === false &&
+          /indisponible/i.test(invFail30.data?.creativeLibrary?.error || "") &&
+          invFail30.data?.counts?.media === 2,
+        "Creative Library indisponible : l'inventaire local reste servi avec une erreur claire"
+      );
+
+      const pagesBefore30 = (await mockState()).hits.adsListPages.length;
+      await mockConfig({ adsListFail: false, adsListRateLimitOnce: true });
+      const inv30 = await admin30.request("GET", "/api/legacy-cleanup/inventory");
+      const data30 = inv30.data || {};
+      check(
+        inv30.status === 200 &&
+          data30.creativeLibrary?.available === true &&
+          data30.creativeLibrary.total === 9 &&
+          data30.creativeLibrary.protected === 3 &&
+          data30.creativeLibrary.legacyMatches === 5 &&
+          data30.creativeLibrary.wipeTargets === 6 &&
+          data30.creativeLibrary.pagesRead === 5,
+        "Inventaire Creative Library : 9 images, 3 protégées ad-site/en cours, 5 images anciennes correspondantes, 6 à vider"
+      );
+      const stateInv30 = await mockState();
+      const pages30 = stateInv30.hits.adsListPages.slice(pagesBefore30);
+      check(
+        pages30.join(",") === "1,1,2,3,4,5",
+        `Pagination lente Creative Library : pages ${pages30.join(", ")} (page 1 retentée après un code 10009 simulé)`
+      );
+      const reqPage1 = [...stateInv30.hits.adsListRequests].filter((r) => r.page === 1).pop() || {};
+      check(
+        reqPage1.pageSize === 2 &&
+          reqPage1.csrf === "adsitecsrf" &&
+          String(reqPage1.cookie || "").includes("adsite-session") &&
+          reqPage1.aadvid === "7721009989862866996" &&
+          reqPage1.reqSrc === "ad_creation" &&
+          reqPage1.origin === "https://ads.tiktok.com" &&
+          /creative-library\/own\/image/.test(reqPage1.referer || "") &&
+          /material_source_alias/.test(reqPage1.body || "") &&
+          /image_material_id/.test(reqPage1.body || ""),
+        "Requête Creative Library : session Ads, csrf, aadvid, referer et filtres d'images réels"
+      );
+
+      const bad30 = await admin30.request("POST", "/api/legacy-cleanup/start", {
+        json: { mode: "full", confirmation: "supprimer" },
+      });
+      const stateAfterBad30 = await mockState();
+      check(
+        bad30.status === 400 &&
+          stateAfterBad30.hits.adsDelete === 0 &&
+          stateAfterBad30.creativeImages.length === 9 &&
+          stateAfterBad30.images.length === 9,
+        "Double confirmation : sans SUPPRIMER exact, aucune suppression n'est lancée"
+      );
+
+      await mockConfig({ adsDeleteFailId: "cl_b0" });
+      const start30 = await admin30.request("POST", "/api/legacy-cleanup/start", {
+        json: { mode: "full", confirmation: "SUPPRIMER" },
+      });
+      check(
+        start30.status === 202 &&
+          start30.data?.state?.running === true &&
+          start30.data?.state?.mode === "full",
+        "Nettoyage complet lancé en arrière-plan (HTTP 202, état en cours)"
+      );
+      const final30 = await waitFor(
+        async () => {
+          const res = await admin30.request("GET", "/api/legacy-cleanup/state");
+          const st = res.data?.state;
+          return st && !st.running && st.result && st.mode === "full" ? st : null;
+        },
+        20_000,
+        "fin du nettoyage complet"
+      );
+      const result30 = final30.result || {};
+      check(
+        final30.phase === "done" &&
+          result30.mediaDeleted === 2 &&
+          result30.mediaFailed === 0 &&
+          result30.creativeDeleted === 4 &&
+          result30.creativeFailed === 1 &&
+          result30.creativeSkippedProtected === 3 &&
+          result30.classicDeleted === 5 &&
+          result30.classicFailed === 0 &&
+          result30.classicUnresolved === 0 &&
+          Array.isArray(result30.failures) &&
+          result30.failures.some((f) => f.id === "cl_b0"),
+        "Nettoyage complet : 2 médias tk-cdn, 5 images classiques, 4/5 images Creative Library supprimées (1 échec signalé), 3 protégées ignorées"
+      );
+      check(
+        final30.progress?.creativeDone === 4 &&
+          final30.progress?.creativeTotal === 5 &&
+          final30.progress?.classicDone === 5 &&
+          final30.progress?.classicTotal === 5 &&
+          final30.progress?.mediaDone === 2 &&
+          final30.progress?.mediaTotal === 2 &&
+          final30.progress?.creativeFailed === 1,
+        "Progression enregistrée : X images supprimées sur Y pour la Creative Library, la bibliothèque classique et les médias"
+      );
+      check(
+        Array.isArray(final30.log) &&
+          final30.log.length >= 6 &&
+          final30.log.some((line) => /Creative Library/.test(line.text || "")) &&
+          final30.log.some((line) => /Média/.test(line.text || "")) &&
+          final30.log.some((line) => /Nettoyage terminé/.test(line.text || "")),
+        "Journal clair du nettoyage : lots Creative Library, médias supprimés et résultat final"
+      );
+      const after30 = await mockState();
+      const remainingCreative30 = after30.creativeImages.map((image) => image.id).sort();
+      check(
+        remainingCreative30.join(",") === ["cl_active", "cl_adsite_bundle", "cl_adsite_cover", "cl_b0", "cl_other"].sort().join(","),
+        "Creative Library après nettoyage complet : images ad-site/en cours et non concernée conservées, seule l'image en échec reste"
+      );
+      const deleted30 = [...new Set(after30.hits.adsDeleteIds)];
+      check(
+        ["cl_a0", "cl_a1", "cl_a2", "cl_acover", "cl_b0"].every((id) => deleted30.includes(id)) &&
+          !deleted30.includes("cl_adsite_bundle") &&
+          !deleted30.includes("cl_adsite_cover") &&
+          !deleted30.includes("cl_active") &&
+          !deleted30.includes("cl_other") &&
+          after30.hits.adsDeleteRequests.every(
+            (r) =>
+              r.path === "/ads/api/v3/i18n/material/image/delete/" &&
+              r.csrf === "adsitecsrf" &&
+              String(r.cookie || "").includes("adsite-session") &&
+              r.aadvid === "7721009989862866996" &&
+              r.reqSrc === "ad_creation"
+          ),
+        "Suppression Creative Library : appel réel POST /api/v3/i18n/material/image/delete/ avec { ids }, session Ads et repli image par image"
+      );
+      const classicRemaining30 = after30.images.map((image) => String(image.fileId)).sort();
+      check(
+        classicRemaining30.join(",") === ["7006", "7007", "7008", "7009"].join(","),
+        "Bibliothèque TikTok classique : images des anciens médias supprimées, celles des contenus ad-site/en cours et isolée conservées"
+      );
+      check(
+        !fs.existsSync(path.join(DIR30, "outputs", legacyA)) &&
+          !fs.existsSync(path.join(DIR30, "outputs", legacyB)) &&
+          fs.existsSync(path.join(DIR30, "outputs", activeC, "job.json")) &&
+          fs.existsSync(path.join(DIR30, "outputs", adsiteD, "job.json")),
+        "tk-cdn : anciens contenus supprimés, contenu ad-site et conversion en cours conservés"
+      );
+      const adsiteAfter30 = JSON.parse(
+        fs.readFileSync(path.join(DIR30, "outputs", adsiteD, "job.json"), "utf8")
+      );
+      check(
+        adsiteAfter30.storage === "adsite" &&
+          Array.isArray(adsiteAfter30.bundles) &&
+          adsiteAfter30.bundles.length === 1 &&
+          adsiteAfter30.segments?.[0]?.bundle === "bundle_00000",
+        "Contenu ad-site intact : bundles et segments BYTERANGE non modifiés"
+      );
+      const mediaAfter30 = JSON.parse(fs.readFileSync(mediaPath30, "utf8"));
+      check(
+        !mediaAfter30.users?.Rafael?.items?.[legacyA] &&
+          !mediaAfter30.users?.Rafael?.items?.[legacyB] &&
+          Boolean(mediaAfter30.users?.Rafael?.items?.[activeC]) &&
+          Boolean(mediaAfter30.users?.Rafael?.items?.[adsiteD]),
+        "Fiches Médias : anciens contenus retirés, fiches ad-site et en cours conservées"
+      );
+      const saved30 = JSON.parse(fs.readFileSync(path.join(DIR30, "data", "legacy-cleanup.json"), "utf8"));
+      check(
+        saved30.running === false &&
+          saved30.result?.mediaDeleted === 2 &&
+          Array.isArray(saved30.log) &&
+          saved30.log.length > 0 &&
+          !JSON.stringify(saved30).includes("adsite-session") &&
+          !JSON.stringify(saved30).includes("adsitecsrf"),
+        "Journal du nettoyage enregistré sur disque, sans cookie ni jeton en clair"
+      );
+      const invAfterFull30 = await admin30.request("GET", "/api/legacy-cleanup/inventory?remote=0");
+      check(
+        invAfterFull30.status === 200 &&
+          invAfterFull30.data?.counts?.media === 0 &&
+          invAfterFull30.data?.counts?.activeMedia === 1 &&
+          invAfterFull30.data?.counts?.adsiteMedia === 1,
+        "Inventaire après nettoyage : plus d'ancien média à supprimer, protections ad-site/en cours toujours comptées"
+      );
+
+      // Option 2 : vider seulement la Creative Library (sans toucher à tk-cdn
+      // ni à la bibliothèque classique, images ad-site protégées ignorées).
+      await mockCall("/__mock/seed-creative", {
+        method: "POST",
+        json: { images: [{ id: "cl_new", name: "nouvelle-image", webUri: "new_uri" }] },
+      });
+      await mockConfig({ adsDeleteFailId: "" });
+      const beforeLib30 = await mockState();
+      const startLib30 = await admin30.request("POST", "/api/legacy-cleanup/start", {
+        json: { mode: "library", confirmation: "SUPPRIMER" },
+      });
+      check(
+        startLib30.status === 202 && startLib30.data?.state?.mode === "library",
+        "Vidage de la Creative Library seule lancé (mode library)"
+      );
+      const finalLib30 = await waitFor(
+        async () => {
+          const res = await admin30.request("GET", "/api/legacy-cleanup/state");
+          const st = res.data?.state;
+          return st && !st.running && st.result && st.mode === "library" ? st : null;
+        },
+        20_000,
+        "fin du vidage Creative Library"
+      );
+      const resultLib30 = finalLib30.result || {};
+      check(
+        finalLib30.phase === "done" &&
+          resultLib30.creativeDeleted === 3 &&
+          resultLib30.creativeFailed === 0 &&
+          resultLib30.mediaDeleted === 0 &&
+          resultLib30.classicDeleted === 0,
+        "Mode bibliothèque seule : 3 images Creative Library supprimées (dont l'image en échec), aucun média ni image classique touchés"
+      );
+      const afterLib30 = await mockState();
+      const remainingLib30 = afterLib30.creativeImages.map((image) => image.id).sort();
+      check(
+        remainingLib30.join(",") === ["cl_active", "cl_adsite_bundle", "cl_adsite_cover"].join(","),
+        "Vidage Creative Library : seules les images ad-site et de conversion en cours restent"
+      );
+      const deletedLib30 = [...new Set(afterLib30.hits.adsDeleteIds)];
+      check(
+        ["cl_other", "cl_b0", "cl_new"].every((id) => deletedLib30.includes(id)) &&
+          afterLib30.images.length === beforeLib30.images.length &&
+          fs.existsSync(path.join(DIR30, "outputs", activeC, "job.json")) &&
+          fs.existsSync(path.join(DIR30, "outputs", adsiteD, "job.json")),
+        "Mode bibliothèque seule : bibliothèque classique, contenus tk-cdn et bundles ad-site inchangés"
+      );
+      const logs30 = server30.logs.join("");
+      check(
+        !/Unhandled|ERR_UNHANDLED/i.test(logs30) &&
+          !logs30.includes("adsite-session") &&
+          !logs30.includes("adsitecsrf") &&
+          !logs30.includes("test-session"),
+        "Journaux serveur du nettoyage : aucune erreur non gérée, aucun cookie ni csrf en clair"
+      );
+    } finally {
+      await stopServer(server30);
+      await mockConfig({ adsListFail: false, adsListRateLimitOnce: false, adsDeleteFail: false, adsDeleteFailId: "" }).catch(() => {});
+      await mockCall("/__mock/reset", { method: "POST", json: {} }).catch(() => {});
+    }
+  }
+
   console.log("8. Vérification finale des journaux et du stockage local");
   const allLogs = [...mongooseLogs(mock.logs), ...serverLogs].join("\n");
   check(!allLogs.includes(ADMIN_PASS) && !allLogs.includes(BOB_PASS), "Aucun mot de passe en clair dans les journaux");

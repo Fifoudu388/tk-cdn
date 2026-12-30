@@ -18,6 +18,28 @@
   const cleanupCancel = $("storageCleanupCancel");
   const cleanupOk = $("storageCleanupOk");
 
+  const legacySummaryEl = $("legacyCleanupSummary");
+  const legacyMessageEl = $("legacyCleanupMessage");
+  const legacyRefreshBtn = $("legacyCleanupRefresh");
+  const legacyFullBtn = $("legacyCleanupFullBtn");
+  const legacyLibraryBtn = $("legacyCleanupLibraryBtn");
+  const legacyProgressEl = $("legacyCleanupProgress");
+  const legacyBarEl = $("legacyCleanupBar");
+  const legacyProgressTextEl = $("legacyCleanupProgressText");
+  const legacyFailuresEl = $("legacyCleanupFailures");
+  const legacyLogEl = $("legacyCleanupLog");
+  const legacyLogEmptyEl = $("legacyCleanupLogEmpty");
+  const legacyDialog = $("legacyCleanupDialog");
+  const legacyDialogTitle = $("legacyCleanupDialogTitle");
+  const legacyDialogText = $("legacyCleanupDialogText");
+  const legacyDialogLoading = $("legacyCleanupDialogLoading");
+  const legacyDialogList = $("legacyCleanupDialogList");
+  const legacyDialogWarn = $("legacyCleanupDialogWarn");
+  const legacyConfirmInput = $("legacyCleanupConfirmInput");
+  const legacyDialogError = $("legacyCleanupDialogError");
+  const legacyDialogCancel = $("legacyCleanupDialogCancel");
+  const legacyDialogOk = $("legacyCleanupDialogOk");
+
   const state = {
     enabled: false,
     activeTab: false,
@@ -302,6 +324,495 @@
     }
   }
 
+  // ---------- Nettoyage des anciens médias (bascule ad-site) ----------
+
+  const legacy = {
+    inventory: null,
+    inventoryLoading: false,
+    state: null,
+    submitting: false,
+    pollTimer: null,
+    pollLoading: false,
+    dialogMode: null,
+    dialogInventory: null,
+    dialogLoading: false,
+    dialogBlocker: null,
+  };
+
+  function legacyPhaseLabel(phase) {
+    return (
+      {
+        preparing: "Préparation",
+        inventory: "Inventaire",
+        "listing-creative": "Lecture de la Creative Library TikTok Ads",
+        "creative-delete": "Suppression dans la Creative Library TikTok Ads",
+        "resolving-classic": "Recherche dans la bibliothèque TikTok classique",
+        "classic-delete": "Suppression dans la bibliothèque TikTok classique",
+        "local-delete": "Suppression des médias tk-cdn",
+        done: "Terminé",
+        error: "Erreur",
+      }[phase] || phase || "En cours"
+    );
+  }
+
+  function renderLegacySummary() {
+    if (!legacySummaryEl) return;
+    const inv = legacy.inventory;
+    if (!inv) {
+      legacySummaryEl.innerHTML = `<p class="muted">Inventaire local en cours…</p>`;
+    } else {
+      const counts = inv.counts || {};
+      const creative = inv.creativeLibrary || {};
+      let creativeText = "à lister";
+      if (!creative.pending) {
+        if (creative.available) creativeText = `${Number(creative.total) || 0} image${Number(creative.total) > 1 ? "s" : ""}`;
+        else creativeText = creative.configured ? "indisponible" : "non configurée";
+      }
+      let html = `
+        <div class="legacy-cleanup-stats">
+          <div class="stat"><span class="stat-label">Anciens médias</span><span class="stat-value">${Number(counts.media) || 0}</span></div>
+          <div class="stat"><span class="stat-label">Segments anciens</span><span class="stat-value">${Number(counts.segments) || 0}</span></div>
+          <div class="stat"><span class="stat-label">Images anciennes</span><span class="stat-value">${Number(counts.images) || 0}</span></div>
+          <div class="stat"><span class="stat-label">Creative Library Ads</span><span class="stat-value">${escapeHtml(creativeText)}</span></div>
+          <div class="stat"><span class="stat-label">Protégés ad-site / en cours</span><span class="stat-value">${Number(counts.adsiteMedia) || 0} / ${Number(counts.activeMedia) || 0}</span></div>
+        </div>`;
+      if (creative.pending) {
+        html += `<p class="muted" style="margin:0.55rem 0 0;font-size:0.78rem;">La Creative Library TikTok Ads sera lue lentement (pagination) à l'ouverture de la confirmation.</p>`;
+      } else if (creative.available) {
+        html += `<p class="muted" style="margin:0.55rem 0 0;font-size:0.78rem;">Images anciennes dans la Creative Library : <strong>${Number(creative.legacyMatches) || 0}</strong> · Images protégées ad-site ignorées : <strong>${Number(creative.protected) || 0}</strong> · Vidage de la Creative Library : <strong>${Number(creative.wipeTargets) || 0}</strong> image(s).</p>`;
+      }
+      legacySummaryEl.innerHTML = html;
+    }
+    if (legacyMessageEl) {
+      const config = inv?.config || {};
+      const creative = inv?.creativeLibrary || {};
+      let message = "";
+      if (inv && config.adsConfigured === false) {
+        message = `Session Ads Manager non configurée (${(config.adsMissing || []).join(", ")}) : le nettoyage complet supprimera les anciens médias tk-cdn et la bibliothèque classique, mais pas les images de la Creative Library. Le vidage de la Creative Library est indisponible.`;
+      } else if (inv && creative.error) {
+        message = `Creative Library TikTok Ads : ${creative.error}`;
+      }
+      if (message) {
+        legacyMessageEl.textContent = message;
+        legacyMessageEl.className = "callout warning";
+        legacyMessageEl.hidden = false;
+      } else {
+        legacyMessageEl.textContent = "";
+        legacyMessageEl.hidden = true;
+      }
+    }
+    updateLegacyButtons();
+  }
+
+  function updateLegacyButtons() {
+    const inv = legacy.inventory;
+    const running = Boolean(legacy.state?.running) || legacy.submitting;
+    const busy = legacy.inventoryLoading || running;
+    if (legacyRefreshBtn) legacyRefreshBtn.disabled = busy;
+    const media = Number(inv?.counts?.media) || 0;
+    const creativeMatches = inv?.creativeLibrary?.available
+      ? Number(inv.creativeLibrary.legacyMatches) || 0
+      : 0;
+    if (legacyFullBtn) {
+      legacyFullBtn.disabled = !inv || busy || (media === 0 && creativeMatches === 0);
+    }
+    if (legacyLibraryBtn) {
+      const adsConfigured = Boolean(inv?.config?.adsConfigured);
+      legacyLibraryBtn.disabled = !inv || busy || !adsConfigured;
+      legacyLibraryBtn.title = adsConfigured
+        ? "Supprimer toutes les images de la Creative Library TikTok Ads (sauf images ad-site protégées)"
+        : "Session Ads Manager non configurée";
+    }
+  }
+
+  function renderLegacyState() {
+    const st = legacy.state;
+    if (!st) {
+      if (legacyProgressEl) legacyProgressEl.hidden = true;
+      if (legacyLogEl) legacyLogEl.innerHTML = "";
+      if (legacyLogEmptyEl) legacyLogEmptyEl.hidden = false;
+      updateLegacyButtons();
+      return;
+    }
+    const progress = st.progress || {};
+    const hasReport = Boolean(st.running || st.result || st.error);
+    if (legacyProgressEl) legacyProgressEl.hidden = !hasReport;
+    if (hasReport) {
+      let total = 0;
+      let done = 0;
+      if (st.mode === "library") {
+        total = Number(progress.creativeTotal) || 0;
+        done = (Number(progress.creativeDone) || 0) + (Number(progress.creativeFailed) || 0);
+      } else {
+        total =
+          (Number(progress.mediaTotal) || 0) +
+          (Number(progress.creativeTotal) || 0) +
+          (Number(progress.classicTotal) || 0);
+        done =
+          (Number(progress.mediaDone) || 0) +
+          (Number(progress.mediaFailed) || 0) +
+          (Number(progress.creativeDone) || 0) +
+          (Number(progress.creativeFailed) || 0) +
+          (Number(progress.classicDone) || 0) +
+          (Number(progress.classicFailed) || 0);
+      }
+      let percent = total > 0 ? Math.round(Math.min(1, done / total) * 100) : st.running ? 5 : 100;
+      if (st.phase === "listing-creative") {
+        const listed = Number(progress.creativeListed) || 0;
+        const listTotal = progress.creativeListTotal;
+        percent = listTotal > 0 ? Math.min(90, Math.round((listed / listTotal) * 90)) : 10;
+      }
+      if (legacyBarEl) legacyBarEl.style.width = `${percent}%`;
+      const parts = [];
+      if (st.running) parts.push(`En cours : ${legacyPhaseLabel(st.phase)}`);
+      if (st.phase === "listing-creative" && st.running) {
+        parts.push(
+          `Lecture de la Creative Library : ${Number(progress.creativeListed) || 0} image(s) lue(s)${
+            progress.creativeListTotal !== null && progress.creativeListTotal !== undefined
+              ? ` sur ${Number(progress.creativeListTotal) || 0}`
+              : ""
+          }`
+        );
+      }
+      if ((Number(progress.creativeTotal) || 0) > 0 || (Number(progress.creativeDone) || 0) > 0 || (Number(progress.creativeFailed) || 0) > 0) {
+        parts.push(
+          `Creative Library : ${Number(progress.creativeDone) || 0} image(s) supprimée(s) sur ${Number(progress.creativeTotal) || 0}${
+            Number(progress.creativeFailed) ? ` · ${Number(progress.creativeFailed)} échec(s)` : ""
+          }`
+        );
+      }
+      if (st.mode === "full") {
+        if ((Number(progress.mediaTotal) || 0) > 0) {
+          parts.push(
+            `Médias tk-cdn : ${Number(progress.mediaDone) || 0} supprimé(s) sur ${Number(progress.mediaTotal) || 0}${
+              Number(progress.mediaFailed) ? ` · ${Number(progress.mediaFailed)} échec(s)` : ""
+            }`
+          );
+        }
+        if ((Number(progress.classicTotal) || 0) > 0) {
+          parts.push(
+            `Bibliothèque classique : ${Number(progress.classicDone) || 0} supprimée(s) sur ${Number(progress.classicTotal) || 0}${
+              Number(progress.classicFailed) ? ` · ${Number(progress.classicFailed)} échec(s)` : ""
+            }`
+          );
+        }
+      }
+      if (st.result?.summary) parts.push(st.result.summary);
+      if (st.error) parts.push(`Erreur : ${st.error}`);
+      if (legacyProgressTextEl) legacyProgressTextEl.textContent = parts.join(" · ");
+      const failures = Array.isArray(st.result?.failures) ? st.result.failures : [];
+      if (legacyFailuresEl) {
+        if (failures.length > 0) {
+          const lines = failures.slice(0, 6).map((failure) => {
+            const label = failure.name || failure.id || failure.fileId || "élément";
+            return `${label}${failure.error ? ` : ${failure.error}` : ""}`;
+          });
+          const more = (st.result.failuresTotal || failures.length) > lines.length
+            ? ` … et ${(st.result.failuresTotal || failures.length) - lines.length} autre(s) échec(s).`
+            : "";
+          legacyFailuresEl.textContent = `Échecs : ${lines.join(" | ")}${more}`;
+          legacyFailuresEl.hidden = false;
+        } else {
+          legacyFailuresEl.textContent = "";
+          legacyFailuresEl.hidden = true;
+        }
+      }
+    }
+    const log = Array.isArray(st.log) ? st.log.slice(-200) : [];
+    if (legacyLogEmptyEl) legacyLogEmptyEl.hidden = log.length > 0;
+    if (legacyLogEl) {
+      legacyLogEl.hidden = log.length === 0;
+      legacyLogEl.innerHTML = log
+        .map((line) => {
+          const time = timeFmt.format(new Date(line.at || Date.now()));
+          const levelClass = line.level === "warn" ? " is-warn" : line.level === "error" ? " is-error" : "";
+          return `<li class="${levelClass.trim()}"><time>${escapeHtml(time)}</time><span>${escapeHtml(line.text || "")}</span></li>`;
+        })
+        .join("");
+      if (log.length > 0) legacyLogEl.scrollTop = legacyLogEl.scrollHeight;
+    }
+    updateLegacyButtons();
+  }
+
+  async function loadLegacyInventory({ remote = false, silent = false } = {}) {
+    if (legacy.inventoryLoading) return;
+    legacy.inventoryLoading = true;
+    updateLegacyButtons();
+    try {
+      const response = await fetch(`/api/legacy-cleanup/inventory${remote ? "" : "?remote=0"}`, {
+        cache: "no-store",
+      });
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(payload.error || `Erreur HTTP ${response.status}`);
+      legacy.inventory = payload;
+      renderLegacySummary();
+    } catch (err) {
+      if (!silent && legacyMessageEl) {
+        legacyMessageEl.textContent = `Inventaire du nettoyage impossible : ${err.message}`;
+        legacyMessageEl.className = "callout error";
+        legacyMessageEl.hidden = false;
+      }
+    } finally {
+      legacy.inventoryLoading = false;
+      renderLegacySummary();
+    }
+  }
+
+  function stopLegacyPolling() {
+    if (legacy.pollTimer) clearInterval(legacy.pollTimer);
+    legacy.pollTimer = null;
+  }
+
+  function startLegacyPolling() {
+    if (legacy.pollTimer) return;
+    legacy.pollTimer = setInterval(async () => {
+      if (legacy.pollLoading) return;
+      legacy.pollLoading = true;
+      try {
+        await loadLegacyState();
+      } finally {
+        legacy.pollLoading = false;
+      }
+    }, 1000);
+  }
+
+  async function loadLegacyState() {
+    try {
+      const response = await fetch("/api/legacy-cleanup/state", { cache: "no-store" });
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(payload.error || `Erreur HTTP ${response.status}`);
+      const wasRunning = Boolean(legacy.state?.running);
+      legacy.state = payload.state || null;
+      renderLegacyState();
+      if (legacy.state?.running) {
+        startLegacyPolling();
+      } else {
+        stopLegacyPolling();
+        if (wasRunning) {
+          legacy.submitting = false;
+          await load({ silent: true });
+          await loadLegacyInventory({ remote: false, silent: true });
+          const summary = legacy.state?.result?.summary || "";
+          toast(summary ? `Nettoyage terminé : ${summary}` : "Nettoyage terminé.", legacy.state?.error ? "error" : "ok");
+        }
+      }
+    } catch {
+      // serveur momentanément injoignable : le prochain sondage réessaie
+    }
+  }
+
+  function updateDialogConfirm() {
+    const ready =
+      !legacy.dialogLoading &&
+      Boolean(legacy.dialogInventory) &&
+      !legacy.dialogBlocker &&
+      !legacy.submitting &&
+      legacyConfirmInput?.value.trim() === "SUPPRIMER";
+    if (legacyDialogOk) legacyDialogOk.disabled = !ready;
+  }
+
+  async function loadDialogInventory(mode) {
+    legacy.dialogLoading = true;
+    legacy.dialogBlocker = null;
+    if (legacyDialogLoading) {
+      legacyDialogLoading.hidden = false;
+      legacyDialogLoading.textContent =
+        mode === "library"
+          ? "Lecture lente de la Creative Library TikTok Ads (pagination)…"
+          : "Inventaire des médias et lecture lente de la Creative Library TikTok Ads…";
+    }
+    if (legacyDialogError) {
+      legacyDialogError.hidden = true;
+      legacyDialogError.textContent = "";
+    }
+    try {
+      const response = await fetch("/api/legacy-cleanup/inventory", { cache: "no-store" });
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(payload.error || `Erreur HTTP ${response.status}`);
+      if (legacy.dialogMode !== mode) return;
+      legacy.dialogInventory = payload;
+      legacy.inventory = payload;
+      renderLegacySummary();
+      const counts = payload.counts || {};
+      const creative = payload.creativeLibrary || {};
+      const items = [];
+      if (mode === "full") {
+        items.push(`<li><span>Anciens médias tk-cdn à supprimer</span><strong>${Number(counts.media) || 0}</strong></li>`);
+        items.push(`<li><span>Segments anciens (bibliothèque classique)</span><strong>${Number(counts.segments) || 0}</strong></li>`);
+        items.push(`<li><span>Images anciennes (segments + couvertures)</span><strong>${Number(counts.images) || 0}</strong></li>`);
+        if (creative.available) {
+          items.push(`<li><span>Images correspondantes dans la Creative Library TikTok Ads</span><strong>${Number(creative.legacyMatches) || 0}</strong></li>`);
+          items.push(`<li><span>Images ad-site protégées dans la Creative Library (ignorées)</span><strong>${Number(creative.protected) || 0}</strong></li>`);
+        } else if (creative.error) {
+          items.push(`<li><span>Creative Library TikTok Ads</span><strong>non lue</strong></li>`);
+        }
+        if (Number(counts.adsiteMedia) > 0) {
+          items.push(`<li><span>Contenus ad-site et leurs images (jamais touchés)</span><strong>${Number(counts.adsiteMedia)}</strong></li>`);
+        }
+        if (Number(counts.activeMedia) > 0) {
+          items.push(`<li><span>Conversions en cours protégées</span><strong>${Number(counts.activeMedia)}</strong></li>`);
+        }
+      } else {
+        items.push(`<li><span>Images dans la Creative Library TikTok Ads</span><strong>${creative.available ? Number(creative.total) || 0 : "—"}</strong></li>`);
+        items.push(`<li><span>Images ad-site / en cours protégées (ignorées)</span><strong>${creative.available ? Number(creative.protected) || 0 : "—"}</strong></li>`);
+        items.push(`<li><span>Images à supprimer</span><strong>${creative.available ? Number(creative.wipeTargets) || 0 : "—"}</strong></li>`);
+        items.push(`<li><span>Anciens médias tk-cdn (non modifiés)</span><strong>${Number(counts.media) || 0}</strong></li>`);
+      }
+      if (legacyDialogList) legacyDialogList.innerHTML = items.join("");
+
+      if (mode === "full") {
+        const hasWork = (Number(counts.media) || 0) > 0 || (creative.available && Number(creative.legacyMatches) > 0);
+        if (!hasWork) {
+          legacy.dialogBlocker = "Rien à nettoyer : aucun ancien média dans tk-cdn et aucune image correspondante dans la Creative Library.";
+        } else if (!creative.available && creative.error && (Number(counts.media) || 0) > 0) {
+          legacy.dialogBlocker = null;
+          if (legacyDialogList) {
+            legacyDialogList.insertAdjacentHTML(
+              "beforeend",
+              `<li><span>Attention : ${escapeHtml(creative.error)} La suppression des images de la Creative Library sera ignorée.</span><strong>—</strong></li>`
+            );
+          }
+        }
+      } else if (!creative.available) {
+        legacy.dialogBlocker = creative.error || "Impossible de lire la Creative Library TikTok Ads.";
+      } else if ((Number(creative.wipeTargets) || 0) === 0) {
+        legacy.dialogBlocker = "Aucune image à supprimer dans la Creative Library (toutes protégées ou bibliothèque vide).";
+      }
+    } catch (err) {
+      if (legacy.dialogMode !== mode) return;
+      legacy.dialogInventory = null;
+      legacy.dialogBlocker = `Inventaire impossible : ${err.message}`;
+      if (legacyDialogList) legacyDialogList.innerHTML = "";
+    } finally {
+      if (legacy.dialogMode === mode) {
+        legacy.dialogLoading = false;
+        if (legacyDialogLoading) legacyDialogLoading.hidden = true;
+        if (legacyDialogError) {
+          if (legacy.dialogBlocker) {
+            legacyDialogError.textContent = legacy.dialogBlocker;
+            legacyDialogError.hidden = false;
+          } else {
+            legacyDialogError.hidden = true;
+            legacyDialogError.textContent = "";
+          }
+        }
+        updateDialogConfirm();
+      }
+    }
+  }
+
+  function openLegacyDialog(mode) {
+    if (legacy.submitting || legacy.state?.running) return;
+    legacy.dialogMode = mode;
+    legacy.dialogInventory = null;
+    legacy.dialogBlocker = null;
+    legacy.dialogLoading = true;
+    if (legacyDialogTitle) {
+      legacyDialogTitle.textContent =
+        mode === "full" ? "Tout nettoyer pour basculer ad-site ?" : "Vider la Creative Library TikTok Ads ?";
+    }
+    if (legacyDialogText) {
+      legacyDialogText.textContent =
+        mode === "full"
+          ? "Vérifie ce qui sera supprimé. Les anciens contenus tk-cdn, leurs images TikTok classiques et leurs images correspondantes dans la Creative Library seront effacés. Les contenus ad-site et leurs images restent intacts."
+          : "Toutes les images de la Creative Library TikTok Ads seront supprimées, sauf celles des contenus ad-site ou des conversions en cours. Aucun média tk-cdn et aucune image de la bibliothèque classique ne seront touchés.";
+    }
+    if (legacyDialogLoading) legacyDialogLoading.hidden = false;
+    if (legacyDialogList) legacyDialogList.innerHTML = "";
+    if (legacyDialogError) {
+      legacyDialogError.hidden = true;
+      legacyDialogError.textContent = "";
+    }
+    if (legacyConfirmInput) legacyConfirmInput.value = "";
+    if (legacyDialogOk) {
+      legacyDialogOk.disabled = true;
+      legacyDialogOk.textContent = mode === "full" ? "Lancer le nettoyage complet" : "Vider la Creative Library";
+    }
+    if (legacyDialogWarn) {
+      legacyDialogWarn.textContent =
+        mode === "full"
+          ? "Action définitive : les vidéos anciennes ne pourront plus être lues et les images supprimées ne seront pas récupérables. Tape SUPPRIMER pour confirmer."
+          : "Action définitive : les images supprimées de la Creative Library ne seront pas récupérables. Tape SUPPRIMER pour confirmer.";
+    }
+    legacyDialog?.showModal();
+    loadDialogInventory(mode);
+  }
+
+  async function submitLegacyDialog() {
+    const mode = legacy.dialogMode;
+    if (!mode || legacy.submitting || legacy.dialogLoading || !legacy.dialogInventory || legacy.dialogBlocker) return;
+    if (legacyConfirmInput?.value.trim() !== "SUPPRIMER") {
+      updateDialogConfirm();
+      return;
+    }
+    legacy.submitting = true;
+    updateLegacyButtons();
+    updateDialogConfirm();
+    if (legacyDialogError) {
+      legacyDialogError.hidden = true;
+      legacyDialogError.textContent = "";
+    }
+    const previousLabel = legacyDialogOk?.textContent || "";
+    if (legacyDialogOk) {
+      legacyDialogOk.disabled = true;
+      legacyDialogOk.textContent = "Lancement…";
+    }
+    try {
+      const response = await fetch("/api/legacy-cleanup/start", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ mode, confirmation: legacyConfirmInput.value.trim() }),
+      });
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(payload.error || `Erreur HTTP ${response.status}`);
+      legacy.state = payload.state || legacy.state;
+      legacyDialog?.close();
+      legacy.dialogMode = null;
+      legacy.dialogInventory = null;
+      renderLegacyState();
+      startLegacyPolling();
+      toast("Nettoyage lancé. Suivi de la progression dans Stockage.", "ok");
+    } catch (err) {
+      if (legacyDialogError) {
+        legacyDialogError.textContent = `Nettoyage impossible : ${err.message}`;
+        legacyDialogError.hidden = false;
+      }
+      toast(`Nettoyage impossible : ${err.message}`, "error");
+      legacy.submitting = false;
+      if (legacyDialogOk) legacyDialogOk.textContent = previousLabel;
+      updateLegacyButtons();
+      updateDialogConfirm();
+    }
+  }
+
+  legacyRefreshBtn?.addEventListener("click", () => {
+    loadLegacyState();
+    loadLegacyInventory({ remote: false });
+  });
+  legacyFullBtn?.addEventListener("click", () => openLegacyDialog("full"));
+  legacyLibraryBtn?.addEventListener("click", () => openLegacyDialog("library"));
+  legacyDialogCancel?.addEventListener("click", () => {
+    if (!legacy.submitting) legacyDialog?.close();
+  });
+  legacyDialog?.addEventListener("click", (event) => {
+    if (event.target === legacyDialog && !legacy.submitting) legacyDialog.close();
+  });
+  legacyDialog?.addEventListener("close", () => {
+    if (!legacy.submitting) {
+      legacy.dialogMode = null;
+      legacy.dialogInventory = null;
+      legacy.dialogLoading = false;
+    }
+  });
+  legacyConfirmInput?.addEventListener("input", updateDialogConfirm);
+  legacyConfirmInput?.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      submitLegacyDialog();
+    }
+  });
+  legacyDialogOk?.addEventListener("click", () => submitLegacyDialog());
+
   let pollTimer = null;
   function schedule() {
     if (pollTimer) clearTimeout(pollTimer);
@@ -334,17 +845,27 @@
       if (state.enabled) return;
       state.enabled = true;
       load({ silent: state.loaded }).finally(schedule);
+      loadLegacyState();
+      loadLegacyInventory({ remote: false, silent: true });
     },
     activate() {
       if (state.activeTab) return;
       state.activeTab = true;
-      if (state.enabled) load({ silent: state.loaded }).finally(schedule);
+      if (state.enabled) {
+        load({ silent: state.loaded }).finally(schedule);
+        loadLegacyState();
+        loadLegacyInventory({ remote: false, silent: true });
+      }
     },
     deactivate() {
       state.activeTab = false;
     },
     refresh() {
-      if (state.enabled) load({ silent: state.loaded }).finally(schedule);
+      if (state.enabled) {
+        load({ silent: state.loaded }).finally(schedule);
+        loadLegacyState();
+        loadLegacyInventory({ remote: false, silent: true });
+      }
     },
   };
 })();

@@ -8,9 +8,13 @@ const images = new Map(); // webUri -> { webUri, fileId, name, uploadName, bytes
 const files = new Map(); // remotePath -> { bytes, modified }
 // Fichiers .image du stockage ad-site simulé (p16/p19-ad-site-sign-*.tiktokcdn.com).
 const adSiteFiles = new Map(); // key -> { bytes, name, createdAt, orgId, advertiserId }
+// Images de la Creative Library TikTok Ads (simulation Ads Manager) :
+// material_id -> { id, name, webUri, imageUrl, source }
+const creativeImages = new Map();
 let nextImage = 1;
 let nextFileId = 1001;
 let nextAdSite = 1;
+let nextCreative = 1;
 // Compteurs de requêtes pour les tests de performance (cache TikTok).
 const hits = {
   materialList: 0,
@@ -21,6 +25,12 @@ const hits = {
   adSiteCreate: 0,
   adSiteRange: 0,
   adSiteFull: 0,
+  adsList: 0,
+  adsDelete: 0,
+  adsListPages: [],
+  adsDeleteIds: [],
+  adsListRequests: [],
+  adsDeleteRequests: [],
   // Parallélisme de la liste TikTok : requêtes en cours au maximum et pages demandées.
   materialListInFlight: 0,
   materialListMaxConcurrent: 0,
@@ -54,6 +64,14 @@ const config = {
   adSiteOmitUrl: false,
   // Durée de validité des liens signés renvoyés (secondes ; négatif = expiré).
   adSiteExpiresSeconds: 365 * 24 * 3600,
+  // Creative Library TikTok Ads (simulation Ads Manager).
+  adsListFail: false,
+  adsListRateLimitOnce: false,
+  adsSessionExpired: false,
+  adsDeleteFail: false,
+  // Si ce material_id est dans un lot, le lot entier est refusé : permet de
+  // tester le repli image par image et les échecs partiels.
+  adsDeleteFailId: "",
 };
 
 function readBody(req) {
@@ -121,6 +139,7 @@ const server = http.createServer(async (req, res) => {
           size: entry.bytes.length,
           modified: entry.modified,
         })),
+        creativeImages: [...creativeImages.values()].map((image) => ({ ...image })),
         adSiteFiles: [...adSiteFiles.entries()].map(([path, entry]) => ({
           path,
           size: entry.bytes.length,
@@ -179,13 +198,33 @@ const server = http.createServer(async (req, res) => {
       res.writeHead(200, { "Content-Type": "application/octet-stream", "Content-Length": entry.bytes.length });
       return res.end(entry.bytes);
     }
+    if (pathname === "/__mock/seed-creative" && req.method === "POST") {
+      const data = JSON.parse((await readBody(req)).toString("utf8") || "{}");
+      const list = Array.isArray(data.images) ? data.images : [];
+      for (const item of list) {
+        const id = item?.id ? String(item.id) : `cl_${nextCreative++}`;
+        creativeImages.set(id, {
+          id,
+          name: String(item?.name || id),
+          webUri: String(item?.webUri || id),
+          imageUrl:
+            typeof item?.imageUrl === "string"
+              ? item.imageUrl
+              : `https://mockcdn.tiktok.test/${String(item?.webUri || id)}~tplv-mock.png`,
+          source: "simulation",
+        });
+      }
+      return json(res, 200, { ok: true, created: list.length });
+    }
     if (pathname === "/__mock/reset" && req.method === "POST") {
       images.clear();
       files.clear();
       adSiteFiles.clear();
+      creativeImages.clear();
       nextImage = 1;
       nextFileId = 1001;
       nextAdSite = 1;
+      nextCreative = 1;
       hits.materialList = 0;
       hits.imageUpload = 0;
       hits.imageCreate = 0;
@@ -194,6 +233,12 @@ const server = http.createServer(async (req, res) => {
       hits.adSiteCreate = 0;
       hits.adSiteRange = 0;
       hits.adSiteFull = 0;
+      hits.adsList = 0;
+      hits.adsDelete = 0;
+      hits.adsListPages = [];
+      hits.adsDeleteIds = [];
+      hits.adsListRequests = [];
+      hits.adsDeleteRequests = [];
       hits.materialListInFlight = 0;
       hits.materialListMaxConcurrent = 0;
       hits.materialListPages = [];
@@ -216,6 +261,11 @@ const server = http.createServer(async (req, res) => {
         adSiteCdnFail: false,
         adSiteOmitUrl: false,
         adSiteExpiresSeconds: 365 * 24 * 3600,
+        adsListFail: false,
+        adsListRateLimitOnce: false,
+        adsSessionExpired: false,
+        adsDeleteFail: false,
+        adsDeleteFailId: "",
       });
       return json(res, 200, { ok: true });
     }
@@ -426,6 +476,97 @@ const server = http.createServer(async (req, res) => {
       hits.adSiteCreate++;
       await readBody(req);
       return json(res, 200, { code: 0, msg: "success", data: { image_mid: "mock-mid" } });
+    }
+
+    // Liste paginée de la Creative Library TikTok Ads (endpoint réel de la
+    // page Images : POST /api/v4/i18n/statistics/op/material/asset/list/).
+    if (
+      pathname === "/ads/api/v4/i18n/statistics/op/material/asset/list/" &&
+      req.method === "POST"
+    ) {
+      hits.adsList++;
+      const raw = (await readBody(req)).toString("utf8");
+      let data = {};
+      try {
+        data = JSON.parse(raw || "{}");
+      } catch {
+        data = {};
+      }
+      const common = data?.common_req || {};
+      const page = Math.max(1, Number(common.page) || 1);
+      const pageSize = Math.max(1, Number(common.page_size) || 20);
+      hits.adsListPages.push(page);
+      hits.adsListRequests.push({
+        page,
+        pageSize,
+        csrf: String(req.headers["x-csrftoken"] || ""),
+        cookie: String(req.headers.cookie || ""),
+        origin: String(req.headers.origin || ""),
+        referer: String(req.headers.referer || ""),
+        aadvid: url.searchParams.get("aadvid"),
+        reqSrc: url.searchParams.get("req_src"),
+        body: raw.slice(0, 2000),
+      });
+      if (config.adsListRateLimitOnce) {
+        config.adsListRateLimitOnce = false;
+        return json(res, 200, { code: 10009, msg: "System error, please wait" });
+      }
+      if (config.adsSessionExpired) {
+        return json(res, 401, { code: 11001, msg: "login required" });
+      }
+      if (config.adsListFail) {
+        return json(res, 200, { code: 50001, msg: "Liste Creative Library indisponible (simulation)" });
+      }
+      const all = [...creativeImages.values()];
+      const slice = all.slice((page - 1) * pageSize, page * pageSize);
+      return json(res, 200, {
+        code: 0,
+        msg: "success",
+        data: {
+          table: slice.map((image) => ({
+            image_material_id: image.id,
+            material_id: image.id,
+            material_name: image.name,
+            image_info: JSON.stringify({ web_uri: image.webUri, url: image.imageUrl }),
+            material_source: image.source,
+          })),
+          pagination: { total_count: all.length, page, page_size: pageSize },
+        },
+      });
+    }
+
+    // Suppression réelle dans la Creative Library TikTok Ads : POST
+    // /api/v3/i18n/material/image/delete/ avec { ids: [material_id…] }.
+    if (
+      (pathname === "/ads/api/v3/i18n/material/image/delete/" ||
+        pathname === "/ads/api/v2/i18n/material/image/delete/") &&
+      req.method === "POST"
+    ) {
+      hits.adsDelete++;
+      const data = JSON.parse((await readBody(req)).toString("utf8") || "{}");
+      const ids = Array.isArray(data.ids) ? data.ids.map(String) : [];
+      hits.adsDeleteIds.push(...ids);
+      hits.adsDeleteRequests.push({
+        path: pathname,
+        ids,
+        csrf: String(req.headers["x-csrftoken"] || ""),
+        cookie: String(req.headers.cookie || ""),
+        origin: String(req.headers.origin || ""),
+        referer: String(req.headers.referer || ""),
+        aadvid: url.searchParams.get("aadvid"),
+        reqSrc: url.searchParams.get("req_src"),
+      });
+      if (config.adsSessionExpired) {
+        return json(res, 401, { code: 11001, msg: "login required" });
+      }
+      if (config.adsDeleteFail) {
+        return json(res, 200, { code: 40003, msg: "Suppression Creative refusée (simulation)" });
+      }
+      if (config.adsDeleteFailId && ids.includes(String(config.adsDeleteFailId))) {
+        return json(res, 200, { code: 40004, msg: "Image refusée (simulation)" });
+      }
+      for (const id of ids) creativeImages.delete(id);
+      return json(res, 200, { code: 0, msg: "success", data: {} });
     }
 
     // CDN d'images TikTok (simulation)

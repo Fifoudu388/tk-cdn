@@ -708,6 +708,37 @@
 
         <div id="storageSummary" class="storage-summary"></div>
 
+        <section class="card legacy-cleanup-card" id="legacyCleanupCard" aria-labelledby="legacyCleanupTitle">
+          <div class="card-head">
+            <div>
+              <h2 id="legacyCleanupTitle">Nettoyage des anciens médias (bascule ad-site)</h2>
+              <p class="muted">
+                Supprime les anciens contenus tk-cdn qui utilisent la bibliothèque TikTok classique,
+                leurs images TikTok Business et leurs images correspondantes dans la Creative Library
+                TikTok Ads (session Ads Manager). Les contenus déjà en bundles ad-site et leurs
+                images ne sont jamais touchés.
+              </p>
+            </div>
+            <button type="button" id="legacyCleanupRefresh" class="btn ghost btn-sm" title="Relire les compteurs locaux">Actualiser l'inventaire</button>
+          </div>
+          <div id="legacyCleanupSummary" class="legacy-cleanup-summary"></div>
+          <p id="legacyCleanupMessage" class="callout" hidden></p>
+          <div class="legacy-cleanup-actions">
+            <button type="button" id="legacyCleanupFullBtn" class="btn danger btn-sm" disabled>Tout nettoyer pour basculer ad-site</button>
+            <button type="button" id="legacyCleanupLibraryBtn" class="btn secondary btn-sm" disabled>Vider seulement la Creative Library</button>
+          </div>
+          <div id="legacyCleanupProgress" class="legacy-cleanup-progress" hidden>
+            <div class="legacy-cleanup-bar" aria-hidden="true"><span id="legacyCleanupBar"></span></div>
+            <p id="legacyCleanupProgressText" class="muted" aria-live="polite"></p>
+            <p id="legacyCleanupFailures" class="callout error" hidden></p>
+          </div>
+          <div class="legacy-cleanup-log-wrap">
+            <h3>Journal du dernier nettoyage</h3>
+            <p id="legacyCleanupLogEmpty" class="muted">Aucun nettoyage lancé pour le moment.</p>
+            <ul id="legacyCleanupLog" class="legacy-cleanup-log" aria-live="off"></ul>
+          </div>
+        </section>
+
         <div class="section-head">
           <h2>Détail du stockage</h2>
           <div class="storage-head-actions">
@@ -1087,6 +1118,30 @@
         <div class="dialog-actions">
           <button type="button" class="btn ghost" id="storageCleanupCancel">Annuler</button>
           <button type="button" class="btn danger" id="storageCleanupOk">Libérer l'espace</button>
+        </div>
+      </div>
+    </dialog>
+
+    <dialog id="legacyCleanupDialog" class="dialog legacy-cleanup-dialog" aria-labelledby="legacyCleanupDialogTitle">
+      <div class="dialog-body">
+        <div class="dialog-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 9v4m0 4h.01M10.3 3.9 2.5 17.4A1.8 1.8 0 0 0 4.1 20h15.8a1.8 1.8 0 0 0 1.6-2.6L13.7 3.9a2 2 0 0 0-3.4 0Z" /></svg>
+        </div>
+        <h2 id="legacyCleanupDialogTitle">Nettoyer les anciens médias ?</h2>
+        <p class="muted" id="legacyCleanupDialogText"></p>
+        <p id="legacyCleanupDialogLoading" class="muted legacy-cleanup-loading">Lecture de l'inventaire et de la Creative Library TikTok Ads…</p>
+        <ul id="legacyCleanupDialogList" class="confirm-list"></ul>
+        <p class="dialog-warn" id="legacyCleanupDialogWarn">
+          Cette action est définitive et ne peut pas être annulée.
+        </p>
+        <label class="rename-field">
+          <span>Pour confirmer, tape <strong>SUPPRIMER</strong> en majuscules</span>
+          <input id="legacyCleanupConfirmInput" type="text" autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="SUPPRIMER" maxlength="20" />
+        </label>
+        <p id="legacyCleanupDialogError" class="callout error" hidden></p>
+        <div class="dialog-actions">
+          <button type="button" class="btn ghost" id="legacyCleanupDialogCancel">Annuler</button>
+          <button type="button" class="btn danger" id="legacyCleanupDialogOk" disabled>Lancer le nettoyage</button>
         </div>
       </div>
     </dialog>
