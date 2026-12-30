@@ -24,6 +24,9 @@ const hits = {
   imageDelete: 0,
   adSiteUpload: 0,
   adSiteInvalid: 0,
+  dropboxUpload: 0,
+  dropboxDownload: 0,
+  dropboxRange: 0,
   adSiteCreate: 0,
   adSiteRange: 0,
   adSiteFull: 0,
@@ -324,6 +327,9 @@ const server = http.createServer(async (req, res) => {
       hits.imageDelete = 0;
       hits.adSiteUpload = 0;
       hits.adSiteInvalid = 0;
+      hits.dropboxUpload = 0;
+      hits.dropboxDownload = 0;
+      hits.dropboxRange = 0;
       hits.adSiteCreate = 0;
       hits.adSiteRange = 0;
       hits.adSiteFull = 0;
@@ -780,6 +786,7 @@ const server = http.createServer(async (req, res) => {
 
     if (pathname === "/dropbox-content/2/files/upload" && req.method === "POST") {
       const raw = await readBody(req);
+      hits.dropboxUpload++;
       if (config.dropboxFail) {
         return json(res, 500, { error_summary: "internal_error/simulated" });
       }
@@ -821,16 +828,62 @@ const server = http.createServer(async (req, res) => {
 
     if (pathname === "/dropbox-content/2/files/download" && req.method === "POST") {
       await readBody(req);
+      hits.dropboxDownload++;
       if (config.dropboxFail) return text(res, 500, "Erreur Dropbox simulée");
       const arg = JSON.parse(req.headers["dropbox-api-arg"] || "{}");
       const entry = files.get(String(arg.path || ""));
       if (!entry) {
         return json(res, 409, { error_summary: "path/not_found/simulated" });
       }
+      const total = entry.bytes.length;
+      const meta = JSON.stringify({ size: total, name: String(arg.path || "").split("/").pop() });
+      // L'API content Dropbox prend en charge un seul Range (bytes=début-fin)
+      // et répond 206 avec Content-Range ; Range ignoré sinon.
+      const range = req.headers.range;
+      if (typeof range === "string" && range.trim()) {
+        const match = /^bytes=(\d*)-(\d*)$/.exec(range.trim());
+        let start = null;
+        let end = null;
+        if (match) {
+          if (match[1] === "") {
+            const suffix = Number(match[2]);
+            if (Number.isFinite(suffix) && suffix > 0) {
+              start = Math.max(0, total - suffix);
+              end = total - 1;
+            }
+          } else {
+            start = Number(match[1]);
+            end = match[2] === "" ? total - 1 : Math.min(total - 1, Number(match[2]));
+          }
+        }
+        if (
+          start === null ||
+          !Number.isSafeInteger(start) ||
+          !Number.isSafeInteger(end) ||
+          start < 0 ||
+          start > end ||
+          start >= total
+        ) {
+          res.writeHead(416, {
+            "Content-Range": `bytes */${total}`,
+            "Dropbox-API-Result": meta,
+          });
+          return res.end();
+        }
+        hits.dropboxRange++;
+        const slice = entry.bytes.subarray(start, end + 1);
+        res.writeHead(206, {
+          "Content-Type": "application/octet-stream",
+          "Content-Length": slice.length,
+          "Content-Range": `bytes ${start}-${end}/${total}`,
+          "Dropbox-API-Result": meta,
+        });
+        return res.end(slice);
+      }
       res.writeHead(200, {
         "Content-Type": "application/octet-stream",
-        "Content-Length": entry.bytes.length,
-        "Dropbox-API-Result": JSON.stringify({ size: entry.bytes.length }),
+        "Content-Length": total,
+        "Dropbox-API-Result": meta,
       });
       return res.end(entry.bytes);
     }

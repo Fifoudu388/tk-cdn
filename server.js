@@ -3,6 +3,7 @@ import fs from "node:fs";
 import http from "node:http";
 import fsp from "node:fs/promises";
 import path from "node:path";
+import { Readable } from "node:stream";
 import express from "express";
 import multer from "multer";
 import { buildBackupArchive, importBackupArchive, MAX_ARCHIVE_BYTES } from "./lib/archive.js";
@@ -27,10 +28,12 @@ import {
   verifyDirectLinkToken,
 } from "./lib/auth.js";
 import { config } from "./lib/config.js";
+import { dropboxMediaDir, downloadStoreRange } from "./lib/dropbox-store.js";
 import { fetchCoverImage } from "./lib/covers.js";
 import { jobLibraryDateScope as computeJobLibraryDateScope } from "./lib/library-scope.js";
 import {
   backupSignature,
+  deleteRemoteEntry,
   downloadRemoteArchive,
   downloadRemoteState,
   listRemoteArchives,
@@ -809,9 +812,9 @@ app.use((req, res, next) => {
   if (req.method === "GET" && /^\/fonts\/[A-Za-z0-9._-]+\.(woff2|woff)$/.test(req.path)) return next();
   if (req.method === "GET" && req.path === "/login.html") return res.redirect(302, "/login");
   // Lien m3u8 direct : pas de cookie exigé, le jeton signé est vérifié par la route.
-  if (req.method === "GET" && req.path.startsWith("/hls-direct/")) return next();
+  if ((req.method === "GET" || req.method === "HEAD") && req.path.startsWith("/hls-direct/")) return next();
   // Lecteur public et dossier partagé : chaque route vérifie son jeton.
-  if (req.method === "GET" && req.path.startsWith("/api/public/player/")) return next();
+  if ((req.method === "GET" || req.method === "HEAD") && req.path.startsWith("/api/public/player/")) return next();
   if (req.method === "GET" && (req.path === "/api/public/status" || req.path.startsWith("/api/public/status/"))) return next();
   if (req.method === "GET" && req.path.startsWith("/api/public/folder/")) return next();
   if (req.method === "GET" && req.path.startsWith("/partage/")) return next();
@@ -1367,6 +1370,20 @@ function bundleUrlsForJob(job, now = Date.now()) {
   return { urls: urlMap, earliestExpiresAt: earliestExpiresAt || null, expired };
 }
 
+// URLs des bundles d'un contenu pour une route de lecture : les bundles
+// Dropbox pointent vers la route interne du Dashboard (Range relayé depuis
+// Dropbox), les bundles ad-site historiques gardent leur URL signée TikTok.
+function bundleUrlsForRoute(job, { prefix, jobId, query = "" } = {}) {
+  const info = bundleUrlsForJob(job);
+  const urls = { ...info.urls };
+  for (const bundle of Array.isArray(job?.bundles) ? job.bundles : []) {
+    if (!bundle || typeof bundle.id !== "string" || bundle.storage !== "dropbox") continue;
+    if (!/^bundle_\d{5}$/.test(bundle.id)) continue;
+    urls[bundle.id] = `${prefix}/${jobId}/bundle/${bundle.id}${query ? `?t=${query}` : ""}`;
+  }
+  return { ...info, urls };
+}
+
 function logAdSiteExpiryWarning(job, info) {
   if (!info?.earliestExpiresAt) return;
   const days = Math.ceil((info.earliestExpiresAt - Date.now()) / 86_400_000);
@@ -1374,6 +1391,120 @@ function logAdSiteExpiryWarning(job, info) {
     console.warn(
       `[tiktok] bundle ad-site du contenu ${String(job.id).slice(0, 8)} : lien signé expirant dans ${days} jour(s).`
     );
+  }
+}
+
+// Sert un bundle stocké sur Dropbox avec l'en-tête Range (206 conservé) :
+// les octets servis sont exactement ceux du fichier importé, sans réencodage.
+async function serveDropboxBundle(req, res, job, rawBundleId) {
+  const bundleId = String(rawBundleId || "");
+  if (!/^bundle_\d{5}$/.test(bundleId)) {
+    return res.status(404).type("text/plain").end("Segment introuvable.");
+  }
+  const bundle = (Array.isArray(job?.bundles) ? job.bundles : []).find(
+    (entry) => entry && entry.id === bundleId && entry.storage === "dropbox"
+  );
+  if (!bundle || typeof bundle.path !== "string" || !bundle.path.startsWith("/tk-cdn/media/")) {
+    return res.status(404).type("text/plain").end("Segment introuvable.");
+  }
+  if (!config.dropboxConfigured) {
+    console.error(`[dropbox media ${job.id}] Dropbox n'est pas configuré pour la lecture.`);
+    return res.status(503).type("text/plain").end("Stockage Dropbox non configuré.");
+  }
+  const rawRange = typeof req.headers.range === "string" ? req.headers.range.trim() : "";
+  let range = "";
+  if (rawRange) {
+    const match = /^bytes=(\d*)-(\d*)$/.exec(rawRange);
+    if (!match || (match[1] === "" && match[2] === "")) {
+      res.writeHead(416, { "Content-Range": `bytes */${Number(bundle.bytes) || 0}` });
+      return res.end();
+    }
+    range = rawRange;
+  }
+  const isHead = req.method === "HEAD";
+  const controller = new AbortController();
+  let cleaned = false;
+  const cleanup = () => {
+    if (cleaned) return;
+    cleaned = true;
+    res.off("close", onResClose);
+  };
+  const onResClose = () => {
+    if (!res.writableEnded) controller.abort();
+    cleanup();
+  };
+  res.on("close", onResClose);
+  try {
+    const upstream = await downloadStoreRange(config.dropbox, bundle.path, {
+      range: range || (isHead ? "bytes=0-0" : ""),
+      signal: controller.signal,
+      timeoutMs: 60_000,
+    });
+    if (upstream.status === 416) {
+      const contentRange = upstream.headers.get("content-range");
+      await upstream.body?.cancel().catch(() => {});
+      cleanup();
+      if (contentRange) res.setHeader("Content-Range", contentRange);
+      return res.status(416).end();
+    }
+    if (!upstream.ok) {
+      const text = await upstream.text().catch(() => "");
+      cleanup();
+      const missing = upstream.status === 404 || upstream.status === 409;
+      console.warn(
+        `[dropbox media ${job.id}] ${bundleId} indisponible (HTTP ${upstream.status}) ${text.slice(0, 160)}`
+      );
+      return res
+        .status(missing ? 404 : 502)
+        .type("text/plain")
+        .end(missing ? "Segment introuvable." : "Segment indisponible.");
+    }
+    res.setHeader("Content-Type", "video/mp2t");
+    res.setHeader("Accept-Ranges", "bytes");
+    res.setHeader("Cache-Control", "no-store, max-age=0");
+    res.setHeader("Pragma", "no-cache");
+    res.setHeader("X-Robots-Tag", "noindex, nofollow");
+    if (isHead) {
+      await upstream.body?.cancel().catch(() => {});
+      res.status(200);
+      const total = Number(bundle.bytes);
+      if (Number.isFinite(total) && total > 0) res.setHeader("Content-Length", String(total));
+      cleanup();
+      return res.end();
+    }
+    const contentRange = upstream.headers.get("content-range");
+    if (contentRange) res.setHeader("Content-Range", contentRange);
+    const contentLength = upstream.headers.get("content-length");
+    if (contentLength) res.setHeader("Content-Length", contentLength);
+    res.status(upstream.status === 206 ? 206 : 200);
+    if (!upstream.body) {
+      cleanup();
+      return res.end();
+    }
+    const stream = Readable.fromWeb(upstream.body);
+    stream.on("error", (err) => {
+      if (!res.headersSent) res.status(502);
+      if (!res.writableEnded) res.destroy(err);
+      cleanup();
+    });
+    res.on("finish", cleanup);
+    res.on("close", () => {
+      try {
+        stream.destroy();
+      } catch {}
+    });
+    stream.pipe(res);
+  } catch (err) {
+    cleanup();
+    const aborted = err?.name === "AbortError" || controller.signal.aborted;
+    if (!aborted) {
+      console.warn(`[dropbox media ${job.id}] ${bundleId} :`, err.userMessage || err.message);
+    }
+    if (res.headersSent) {
+      if (!res.writableEnded) res.destroy(err);
+      return;
+    }
+    res.status(aborted ? 499 : 502).type("text/plain").end("Segment indisponible.");
   }
 }
 
@@ -4273,11 +4404,24 @@ app.delete("/api/contents/:id", requireTiktok, async (req, res) => {
     }
   }
 
+  let dropboxMedia = null;
   try {
     if (job) {
+      const hasDropboxMedia =
+        job.storage === "dropbox" ||
+        (Array.isArray(job.bundles) && job.bundles.some((bundle) => bundle?.storage === "dropbox"));
       removeJob(id);
       removeMediaItemEverywhere(id);
       await fsp.rm(path.join(config.outputsDir, id), { recursive: true, force: true });
+      if (hasDropboxMedia && config.dropboxConfigured) {
+        try {
+          await deleteRemoteEntry(dropboxMediaDir(id));
+          dropboxMedia = { deleted: true };
+        } catch (err) {
+          console.warn(`[contents ${id}] médias Dropbox non supprimés :`, err.userMessage || err.message);
+          dropboxMedia = { deleted: false, error: err.userMessage || err.message };
+        }
+      }
     }
     const deletedIds = results.filter((result) => result.ok).map((result) => result.fileId);
     rememberDeleted({ fileIds: deletedIds, prefix: `${id}-seg_` });
@@ -4286,7 +4430,7 @@ app.delete("/api/contents/:id", requireTiktok, async (req, res) => {
       // supprimées restent masquées immédiatement par isRecentlyDeleted.
       void refreshLibraryInBackground();
     }
-    res.json({ ok: true, id, deletedImages: results.length });
+    res.json({ ok: true, id, deletedImages: results.length, ...(dropboxMedia ? { dropboxMedia } : {}) });
   } catch (err) {
     console.error("[contents]", err);
     res.status(500).json({ error: err.message });
@@ -4743,7 +4887,7 @@ app.get("/hls/:jobId/:file", async (req, res) => {
 
   try {
     if (isBundleJob(job)) {
-      const bundleInfo = bundleUrlsForJob(job);
+      const bundleInfo = bundleUrlsForRoute(job, { prefix: "/hls", jobId });
       if (bundleInfo.expired.length > 0) {
         const message = adSiteExpiredMessage(job, bundleInfo);
         console.warn(`[hls ${jobId}] ${message}`);
@@ -4805,6 +4949,16 @@ app.get("/hls/:jobId/:file", async (req, res) => {
   }
 });
 
+// Bundle Dropbox de la route session (/hls/...) : Range relayé depuis Dropbox.
+app.get("/hls/:jobId/bundle/:bundleId", async (req, res) => {
+  const { jobId, bundleId } = req.params;
+  const job = getJob(jobId);
+  if (!job || !ownsJob(job, req.user) || !job?.segments?.length || !job.token) {
+    return res.status(404).type("text/plain").end("Introuvable");
+  }
+  return serveDropboxBundle(req, res, job, bundleId);
+});
+
 // ---------- Lien m3u8 direct (admin uniquement, sans cookie) ----------
 
 // Le jeton signé est limité à ce contenu ; il n'ouvre que les contenus de
@@ -4840,7 +4994,7 @@ app.get("/hls-direct/:jobId/master.m3u8", async (req, res) => {
   try {
     const query = encodeURIComponent(token);
     if (isBundleJob(job)) {
-      const bundleInfo = bundleUrlsForJob(job);
+      const bundleInfo = bundleUrlsForRoute(job, { prefix: "/hls-direct", jobId, query });
       if (bundleInfo.expired.length > 0) {
         const message = adSiteExpiredMessage(job, bundleInfo);
         console.warn(`[hls-direct ${jobId}] ${message}`);
@@ -4891,6 +5045,13 @@ app.get("/hls-direct/:jobId/key", (req, res) => {
   res.setHeader("Content-Type", "application/octet-stream");
   res.setHeader("Cache-Control", "no-store");
   res.sendFile(keyPath);
+});
+
+// Bundle Dropbox du lien direct : le jeton admin suffit, Range relayé.
+app.get("/hls-direct/:jobId/bundle/:bundleId", async (req, res) => {
+  const access = checkDirectAccess(req, res, req.params.jobId);
+  if (!access) return;
+  return serveDropboxBundle(req, res, access.job, req.params.bundleId);
 });
 
 // Segments du lien direct : récupère le PNG TikTok, extrait le .ts et le sert.
@@ -5161,14 +5322,18 @@ app.get("/api/public/player/:jobId/master.m3u8", async (req, res) => {
   // (~1 an) ; la playlist est réécrite avec leurs URLs sans aucune recherche
   // dans la bibliothèque Creative, et les plages #EXT-X-BYTERANGE sont gardées.
   if (isBundleJob(job)) {
-    const bundleInfo = bundleUrlsForJob(job);
+    const queryBundle = encodeURIComponent(token);
+    const bundleInfo = bundleUrlsForRoute(job, {
+      prefix: "/api/public/player",
+      jobId,
+      query: queryBundle,
+    });
     if (bundleInfo.expired.length > 0) {
       const message = adSiteExpiredMessage(job, bundleInfo);
       console.warn(`[public player ${jobId}] ${message}`);
       return sendPlaylistJsonError(res, 422, message, "ADSITE_URL_EXPIRED");
     }
     logAdSiteExpiryWarning(job, bundleInfo);
-    const queryBundle = encodeURIComponent(token);
     try {
       const playlist = rewritePlaylist(storedPlaylist, job, {
         keyUri: `/api/public/player/${jobId}/key?t=${queryBundle}`,
@@ -5179,7 +5344,7 @@ app.get("/api/public/player/:jobId/master.m3u8", async (req, res) => {
       res.setHeader("Pragma", "no-cache");
       return res.send(playlist);
     } catch (err) {
-      console.error(`[public player ${jobId}] bundle ad-site indisponible :`, err.message);
+      console.error(`[public player ${jobId}] bundle indisponible :`, err.message);
       return sendPlaylistJsonError(
         res,
         422,
@@ -5300,6 +5465,14 @@ app.get("/api/public/player/:jobId/key", (req, res) => {
   res.setHeader("Cache-Control", "no-store, max-age=0");
   res.setHeader("Pragma", "no-cache");
   res.sendFile(keyPath);
+});
+
+// Bundle Dropbox public : jeton de lecture éphémère vérifié, Range relayé
+// depuis Dropbox (206 + Content-Range), octets exacts du bundle stocké.
+app.get("/api/public/player/:jobId/bundle/:bundleId", async (req, res) => {
+  const access = checkPublicPlayback(req, res, req.params.jobId);
+  if (!access) return;
+  return serveDropboxBundle(req, res, access.job, req.params.bundleId);
 });
 
 // Segment .ts rangé avec le contenu (archive qui contient ses propres
