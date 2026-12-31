@@ -15413,14 +15413,17 @@ process.exit(0);`,
       check(
         isHfEnabled() &&
           upA.path === hfPathA &&
-          upA.mode === "raw" &&
+          upA.mode === "lfs" &&
           upA.bytes === segA.length &&
-          stateA.hits.hfUpload === 1 &&
+          stateA.hits.hfUpload === 0 &&
+          stateA.hits.hfLfsBatch === 1 &&
+          stateA.hits.hfLfsPut === 1 &&
+          stateA.hits.hfCommit === 1 &&
           stateA.hits.hfAuthFail === 0 &&
           stateA.hfFiles.length === 1 &&
           fileA?.size === segA.length &&
           fileA?.sha256 === shaA,
-        "Envoi HF : un appel binaire brut par segment, un seul fichier neutre stocké, octets identiques (sha256)"
+        "Envoi HF par git-lfs : lot LFS -> PUT -> commit NDJSON, aucun appel à l'ancien envoi direct, un seul fichier neutre stocké, octets identiques (sha256)"
       );
       const dlA = await fetchHfSegment(hfPathA);
       const dlABuf = Buffer.from(await dlA.arrayBuffer());
@@ -15445,13 +15448,14 @@ process.exit(0);`,
       const shaB = crypto.createHash("sha256").update(segB).digest("hex");
       check(
         upB.mode === "lfs" &&
-          stateB.hits.hfLfsBatch === 1 &&
-          stateB.hits.hfLfsPut === 1 &&
-          stateB.hits.hfCommit === 1 &&
+          stateB.hits.hfUpload === 0 &&
+          stateB.hits.hfLfsBatch === 2 &&
+          stateB.hits.hfLfsPut === 2 &&
+          stateB.hits.hfCommit === 2 &&
           stateB.hits.hfAuthFail === 0 &&
           fileB?.size === segB.length &&
           fileB?.sha256 === shaB,
-        "Repli LFS : si l'envoi direct est refusé (405), lot LFS -> PUT -> commit NDJSON, fichier final identique (sha256)"
+        "Deuxième envoi HF par git-lfs : compteurs cumulés (2 lots, 2 PUT, 2 commits), toujours aucun appel à l'ancien envoi direct, fichier final identique (sha256)"
       );
       await mockConfig({ hfDirectFail: false });
       await mockConfig({ hfToken: "hf_autre_jeton_simule" });
@@ -15628,11 +15632,12 @@ process.exit(0);`,
             stateHf.hfFiles.some((file) => file.path === segment.hfPath && file.size === segment.bytes)
           ) &&
           stateHf.hfFiles.reduce((sum, file) => sum + file.size, 0) === totalBytesHf &&
-          stateHf.hits.hfUpload === diskHf.segments.length &&
+          stateHf.hits.hfUpload === 0 &&
+          stateHf.hits.hfCommit === diskHf.segments.length &&
           stateHf.hits.adSiteUpload === 0 &&
           stateHf.adSiteFiles.length === 0 &&
           stateHf.images.length === 0,
-        "Stockage Hugging Face prioritaire sur ad-site : un fichier .bin par segment sur HF, aucun envoi ad-site ni image Creative"
+        "Stockage Hugging Face prioritaire sur ad-site : un commit LFS par segment sur HF (aucun envoi direct), aucun envoi ad-site ni image Creative"
       );
       const localFilesHf = fs.readdirSync(dirHfOut);
       check(

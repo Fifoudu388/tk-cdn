@@ -1,5 +1,11 @@
 # Journal des modifications
 
+## Envoi Hugging Face par git-lfs (endpoint /upload/main retiré)
+
+- **Panne en production** : le premier segment d'un vrai upload de 5 min échouait avec `HTTP 410 — {"error":"This endpoint is deprecated and has been retired, use the commit endpoint instead. Upgrade your huggingface_hub library to use the new endpoint."}`. Hugging Face a retiré l'ancien envoi direct `POST /api/datasets/<repo>/upload/main/<chemin>`.
+- **Correctif** (`lib/huggingface.js`) : l'envoi direct (`uploadHfRaw`) est supprimé. `uploadHfSegment` passe directement par le protocole git-lfs (`uploadHfLfs` : lot LFS → PUT sur l'URL présignée → vérification → commit NDJSON `lfsFile`) et retourne `{ path, bytes, mode: "lfs" }`. Les mêmes reprises (1,5/5/15 s) et les mêmes messages d'erreur qu'avant sont conservés. Le premier commit peut être lent (~30 s), les suivants ~0,5 s.
+- **Tests** (`tests/full/mock-server.mjs`, `tests/full/test-full.mjs`) : le mock répond désormais `410` avec le message Hugging Face sur `/hf/api/datasets/<repo>/upload/main/<chemin>` après vérification du jeton. Les attentes vérifient `mode: "lfs"`, `hfUpload === 0`, `hfLfsBatch === 1`, `hfLfsPut === 1`, `hfCommit === 1` au premier envoi, compteurs cumulés à 2 au deuxième, et pour l'intégration worker HF `hfUpload === 0` et `hfCommit === segments.length`.
+
 ## Stockage Hugging Face des nouveaux médias (segments chiffrés)
 
 - **Adaptateur Hugging Face** (`lib/huggingface.js`) : envoi d'un petit fichier par segment HLS chiffré AES-128 sous un chemin neutre aléatoire `d/<16 hex>/<32 hex>.bin`, dépôt dataset privé `snapttkk/tk-cdn` (`HF_REPO`), jeton `HF_TOKEN` lu uniquement côté serveur/worker. Envoi direct binaire avec repli automatique sur le protocole git-lfs (lot → PUT → commit NDJSON), reprises 1,5/5/15 s, erreurs claires 401/403/404. Lecture par `fetch` avec `Authorization: Bearer` et `Range` relayé (200/206/416), jamais écrite sur disque.

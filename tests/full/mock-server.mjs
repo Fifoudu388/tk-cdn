@@ -1061,21 +1061,16 @@ const server = http.createServer(async (req, res) => {
     };
     if (pathname === "/hf" || pathname.startsWith("/hf/")) {
       const hfMethod = req.method || "GET";
-      // Envoi direct d'un fichier : POST /api/datasets/<repo>/upload/main/<chemin>
+      // Ancien envoi direct retiré par Hugging Face : POST /api/datasets/<repo>/upload/main/<chemin>
+      // Renvoie 410 après vérification du jeton, comme le vrai service.
       const uploadMatch = /^\/hf\/api\/datasets\/([^/]+\/[^/]+)\/upload\/main\/(.+)$/.exec(pathname);
       if (uploadMatch && hfMethod === "POST") {
-        const body = await readBody(req);
+        await readBody(req);
         if (!hfAuthOk()) return json(res, 401, { error: "Invalid username or password." });
-        const hfPath = decodeURIComponent(uploadMatch[2]);
-        if (!/^d\/[0-9a-f]{16}\/[0-9a-f]{32}\.bin$/.test(hfPath)) {
-          hits.hfInvalid++;
-          return json(res, 400, { error: "Invalid path" });
-        }
-        if (config.hfUploadFail) return json(res, 500, { error: "simulated upload failure" });
-        if (config.hfDirectFail) return json(res, 405, { error: "method not allowed" });
-        hfFiles.set(hfPath, { bytes: body, createdAt: Date.now() });
-        hits.hfUpload++;
-        return json(res, 200, { ok: true, path: hfPath });
+        return json(res, 410, {
+          error:
+            "This endpoint is deprecated and has been retired, use the commit endpoint instead. Upgrade your huggingface_hub library to use the new endpoint.",
+        });
       }
       // Commit NDJSON (protocole LFS) : POST /api/datasets/<repo>/commit/main
       const commitMatch = /^\/hf\/api\/datasets\/([^/]+\/[^/]+)\/commit\/main$/.exec(pathname);
