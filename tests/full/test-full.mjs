@@ -32,7 +32,12 @@ import {
   isBundleJob,
   rewritePlaylist,
 } from "../../lib/playlist.js";
-import { adSiteUrlExpiresAt, adSiteUrlFromWebUri } from "../../lib/tiktok.js";
+import {
+  adSiteUrlExpiresAt,
+  adSiteUrlFromWebUri,
+  uploadAdSiteBundle,
+} from "../../lib/tiktok.js";
+import { config as appConfig } from "../../lib/config.js";
 import { collectMediaUrlRefreshCandidates } from "../../lib/url-refresh.js";
 import {
   COPY_MAX_KEYFRAME_GAP_SECONDS,
@@ -14322,8 +14327,10 @@ process.exit(0);`,
         defaultHeader.readUInt16LE(28) === 24 &&
         defaultHeader.readUInt32LE(30) === 0 &&
         defaultHeader.readUInt32LE(34) === 29_315_616 &&
+        defaultHeader.readInt32LE(38) === 3780 &&
+        defaultHeader.readInt32LE(42) === 3780 &&
         bundleBmpHeaderLength() === 54,
-      "BMP Vodix par défaut : en-tête 24 bits valide 3128×3124 (54 o + 29 315 616 o de pixels = 29 315 670 o), offset données 54"
+      "BMP Vodix par défaut : en-tête 24 bits valide 3128×3124 (54 o + 29 315 616 o de pixels = 29 315 670 o), offset données 54, résolution 3780 px/m"
     );
     const smallMax = BUNDLE_BMP_HEADER_BYTES + BUNDLE_BMP_ROW_BYTES;
     const smallLayout = bundleBmpLayout(smallMax);
@@ -14707,6 +14714,105 @@ process.exit(0);`,
       "Lecture Range du BMP : réponses 206 avec Content-Range exact, chaque plage #EXT-X-BYTERANGE rend les octets TS identiques au BMP envoyé"
     );
 
+    // Réempoi du cache CDN par uploadAdSiteBundle : GET complet immédiat,
+    // vérification octet pour octet, nouvel envoi si le premier BMP est déjà
+    // reconverti, échec clair si TikTok reconvertit tous les BMP.
+    {
+      const savedAds = { ...appConfig.tiktok.adSite };
+      const savedHosts = [...(appConfig.tiktok.adSite.cdnHosts || [])];
+      const hadMockHost = savedHosts.includes("mockcdn.tiktok.test");
+      if (!hadMockHost) appConfig.tiktok.adSite.cdnHosts.push("mockcdn.tiktok.test");
+      const savedFetch = globalThis.fetch;
+      globalThis.fetch = (input, init) => {
+        const rawUrl = typeof input === "string" ? input : input?.url || String(input);
+        if (rawUrl.startsWith("https://mockcdn.tiktok.test/")) {
+          return savedFetch(rawUrl.replace("https://mockcdn.tiktok.test", `${MOCK_BASE}/cdn`), init);
+        }
+        return savedFetch(input, init);
+      };
+      try {
+        appConfig.tiktok.adSite.uploadUrl = `${MOCK_BASE}/ads/mi/api/v2/i18n/material/image/upload/?aadvid=7721009989862866996&is_compressed=0`;
+        appConfig.tiktok.adSite.cookie = "csrftoken=test-warm";
+        appConfig.tiktok.adSite.csrfToken = "test-warm";
+        appConfig.tiktok.adSite.origin = "https://ads.tiktok.com";
+        appConfig.tiktok.adSite.referer =
+          "https://ads.tiktok.com/i18n/creative-library/own/image?aadvid=7721009989862866996";
+        appConfig.tiktok.adSite.advertiserId = "7721009989862866996";
+        appConfig.tiktok.adSite.accessToken = "";
+        appConfig.tiktok.adSite.fileField = "Filedata";
+        await mockConfig({ adSiteReencodeBmp: false, adSiteReencodeBmpOnce: false });
+        const beforeWarm = await mockState();
+        const warmed = await uploadAdSiteBundle(b0.buffer, `${unitId}-warm.image`);
+        const afterWarm = await mockState();
+        const warmFile = afterWarm.adSiteFiles.find(
+          (file) => file.fileName === `${unitId}-warm.bmp`
+        );
+        check(
+          warmed?.warmed === true &&
+            /^https:\/\/mockcdn\.tiktok\.test\/ad-site-i18n-sg\//.test(warmed.url || "") &&
+            warmFile?.sourceFormat === "bmp" &&
+            warmFile?.format === "bmp" &&
+            warmFile?.preserved === true &&
+            afterWarm.hits.adSiteUpload === beforeWarm.hits.adSiteUpload + 1 &&
+            afterWarm.hits.adSiteFull === beforeWarm.hits.adSiteFull + 1,
+          "Réempoi ad-site : chaque bundle BMP est relu en entier juste après l'envoi (GET complet, bmp2bmp, octets identiques) pour le fixer dans le cache CDN"
+        );
+
+        await mockConfig({ adSiteReencodeBmp: false, adSiteReencodeBmpOnce: true });
+        const beforeOnce = await mockState();
+        const retried = await uploadAdSiteBundle(b0.buffer, `${unitId}-warm-retry.image`);
+        const afterOnce = await mockState();
+        const retriedPath = retried?.url
+          ? new URL(retried.url).pathname.replace(/^\//, "")
+          : "";
+        const retriedBmp = afterOnce.adSiteFiles.find(
+          (file) => file.path === retriedPath
+        );
+        check(
+          retried?.warmed === true &&
+            afterOnce.hits.adSiteUpload >= beforeOnce.hits.adSiteUpload + 2 &&
+            afterOnce.adSiteFiles.some(
+              (file) =>
+                file.fileName === `${unitId}-warm-retry.bmp` &&
+                file.sourceFormat === "bmp" &&
+                file.format === "jpeg" &&
+                file.reencodedFromBmp === true
+            ) &&
+            afterOnce.adSiteFiles.some(
+              (file) =>
+                file.fileName === `${unitId}-warm-retry-r2.bmp` &&
+                file.sourceFormat === "bmp" &&
+                file.format === "bmp" &&
+                file.preserved === true
+            ) &&
+            retriedBmp?.fileName === `${unitId}-warm-retry-r2.bmp` &&
+            retriedBmp?.preserved === true,
+          "Réempoi ad-site : si TikTok a reconverti le premier BMP en JPEG (bmp2jpeg), un second envoi immédiat est conservé en BMP et utilisé"
+        );
+
+        await mockConfig({ adSiteReencodeBmp: true, adSiteReencodeBmpOnce: false });
+        const beforeFail = await mockState();
+        let warmFail = null;
+        try {
+          await uploadAdSiteBundle(b0.buffer, `${unitId}-warm-fail.image`);
+        } catch (err) {
+          warmFail = err;
+        }
+        const afterFail = await mockState();
+        check(
+          warmFail?.converted === true &&
+            /reconverti|bmp2jpeg/i.test(warmFail.message || "") &&
+            afterFail.hits.adSiteUpload >= beforeFail.hits.adSiteUpload + 2,
+          "Réempoi ad-site : si TikTok reconvertit tous les BMP, l'envoi échoue clairement après deux essais au lieu d'enregistrer un bundle cassé"
+        );
+        await mockConfig({ adSiteReencodeBmp: false, adSiteReencodeBmpOnce: false });
+      } finally {
+        globalThis.fetch = savedFetch;
+        appConfig.tiktok.adSite.cdnHosts = savedHosts;
+        Object.assign(appConfig.tiktok.adSite, savedAds);
+      }
+    }
+
     // Refus réel simulé : un fichier qui n'est ni PNG, JPEG ni BMP envoyé à
     // l'endpoint ad-site reçoit HTTP 200, code 50002 « Le tableau est incomplet. ».
     const badAdSiteForm = new FormData();
@@ -15008,8 +15114,8 @@ process.exit(0);`,
         rangesOk29 &&
           rangesHeadersOk29 &&
           stateAfterRanges29.hits.adSiteRange >= rangeLines29.length &&
-          stateAfterRanges29.hits.adSiteFull === 0,
-        `Lecture par morceaux : ${stateAfterRanges29.hits.adSiteRange} requêtes Range 206 image/bmp (bmp2bmp, Content-Range exact, x-length) sur le CDN ad-site, chaque plage donne un flux TS valide (AES déchiffré), aucun téléchargement complet`
+          stateAfterRanges29.hits.adSiteFull === state29.hits.adSiteFull,
+        `Lecture par morceaux : ${stateAfterRanges29.hits.adSiteRange} requêtes Range 206 image/bmp (bmp2bmp, Content-Range exact, x-length) sur le CDN ad-site, chaque plage donne un flux TS valide (AES déchiffré), aucun téléchargement complet pendant la lecture (le réempoi post-envoi est compté avant)`
       );
       // Un fichier ad-site complet est bien un BMP valide : octets identiques au
       // BMP envoyé (hash upload == hash stocké) et chaque plage Range est égale

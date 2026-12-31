@@ -5,10 +5,11 @@ import fs from "node:fs";
 import http from "node:http";
 import zlib from "node:zlib";
 
-// Fichier JPEG fixe qui simule le réencodage TikTok d'un PNG ou d'un JPEG
-// envoyé sur l'ad-site (TikTok décode l'image et la réencode en JPEG : blocs
-// privés, commentaires et octets d'origine disparaissent). Un BMP 24 bits
-// valide est, lui, conservé octet pour octet par TikTok (`bmp2bmp`).
+// Fichier JPEG fixe qui simule le réencodage TikTok d'un PNG, d'un JPEG ou
+// d'un BMP envoyé sur l'ad-site (TikTok décode l'image et la réencode en JPEG :
+// blocs privés, commentaires et octets d'origine disparaissent). Un BMP 24 bits
+// valide reste conservé octet pour octet (`bmp2bmp`) tant qu'il est dans le
+// cache CDN ; `adSiteReencodeBmp` simule sa conversion à froid (`bmp2jpeg`).
 const TIKTOK_REENCODED_JPEG = fs.readFileSync(
   new URL("./fixtures/tiktok-reencode.jpg", import.meta.url)
 );
@@ -73,6 +74,10 @@ const config = {
   // Stockage ad-site simulé.
   adSiteUploadFail: false,
   adSiteCdnFail: false,
+  // Simule la conversion TikTok des BMP en JPEG (bmp2jpeg) : tous les BMP, ou
+  // seulement le premier envoyé après activation (adSiteReencodeBmpOnce).
+  adSiteReencodeBmp: false,
+  adSiteReencodeBmpOnce: false,
   // Simule une réponse d'envoi sans data.url (reconstruction depuis web_uri).
   adSiteOmitUrl: false,
   // Durée de validité des liens signés renvoyés (secondes ; négatif = expiré).
@@ -362,6 +367,7 @@ const server = http.createServer(async (req, res) => {
           reencoded: entry.reencoded,
           reencodedFromPng: entry.reencodedFromPng,
           reencodedFromJpeg: entry.reencodedFromJpeg,
+          reencodedFromBmp: entry.reencodedFromBmp,
           preserved: entry.preserved,
           uploadedBytes: entry.uploadedBytes,
           uploadedSha256: entry.uploadedSha256,
@@ -485,6 +491,8 @@ const server = http.createServer(async (req, res) => {
         tiktokListIgnoreDates: false,
         adSiteUploadFail: false,
         adSiteCdnFail: false,
+        adSiteReencodeBmp: false,
+        adSiteReencodeBmpOnce: false,
         adSiteOmitUrl: false,
         adSiteExpiresSeconds: 365 * 24 * 3600,
         adsListFail: false,
@@ -664,13 +672,22 @@ const server = http.createServer(async (req, res) => {
         hits.adSiteInvalid++;
         return json(res, 200, { msg: "Le tableau est incomplet.", code: 50002, data: {}, extra: {} });
       }
-      const reencoded = !uploadedBmp;
+      let convertBmp = false;
+      if (uploadedBmp) {
+        if (config.adSiteReencodeBmp) convertBmp = true;
+        else if (config.adSiteReencodeBmpOnce) {
+          convertBmp = true;
+          config.adSiteReencodeBmpOnce = false;
+        }
+      }
+      const reencoded = !uploadedBmp || convertBmp;
       const sourceFormat = uploadedBmp ? "bmp" : uploadedPng ? "png" : "jpeg";
       const reencodedFromPng = sourceFormat === "png";
       const reencodedFromJpeg = sourceFormat === "jpeg";
+      const reencodedFromBmp = sourceFormat === "bmp" && convertBmp;
       const storedBytes = reencoded ? TIKTOK_REENCODED_JPEG : fileBytes;
       const jpeg = reencoded ? parseJpegUpload(storedBytes) : null;
-      const bmp = uploadedBmp || null;
+      const bmp = uploadedBmp && !convertBmp ? uploadedBmp : null;
       const format = reencoded ? "jpeg" : "bmp";
       const preserved = storedBytes.equals(fileBytes);
       const index = nextAdSite++;
@@ -689,6 +706,7 @@ const server = http.createServer(async (req, res) => {
         reencoded,
         reencodedFromPng,
         reencodedFromJpeg,
+        reencodedFromBmp,
         sourceFormat,
         format,
         preserved,
@@ -709,7 +727,7 @@ const server = http.createServer(async (req, res) => {
       });
       const expires = Math.floor(Date.now() / 1000) + Number(config.adSiteExpiresSeconds || 0);
       const signedUrl = `https://mockcdn.tiktok.test/${key}?lk3s=6d71dd51&x-expires=${expires}&x-signature=${hash}`;
-      const info = uploadedBmp || jpeg;
+      const info = uploadedBmp && !convertBmp ? uploadedBmp : jpeg;
       return json(res, 200, {
         msg: "success",
         code: 0,
@@ -839,12 +857,13 @@ const server = http.createServer(async (req, res) => {
         if (!entry) return text(res, 404, "Fichier ad-site introuvable");
         const total = entry.bytes.length;
         const isBmp = entry.format === "bmp";
-        // En-têtes du CDN TikTok ad-site observés sur un vrai BIM Vodix :
+        // En-têtes du CDN TikTok ad-site observés sur un vrai BMP Vodix :
         // image/bmp + imagex-fmt bmp2bmp + x-length + CORS *, Range 206 avec
-        // Content-Range. Les JPEG recompressés restent en image/jpeg.
+        // Content-Range. Un BMP converti à froid sort en bmp2jpeg, les PNG et
+        // JPEG réencodés en jpeg2jpeg.
         const common = {
           "Content-Type": isBmp ? "image/bmp" : "image/jpeg",
-          "imagex-fmt": isBmp ? "bmp2bmp" : "jpeg2jpeg",
+          "imagex-fmt": isBmp ? "bmp2bmp" : entry.reencodedFromBmp ? "bmp2jpeg" : "jpeg2jpeg",
           "x-length": String(total),
           "Accept-Ranges": "bytes",
           "Access-Control-Allow-Origin": "*",
