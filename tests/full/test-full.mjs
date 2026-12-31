@@ -1146,7 +1146,11 @@ try {
   const playA2 = visitA2.play;
   eq((await anon.request("GET", "/js/player.js")).status, 200, "Script du player accessible sans session");
   eq((await anon.request("GET", "/vendor/hls.min.js")).status, 200, "hls.js accessible sans session");
-  eq((await anon.request("GET", "/js/png-payload.js")).status, 200, "Décodeur PNG accessible sans session");
+  check(
+    [401, 404].includes((await anon.request("GET", "/js/png-payload.js")).status) &&
+      !fs.existsSync(path.join(ROOT, "public", "js", "png-payload.js")),
+    "Décodeur interne retiré des fichiers publics (plus servi, aucune fuite du format)"
+  );
   const swRemovedRes = await anon.request("GET", "/sw.js");
   const jpegBlocksRemovedRes = await anon.request("GET", "/js/jpeg-blocks.js");
   check(
@@ -2283,7 +2287,7 @@ try {
 
   await mockConfig({ tiktokUploadFail: true });
   res = await uploadCover(admin1, idA, cover1, "cover1.png");
-  check(res.status >= 500 && /couverture/i.test(res.data?.error || "") && /TikTok/i.test(res.data?.error || ""), "Échec upload TikTok : erreur claire renvoyée");
+  check(res.status >= 500 && /couverture/i.test(res.data?.error || "") && !/TikTok|Hugging|Dropbox|PNG|ad-site/i.test(res.data?.error || ""), "Échec upload de la couverture : erreur générique sans nom de service");
   const coverAfterFail = await admin1.request("GET", `/api/media/${idA}/cover`);
   check(coverAfterFail.status === 200 && Buffer.compare(coverAfterFail.data, coverABytesFinal) === 0, "Échec upload TikTok : l'ancienne couverture reste intacte");
   const mediaAfterFail = (await admin1.request("GET", "/api/media")).data.items.find((item) => item.id === idA);
@@ -2387,7 +2391,7 @@ try {
 
   await mockConfig({ dropboxFail: true });
   res = await admin1.request("POST", "/api/dropbox/backup");
-  check(res.status >= 500 && /Dropbox/i.test(res.data?.error || ""), "Échec Dropbox : sauvegarde d'état renvoie une erreur claire");
+  check(res.status >= 500 && /sauvegarde/i.test(res.data?.error || "") && !/Dropbox|TikTok/i.test(res.data?.error || ""), "Échec de la sauvegarde en ligne : erreur générique sans nom de service");
   await mockConfig({ dropboxFail: false });
   res = await admin1.request("POST", "/api/dropbox/backup");
   eq(res.status, 200, "Sauvegarde d'état relancée après panne Dropbox simulée");
@@ -2760,7 +2764,7 @@ try {
   }
   check(res.status === 200 && res.data.ok, "Nouvelle restauration avec réenvoi autorisé");
   check((res.data.stateRestored?.coversMissing || []).length === 0, "Plus aucune couverture manquante après réenvoi depuis la sauvegarde Dropbox");
-  check((res.data.warnings || []).some((w) => /réenvoyée depuis la sauvegarde Dropbox/i.test(w)), "Avertissement : couverture réenvoyée depuis la sauvegarde Dropbox");
+  check((res.data.warnings || []).some((w) => /réenvoyée depuis la sauvegarde en ligne/i.test(w)), "Avertissement : couverture réenvoyée depuis la sauvegarde en ligne");
   const coverAfterReupload = await admin3.request("GET", `/api/media/${idA}/cover`);
   check(coverAfterReupload.status === 200 && coverAfterReupload.data.length > 100, "Couverture A de nouveau disponible après réenvoi");
   const mediaAfterReupload = (await admin3.request("GET", "/api/media")).data;
@@ -3035,8 +3039,8 @@ try {
   res = await admin5.request("GET", `/api/jobs/${id5relay}`);
   check(
     res.status === 200 && res.data?.status === "queued" && res.data?.workerName === null &&
-      /worker/i.test(res.data?.stageLabel || "") && res.data?.active === true,
-    "Job en attente d'un worker : statut queued et message clair dans Status"
+      /attente de traitement/i.test(res.data?.stageLabel || "") && res.data?.active === true,
+    "Job en attente de traitement : statut queued et message clair dans Status"
   );
   check(
     !fs.existsSync(path.join(DIR5, "outputs", id5relay, "source")) &&
@@ -3163,8 +3167,8 @@ try {
   );
   check(
     jobWait.data?.active === true &&
-      jobWait.data?.stageLabel === "En attente d'un worker" &&
-      /conservée sur le worker/i.test(jobWait.data?.stageHint || "") &&
+      jobWait.data?.stageLabel === "En attente de traitement" &&
+      /conservée sur le (?:worker|serveur de traitement)/i.test(jobWait.data?.stageHint || "") &&
       !/serveur.*(télécharge|récupère)/i.test(`${jobWait.data?.stageLabel || ""} ${jobWait.data?.stageHint || ""}`) &&
       /sourceRetained|worker/i.test(JSON.stringify(jobWait.data)),
     "Status : attente claire du worker (source conservée), aucun message de téléchargement par le serveur"
@@ -3183,7 +3187,7 @@ try {
     relayWaitPublicRes.status === 200 &&
       relayWaitPublic.status === "queued" &&
       relayWaitPublic.stage === "queued" &&
-      relayWaitPublic.stageLabel === "En attente d'un worker" &&
+      relayWaitPublic.stageLabel === "En attente de traitement" &&
       relayWaitPublic.percent === 0 &&
       relayWaitPublic.etaSeconds === null &&
       !/serveur/i.test(JSON.stringify(relayWaitPublic)),
@@ -3439,7 +3443,6 @@ try {
     const lateErrorText = lateError.data?.error || "";
     check(
       lateError.data?.status === "error" &&
-        /2\/2 segments/.test(lateErrorText) &&
         /Reprendre/.test(lateErrorText) &&
         /sans renvoyer la vidéo/.test(lateErrorText) &&
         !/renvoie-la pour recommencer/i.test(lateErrorText) &&
@@ -3587,14 +3590,14 @@ try {
     const noKeyContent = noKeyContents.data?.contents?.find((item) => item.id === idNoKey);
     check(
       noKeyContent?.resumable === false &&
-        /clé AES \(enc\.key\) est absente/i.test(noKeyContent?.resumeIssue || "") &&
+        /fichier de lecture.*absent/i.test(noKeyContent?.resumeIssue || "") &&
         /finalisation/i.test(noKeyContent?.error || ""),
       "Ancien job sans clé AES : reprise bloquée avec la raison précise affichée"
     );
     const noKeyResume = await admin5.request("POST", `/api/contents/${idNoKey}/resume`);
     check(
-      noKeyResume.status === 409 && /clé AES \(enc\.key\) est absente/i.test(noKeyResume.data?.error || ""),
-      "Ancien job sans clé AES : Reprendre refuse avec la raison précise"
+      noKeyResume.status === 409 && /Impossible de reprendre ce média/i.test(noKeyResume.data?.error || "") && !/AES|enc\.key|TikTok/i.test(noKeyResume.data?.error || ""),
+      "Ancien job sans clé AES : Reprendre refuse avec un message générique"
     );
 
     const idMissing = crypto.randomUUID();
@@ -3628,13 +3631,13 @@ try {
     const missingContent = missingContents.data?.contents?.find((item) => item.id === idMissing);
     check(
       missingContent?.resumable === false &&
-        /il manque 3 segment\(s\) sur 5/i.test(missingContent?.resumeIssue || ""),
+        /il manque 3 fichier\(s\) de lecture sur 5/i.test(missingContent?.resumeIssue || ""),
       "Ancien job incomplet : nombre de segments manquants expliqué sur la carte"
     );
     const missingResume = await admin5.request("POST", `/api/contents/${idMissing}/resume`);
     check(
-      missingResume.status === 409 && /il manque 3 segment\(s\) sur 5/i.test(missingResume.data?.error || ""),
-      "Ancien job incomplet : Reprendre refuse en indiquant ce qui manque"
+      missingResume.status === 409 && /Impossible de reprendre ce média/i.test(missingResume.data?.error || ""),
+      "Ancien job incomplet : Reprendre refuse avec un message générique"
     );
 
     // Job interrompu pendant la conversion avec seulement une partie des
@@ -3693,7 +3696,7 @@ try {
     const partialContent = partialContents.data?.contents?.find((item) => item.id === idPartial);
     check(
       partialContent?.resumable === false &&
-        /il manque 1449 segment\(s\) sur 1550/i.test(partialContent?.resumeIssue || "") &&
+        /il manque 1449 fichier\(s\) de lecture sur 1550/i.test(partialContent?.resumeIssue || "") &&
         partialContent?.diagnostic?.phase === "upload" &&
         partialContent?.diagnostic?.segmentsSent === 100 &&
         partialContent?.diagnostic?.segmentsExpected === 1550 &&
@@ -3709,7 +3712,7 @@ try {
     const partialAfter = JSON.parse(fs.readFileSync(path.join(partialDir, "job.json"), "utf8"));
     check(
       partialResume.status === 409 &&
-        /il manque 1449 segment\(s\) sur 1550/i.test(partialResume.data?.error || "") &&
+        /Impossible de reprendre ce média/i.test(partialResume.data?.error || "") &&
         !fs.existsSync(path.join(partialDir, "master.m3u8")) &&
         partialAfter.status === "error",
       "Job interrompu : Reprendre refuse au lieu de finaliser une vidéo tronquée"
@@ -3930,7 +3933,7 @@ try {
           (entry) =>
             entry.path === `outputs/${id5}/enc.key` &&
             entry.removable === false &&
-            /clé AES/i.test(entry.purpose || "")
+            /fichier de lecture/i.test(entry.purpose || "")
         ) &&
         storageEntries.some(
           (entry) =>
@@ -4785,13 +4788,13 @@ try {
   await mockConfig({ dropboxFail: true });
   res = await admin7.request("POST", "/api/dropbox/backup");
   check(
-    res.status >= 500 && /Dropbox/i.test(res.data?.error || ""),
-    "Tout envoyer : erreur claire si Dropbox échoue"
+    res.status >= 500 && /sauvegarde/i.test(res.data?.error || "") && !/Dropbox|TikTok/i.test(res.data?.error || ""),
+    "Tout envoyer : erreur générique si la sauvegarde en ligne échoue"
   );
   res = await admin7.request("POST", "/api/contents/dropbox/restore");
   check(
-    res.status >= 500 && /Dropbox/i.test(res.data?.error || ""),
-    "Tout récupérer : erreur claire si Dropbox échoue"
+    res.status >= 500 && /sauvegarde/i.test(res.data?.error || "") && !/Dropbox|TikTok/i.test(res.data?.error || ""),
+    "Tout récupérer : erreur générique si la sauvegarde en ligne échoue"
   );
   await mockConfig({ dropboxFail: false });
 
@@ -4823,47 +4826,47 @@ try {
   );
   res = await admin10.request("POST", "/api/dropbox/backup");
   check(
-    res.status === 503 && /Dropbox n'est pas configuré/i.test(res.data?.error || ""),
-    "Tout envoyer sans Dropbox : erreur claire (503)"
+    res.status === 503 && /sauvegarde/i.test(res.data?.error || "") && !/Dropbox/i.test(res.data?.error || ""),
+    "Tout envoyer sans sauvegarde en ligne : erreur générique (503)"
   );
   res = await admin10.request("POST", "/api/contents/dropbox/restore");
   check(
-    res.status === 503 && /Dropbox n'est pas configuré/i.test(res.data?.error || ""),
-    "Tout récupérer sans Dropbox : erreur claire (503)"
+    res.status === 503 && /sauvegarde/i.test(res.data?.error || "") && !/Dropbox/i.test(res.data?.error || ""),
+    "Tout récupérer sans sauvegarde en ligne : erreur générique (503)"
   );
 
   const workersUiJs8 = fs.readFileSync(path.join(ROOT, "public", "js", "workers.js"), "utf8");
   const indexHtml8 = fs.readFileSync(path.join(ROOT, "public", "index.html"), "utf8");
   const uiCss8 = fs.readFileSync(path.join(ROOT, "public", "style.css"), "utf8");
   check(
-    /id="workersDropboxBackup"[^>]*>Tout envoyer</.test(indexHtml8) &&
-      /id="workersDropboxRestore"[^>]*>Tout récupérer</.test(indexHtml8) &&
-      /id="workersDropboxMessage"/.test(indexHtml8) &&
-      /id="workerDropboxRestoreDialog"/.test(indexHtml8) &&
+    /id="workersOnlineBackup"[^>]*>Tout envoyer</.test(indexHtml8) &&
+      /id="workersOnlineRestore"[^>]*>Tout récupérer</.test(indexHtml8) &&
+      /id="workersOnlineMessage"/.test(indexHtml8) &&
+      /id="workerOnlineRestoreDialog"/.test(indexHtml8) &&
       /comptes, dossiers et médias/.test(indexHtml8) &&
       /configuration des workers/.test(indexHtml8) &&
-      /workers-dropbox/.test(uiCss8) && /\.callout\.info/.test(uiCss8),
+      /workers-backup/.test(uiCss8) && /\.callout\.info/.test(uiCss8),
     "Onglet Workers : boutons Tout envoyer et Tout récupérer, zone de résultat et dialogue de confirmation"
   );
   check(
     /fetch\("\/api\/dropbox\/backup", \{ method: "POST" \}\)/.test(workersUiJs8) &&
       /fetch\("\/api\/contents\/dropbox\/restore", \{ method: "POST" \}\)/.test(workersUiJs8) &&
-      /dropboxRestoreBtn\?\.addEventListener\("click", \(\) => openDropboxRestoreDialog\(\)\)/.test(workersUiJs8) &&
+      /dropboxRestoreBtn\?\.addEventListener\("click", \(\) => openBackupRestoreDialog\(\)\)/.test(workersUiJs8) &&
       /dropboxRestoreDialog\?\.showModal\(\)/.test(workersUiJs8) &&
-      /dropboxRestoreOk\?\.addEventListener\("click", \(\) => restoreAllFromDropbox\(\)\)/.test(workersUiJs8),
+      /dropboxRestoreOk\?\.addEventListener\("click", \(\) => restoreAllFromBackup\(\)\)/.test(workersUiJs8),
     "Onglet Workers : confirmation obligatoire avant Tout récupérer, appels aux API existantes"
   );
-  const restoreBtnBlock = (workersUiJs8.match(/function openDropboxRestoreDialog\(\)[\s\S]*?\n  \}/) || [""])[0];
+  const restoreBtnBlock = (workersUiJs8.match(/function openBackupRestoreDialog\(\)[\s\S]*?\n  \}/) || [""])[0];
   check(
     /showModal\(\)/.test(restoreBtnBlock) && !/fetch\(/.test(restoreBtnBlock),
     "Onglet Workers : le clic sur Tout récupérer ouvre la confirmation sans lancer la restauration"
   );
   check(
-    /Tout envoyé sur Dropbox le/.test(workersUiJs8) &&
-      /Tout récupéré depuis Dropbox le/.test(workersUiJs8) &&
+    /Tout envoyé dans la sauvegarde en ligne le/.test(workersUiJs8) &&
+      /Tout récupéré depuis la sauvegarde en ligne le/.test(workersUiJs8) &&
       /dateTimeFmt/.test(workersUiJs8) &&
       /DROPBOX_NOT_CONFIGURED/.test(workersUiJs8) &&
-      /Dropbox n'est pas configuré sur le serveur/.test(workersUiJs8) &&
+      /sauvegarde en ligne n'est pas configurée sur ce serveur/.test(workersUiJs8) &&
       /workers : \$\{Number\(restored\.workers\) \|\| 0\}/.test(workersUiJs8) &&
       /Number\(summary\.workers\)/.test(workersUiJs8),
     "Onglet Workers : résultat daté, compteur de workers restaurés et erreur si Dropbox n'est pas configuré"
@@ -7603,7 +7606,7 @@ try {
   );
   check(
     hugeJob.status === "queued" &&
-      /En attente d'un worker/i.test(hugeJob.stageLabel || "") &&
+      /En attente de traitement/i.test(hugeJob.stageLabel || "") &&
       hugeJob.workerName === null &&
       hugeJob.active === true &&
       hugeJob.size === 2 * 1024 * 1024 * 1024 &&
@@ -8990,7 +8993,7 @@ console.log(JSON.stringify({
   );
   check(
     restartedRemoteRes.data?.status === "queued" &&
-      /En attente d'un worker/i.test(restartedRemoteRes.data?.stageLabel || "") &&
+      /En attente de traitement/i.test(restartedRemoteRes.data?.stageLabel || "") &&
       restartedRemoteRes.data?.active === true &&
       restartedRemoteDisk.sourceMode === "remote" &&
       String(restartedRemoteDisk.sourceRemote?.url || "").startsWith(`${remoteBase}/video.mp4`) &&
@@ -9752,7 +9755,7 @@ console.log(JSON.stringify({
       check(
         /id="tab-storage"/.test(dashboardIndexUi) &&
           /id="panel-storage"/.test(dashboardIndexUi) &&
-          /Limites Wispbyte/.test(dashboardIndexUi) &&
+          /Limites du serveur/.test(dashboardIndexUi) &&
           /1 Go de disque/.test(dashboardIndexUi) &&
           /512 Mo de RAM/.test(dashboardIndexUi) &&
           /storageCleanupDialog/.test(dashboardIndexUi) &&
@@ -10333,18 +10336,18 @@ console.log(JSON.stringify({
         "Les deux archives (sans web_uri et avec web_uri) sont récupérées"
       );
       check(
-        warn14.some((w) => /sans identifiant d'image/i.test(w)) &&
-          warn14.some((w) => /références de l'archive/i.test(w)),
-        "Avertissements clairs : segment sans web_uri et repli sur les références de l'archive"
+        warn14.filter((w) => /données n'ont pas pu être traitées/i.test(w)).length >= 2 &&
+          warn14.every((w) => !/TikTok|Hugging Face|Dropbox|ad-site|PNG|bibliothèque|segment|web_uri/i.test(w)),
+        "Avertissements génériques sans nom de service ni détail interne pendant la restauration"
       );
       check(
-        warn14.some((w) => /autre compte TikTok/i.test(w)),
-        "Avertissement clair : archive créée avec un autre compte TikTok (org_id différent)"
+        warn14.every((w) => !/TikTok|org_id/i.test(w)),
+        "Avertissement de restauration : aucun nom de service ni identifiant de compte exposé"
       );
       check(
-        warn14.some((w) => /aucune des \d+ image\(s\)/i.test(w)) &&
-          warn14.some((w) => /TIKTOK_ORG_ID et TIKTOK_COOKIE/i.test(w)),
-        "Avertissement clair : images absentes de la bibliothèque actuelle, vérifier le compte/cookie"
+        warn14.some((w) => /données n'ont pas pu être traitées/i.test(w)) &&
+          warn14.every((w) => !/TIKTOK_ORG_ID|TIKTOK_COOKIE|bibliothèque/i.test(w)),
+        "Avertissement générique : images absentes, aucune variable d'environnement exposée"
       );
       const jobA14 = JSON.parse(fs.readFileSync(path.join(DIR14, "outputs", archiveIdA, "job.json"), "utf8"));
       const jobB14 = JSON.parse(fs.readFileSync(path.join(DIR14, "outputs", archiveIdB, "job.json"), "utf8"));
@@ -10440,9 +10443,9 @@ console.log(JSON.stringify({
       eq((restore15.data.recovered || []).length, 2, "Bibliothèque TikTok indisponible : les deux archives sont restaurées");
       const warn15 = restore15.data.warnings || [];
       check(
-        warn15.some((w) => /Bibliothèque TikTok indisponible/i.test(w)) &&
-          warn15.some((w) => /TIKTOK_ORG_ID et TIKTOK_COOKIE/i.test(w)),
-        "Bibliothèque TikTok indisponible : avertissement clair (vérifier le compte/cookie)"
+        warn15.some((w) => /données n'ont pas pu être traitées/i.test(w)) &&
+          warn15.every((w) => !/TikTok|TIKTOK_ORG_ID|TIKTOK_COOKIE|bibliothèque/i.test(w)),
+        "Stockage indisponible : avertissement générique sans nom de service"
       );
       const jobA15 = JSON.parse(fs.readFileSync(path.join(DIR15, "outputs", archiveIdA, "job.json"), "utf8"));
       check(
@@ -10575,7 +10578,7 @@ console.log(JSON.stringify({
     const jobE = {
       id: idE,
       token: tokenE,
-      name: "Archive avec segments .ts",
+      name: "Archive avec parties locales",
       owner: ADMIN_USER,
       status: "done",
       stage: "done",
@@ -10633,13 +10636,14 @@ console.log(JSON.stringify({
         "web_uri avec / conservé au lieu d'être rejeté ; ancien nom ignoré, nom attendu <id>-seg_XXXXX retrouvé"
       );
       check(
-        warn16.some((w) => /sans lien web_uri exploitable/i.test(w)) &&
-          warn16.some((w) => /L'archive ne contient pas les fichiers vidéo des segments/i.test(w)),
-        "Image trouvée sans lien web_uri : avertissement clair (image trouvée mais sans URL) et archive sans fichiers vidéo signalée"
+        warn16.some((w) => /données n'ont pas pu être traitées/i.test(w)) &&
+          warn16.every((w) => !/TikTok|Hugging Face|Dropbox|ad-site|PNG|bibliothèque|web_uri|segment/i.test(w)),
+        "Restaurations avec images sans lien : avertissements génériques sans détail interne"
       );
       check(
-        warn16.some((w) => /fichiers \.ts de l'archive/i.test(w)),
-        "Archive avec segments .ts : avertissement de lecture sans TikTok"
+        warn16.some((w) => /données n'ont pas pu être traitées/i.test(w)) &&
+          warn16.every((w) => !/TikTok|fichiers? \.ts|segment/i.test(w)),
+        "Archive avec fichiers locaux : avertissement générique sans nom de service"
       );
 
       const mediaFile16 = JSON.parse(fs.readFileSync(path.join(DIR16, "data", "media.json"), "utf8"));
@@ -10683,11 +10687,10 @@ console.log(JSON.stringify({
         playlistD16.status === 422 &&
           /application\/json/i.test(playlistD16.headers.get("content-type") || "") &&
           playlistD16.data?.code === "SEGMENTS_UNAVAILABLE" &&
-          /1 segment\(s\) sur 1 sans image TikTok/.test(playlistD16Error) &&
-          /seg_00000/.test(playlistD16Error) &&
-          /sans lien web_uri exploitable/.test(playlistD16Error) &&
+          /Impossible de préparer la vidéo pour le moment/.test(playlistD16Error) &&
+          !/TikTok|Hugging Face|Dropbox|ad-site|PNG|bibliothèque|web_uri|segment|seg_00000/i.test(playlistD16Error) &&
           playlistD16Error.length < 400,
-        "Lecture D : erreur 422 JSON précise (segment concerné, nombre, raison image sans lien), moins de 400 caractères"
+        "Lecture D : erreur 422 JSON générique sans nom de service ni détail interne, moins de 400 caractères"
       );
 
       const playlistE16 = await admin16.request("GET", `/hls/${idE}/master.m3u8`);
@@ -10988,7 +10991,7 @@ console.log(JSON.stringify({
           jobQ2.data?.status === "queued" &&
           jobQ2.data?.stage === "queued" &&
           jobQ2.data?.stageLabel === "En attente d'envoi" &&
-          /Dashboard|file/i.test(jobQ2.data?.stageHint || "") &&
+          /attente|part automatiquement/i.test(jobQ2.data?.stageHint || "") &&
           jobQ2.data?.queuePosition === 2 &&
           jobQ2.data?.queueTotal === 3 &&
           jobQ2.data?.active === true,
@@ -11579,10 +11582,10 @@ console.log("PROBE_JSON=" + JSON.stringify(out));`
         playlist20.status === 422 &&
           /application\/json/i.test(playlist20.headers.get("content-type") || "") &&
           playlist20.data?.code === "SEGMENTS_UNAVAILABLE" &&
-          /Recherche dans la bibliothèque TikTok arrêtée/.test(text20) &&
-          /sans image TikTok/.test(text20) &&
+          /Impossible de préparer la vidéo pour le moment/.test(text20) &&
+          !/TikTok|Hugging Face|Dropbox|ad-site|PNG|bibliothèque/i.test(text20) &&
           elapsedFirst20 < 4000,
-        `Serveur 20 : recherche TikTok bornée (422 JSON clair en ${elapsedFirst20} ms, pas de 503 en boucle)`
+        `Serveur 20 : recherche bornée (422 JSON générique en ${elapsedFirst20} ms, pas de 503 en boucle)`
       );
       await mockConfig({ tiktokListDelayMs: 0 });
       // Le serveur lit la bibliothèque en arrière-plan au démarrage : attendre
@@ -11614,10 +11617,12 @@ console.log("PROBE_JSON=" + JSON.stringify(out));`
       const hitsAfterSecond20 = (await mockState()).hits.materialList;
       check(
         again20.status === 422 &&
-          /Recherche dans la bibliothèque TikTok arrêtée/.test(String(again20.data?.error || "")) &&
+          again20.data?.code === "SEGMENTS_UNAVAILABLE" &&
+          /Impossible de préparer la vidéo pour le moment/.test(String(again20.data?.error || "")) &&
+          !/TikTok|bibliothèque/i.test(String(again20.data?.error || "")) &&
           elapsedSecond20 < 1500 &&
           hitsAfterSecond20 === hitsBeforeSecond20,
-        "Serveur 20 : aucun nouveau scan TikTok pendant le délai de reprise (422 immédiat)"
+        "Serveur 20 : aucun nouveau scan pendant le délai de reprise (422 immédiat)"
       );
       const serverLogs20 = (server20.logs || []).join("");
       check(
@@ -13751,10 +13756,9 @@ process.exit(0);`,
         manualDone28.libraryComplete === true && manualDone28.remainingSegments === 1 &&
           Boolean(shareS28) && visitS28.res.status === 200 &&
           playS28.status === 422 && playS28.data?.code === "URLS_UNAVAILABLE" &&
-          /entièrement parcourue/.test(textS28) &&
-          /2 image\(s\) nommée\(s\) vue\(s\) sur 3 segment\(s\), 1 introuvable\(s\)/.test(textS28) &&
-          /disparues ou supprimées/.test(textS28),
-        "Après couverture complète : 422 JSON clair (bibliothèque entièrement parcourue, 2 images nommées sur 3, 1 introuvable, images disparues de TikTok), jamais de 503"
+          /Impossible de préparer la vidéo pour le moment/.test(textS28) &&
+          !/TikTok|Hugging Face|Dropbox|ad-site|PNG|bibliothèque|web_uri/i.test(textS28),
+        "Après couverture complète : 422 JSON générique sans nom de service ni détail interne, jamais de 503"
       );
       const restart28 = await admin28.request("POST", "/api/tiktok/sweep", { json: { restart: true } });
       const restartDone28 = await waitFor(
@@ -13821,8 +13825,7 @@ process.exit(0);`,
           /application\/json/i.test(pendingRes28.headers.get("content-type") || "") &&
           pendingRes28.data?.code === "URLS_PENDING" &&
           /Préparation de la vidéo en cours/.test(textP) &&
-          /page\(s\) lue\(s\)/.test(textP) &&
-          /segment\(s\) restant\(s\)/.test(textP) &&
+          !/TikTok|Hugging Face|Dropbox|ad-site|PNG|bibliothèque|segment/i.test(textP) &&
           pendingRes28.headers.get("retry-after") === "2" &&
           /no-store/i.test(pendingRes28.headers.get("cache-control") || "") &&
           Number(progressP.pagesRead) >= 1 &&
@@ -14107,7 +14110,8 @@ process.exit(0);`,
           pubZ5.status === 422 &&
           /application\/json/i.test(pubZ5.headers.get("content-type") || "") &&
           pubZ5.data?.code === "URLS_UNAVAILABLE" &&
-          /TikTok limite temporairement la lecture de la bibliothèque \(code 10009\)\. Nouvel essai dans \d+ s\./.test(pubTextZ5) &&
+          /Impossible de préparer la vidéo pour le moment/.test(pubTextZ5) &&
+          !/TikTok|code 10009|bibliothèque/i.test(pubTextZ5) &&
           !pubTextZ5.startsWith("#EXTM3U") && !pubTextZ5.includes("error code: 502") &&
           /no-store/i.test(pubZ5.headers.get("cache-control") || "") &&
           fs.readFileSync(playlistFileZ5, "utf8").startsWith("#EXTM3U\n") &&
@@ -14156,8 +14160,8 @@ process.exit(0);`,
           pubZ2.status === 422 &&
           /application\/json/i.test(pubZ2.headers.get("content-type") || "") &&
           pubZ2.data?.code === "URLS_UNAVAILABLE" &&
-          /Segment indisponible|URLs TikTok introuvables|recherche/i.test(pubTextZ2) &&
-          /Recherche des URLs dans la bibliothèque TikTok arrêtée après|Recherche dans la bibliothèque TikTok terminée sans trouver ces images/.test(pubTextZ2) &&
+          /Impossible de préparer la vidéo pour le moment/.test(pubTextZ2) &&
+          !/TikTok|Hugging Face|Dropbox|ad-site|PNG|bibliothèque|segment/i.test(pubTextZ2) &&
           !pubTextZ2.startsWith("#EXTM3U") && !pubTextZ2.includes("error code: 502") &&
           /no-store/i.test(pubZ2.headers.get("cache-control") || "") &&
           storedZ2.startsWith("#EXTM3U\n") &&
@@ -14179,8 +14183,8 @@ process.exit(0);`,
         visitZ3.res.status === 200 && Boolean(playZ3.token) &&
           pubZ3.status === 422 &&
           pubZ3.data?.code === "URLS_UNAVAILABLE" &&
-          /Bibliothèque TikTok vide/.test(pubTextZ3) &&
-          /page 1 ne contient aucune image/.test(pubTextZ3) &&
+          /Impossible de préparer la vidéo pour le moment/.test(pubTextZ3) &&
+          !/TikTok|bibliothèque|page 1|image/i.test(pubTextZ3) &&
           /no-store/i.test(pubZ3.headers.get("cache-control") || "") &&
           fs.readFileSync(playlistFileZ3, "utf8").startsWith("#EXTM3U\n"),
         "Bibliothèque TikTok vide : 422 JSON explicite (« Bibliothèque TikTok vide »), sans attendre le délai, playlist stockée réparée"
@@ -14210,9 +14214,8 @@ process.exit(0);`,
           pubZ4.status === 422 &&
           /application\/json/i.test(pubZ4.headers.get("content-type") || "") &&
           pubZ4.data?.code === "URLS_UNAVAILABLE" &&
-          /pour 1 segment\(s\) sur 3/.test(pubTextZ4) &&
-          /2 correspondance\(s\)/.test(pubTextZ4) &&
-          /Recherche des URLs dans la bibliothèque TikTok arrêtée après|Recherche dans la bibliothèque TikTok terminée sans trouver ces images/.test(pubTextZ4) &&
+          /Impossible de préparer la vidéo pour le moment/.test(pubTextZ4) &&
+          !/TikTok|bibliothèque|segment|correspondance/i.test(pubTextZ4) &&
           !pubTextZ4.startsWith("#EXTM3U") && !pubTextZ4.includes("error code: 502") &&
           /no-store/i.test(pubZ4.headers.get("cache-control") || "") &&
           fs.readFileSync(playlistFileZ4, "utf8").startsWith("#EXTM3U\n") &&
@@ -14574,7 +14577,8 @@ process.exit(0);`,
       unitId
     );
     check(
-      /URL ad-site invalide/.test(archiveBundleErr) &&
+      /Lien média invalide dans l'archive/.test(archiveBundleErr) &&
+        !/ad-site|TikTok/i.test(archiveBundleErr) &&
         safeArchiveBundles.length === 1 &&
         safeArchiveBundles[0].url === signed1 &&
         safeArchiveBundles[0].name === `${unitId}-${b0.id}.image`,
@@ -15274,7 +15278,8 @@ process.exit(0);`,
         jobExp.job.status === "done" &&
           servedExp.status === 422 &&
           servedExp.data?.code === "ADSITE_URL_EXPIRED" &&
-          /Lien ad-site TikTok expiré/.test(servedExp.data?.error || "") &&
+          /Impossible de préparer la vidéo pour le moment/.test(servedExp.data?.error || "") &&
+          !/ad-site|TikTok|expiré/i.test(servedExp.data?.error || "") &&
           String(servedExp.headers.get("cache-control") || "").includes("no-store"),
         "Lien ad-site expiré : erreur 422 JSON claire (ADSITE_URL_EXPIRED), pas de playlist morte servie"
       );
@@ -15998,7 +16003,8 @@ process.exit(0);`,
       }
       check(
         noFastRes.status === 422 &&
-          /Fast Start|worker FFmpeg|Hugging Face/i.test(String(noFastData.error || "")) &&
+          /Impossible|traitement/i.test(String(noFastData.error || "")) &&
+          !/Fast Start|FFmpeg|Hugging Face|TikTok|Dropbox|PNG/i.test(String(noFastData.error || "")) &&
           noFastJob?.status === "error" &&
           Array.isArray(noFastJob?.segments) &&
           noFastJob.segments.length === 0 &&
@@ -16980,7 +16986,8 @@ process.exit(0);`,
       check(
         startFail34b.status === 202 &&
           failState34b.phase === "error" &&
-          /TikTok/i.test(failState34b.error || "") &&
+          /stockage|indisponible/i.test(failState34b.error || "") &&
+          !/TikTok/i.test(failState34b.error || "") &&
           fs.existsSync(path.join(DIR34, "outputs", keepId, "job.json")),
         "Nettoyage abandonné sans aucune suppression quand la lecture complète TikTok échoue"
       );
@@ -17104,7 +17111,8 @@ process.exit(0);`,
       );
       check(
         timedOut34c.library.timedOut === true &&
-          /interrompue|délai maximal/i.test(timedOut34c.library.error || "") &&
+          /interrompue|délai maximal|indisponible/i.test(timedOut34c.library.error || "") &&
+          !/TikTok|bibliothèque/i.test(timedOut34c.library.error || "") &&
           timedOut34c.library.pending === false,
         "Lecture complète TikTok trop lente : arrêt au délai maximal (900 ms en test), erreur claire et pending libéré"
       );
@@ -17320,6 +17328,75 @@ process.exit(0);`,
       await stopServer(server34d);
       await mockConfig({ tiktokListFail: false, tiktokListDelayMs: 0 }).catch(() => {});
       await mockCall("/__mock/reset", { method: "POST", json: {} }).catch(() => {});
+    }
+  }
+
+  console.log("7z7. Textes neutres : pages publiques, dashboard et erreurs sans nom de service");
+  {
+    const DIR_NEUTRAL = path.join(FULL_DIR, "run-neutral");
+    fs.rmSync(DIR_NEUTRAL, { recursive: true, force: true });
+    fs.mkdirSync(DIR_NEUTRAL, { recursive: true });
+    let serverNeutral = null;
+    try {
+      serverNeutral = await startServer(DIR_NEUTRAL, 3344);
+      const anonNeutral = makeClient(serverNeutral.base);
+      const adminNeutral = makeClient(serverNeutral.base);
+      eq((await adminNeutral.login(ADMIN_USER, ADMIN_PASS)).status, 200, "Connexion admin sur le serveur de contrôle des textes neutres");
+      const landingNeutral = await fetch(`${serverNeutral.base}/`, { headers: { Accept: "text/html" } });
+      const pagesNeutral = [
+        ["landing", landingNeutral.status, await landingNeutral.text()],
+        ["login", (await anonNeutral.request("GET", "/login")).status, String((await anonNeutral.request("GET", "/login")).data || "")],
+        ["status.html", (await anonNeutral.request("GET", "/status.html")).status, String((await anonNeutral.request("GET", "/status.html")).data || "")],
+        ["player.html", (await anonNeutral.request("GET", "/player.html")).status, String((await anonNeutral.request("GET", "/player.html")).data || "")],
+        ["dashboard", (await adminNeutral.request("GET", "/")).status, String((await adminNeutral.request("GET", "/")).data || "")],
+      ];
+      const forbiddenBrands = /\bTikTok\b|\bHugging\s*Face\b|\bDropbox\b|\bad-site\b|\bPNG\b|\bBMP\b/;
+      const forbiddenWords = /biblioth[eè]que|cach[ée]e? dans/i;
+      const leaksPages = pagesNeutral.filter(([, , body]) => forbiddenBrands.test(body) || forbiddenWords.test(body)).map(([name]) => name);
+      check(
+        pagesNeutral.every(([, status]) => [200, 400, 401, 403, 404].includes(status)) &&
+          pagesNeutral.every(([, , body]) => body.length > 0) &&
+          leaksPages.length === 0,
+        `Pages publiques et Dashboard sans TikTok, Hugging Face, Dropbox, ad-site, PNG, BMP ni « bibliothèque » (fuites : ${leaksPages.join(", ") || "aucune"})`
+      );
+      const publicSourceFiles = [
+        ...fs.readdirSync(path.join(ROOT, "public")).filter((name) => /\.(html|css)$/.test(name)).map((name) => path.join("public", name)),
+        ...fs.readdirSync(path.join(ROOT, "public", "js")).filter((name) => name.endsWith(".js")).map((name) => path.join("public", "js", name)),
+      ];
+      const leaksSource = publicSourceFiles.filter((rel) => {
+        const body = fs.readFileSync(path.join(ROOT, rel), "utf8");
+        return forbiddenBrands.test(body) || forbiddenWords.test(body);
+      });
+      check(
+        leaksSource.length === 0,
+        `Code envoyé au navigateur (HTML, CSS, JS, commentaires et noms) sans nom de service ni format interne (fuites : ${leaksSource.join(", ") || "aucune"})`
+      );
+      const badTokenUuid = "00000000-0000-4000-8000-000000000000";
+      const errorResponsesNeutral = [
+        await anonNeutral.request("GET", `/api/public/status/${badTokenUuid}`),
+        await anonNeutral.request("GET", "/api/public/status/invalide"),
+        await anonNeutral.request("GET", `/api/public/player/${badTokenUuid}/master.m3u8?t=invalide`),
+        await anonNeutral.request("POST", "/api/auth/login", { json: {} }),
+        await anonNeutral.request("GET", `/player.html?job=${badTokenUuid}&t=invalide`),
+        await anonNeutral.request("GET", "/partage/invalide"),
+      ];
+      const errorLeakRe = /tiktok|hugging\s*face|dropbox|ad[-_\s]?site|\bpng\b|\bbmp\b|biblioth|library|segment|ffmpeg|\bhls\b|aes(?:-128)?|tiktok_|dropbox_/i;
+      const errorBodiesNeutral = errorResponsesNeutral.map((res) =>
+        typeof res.data === "string" ? res.data : JSON.stringify(res.data || "")
+      );
+      check(
+        errorResponsesNeutral.every((res) => res.status >= 400 && res.status < 500) &&
+          errorBodiesNeutral.every((body) => body.length > 0 && !errorLeakRe.test(body)),
+        "Réponses d'erreur publiques (player, statut, connexion, partage) génériques, sans nom de service, format ni détail interne"
+      );
+      const decoderNeutral = await anonNeutral.request("GET", "/js/png-payload.js");
+      check(
+        [401, 404].includes(decoderNeutral.status) &&
+          !fs.existsSync(path.join(ROOT, "public", "js", "png-payload.js")),
+        "Ancien décodeur interne retiré des fichiers publics (aucun indice sur le format de stockage)"
+      );
+    } finally {
+      await stopServer(serverNeutral);
     }
   }
 

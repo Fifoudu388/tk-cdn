@@ -179,7 +179,7 @@ async function main() {
   // Mode public : le serveur injecte soit un jeton de lecture éphémère lié à
   // l'IP du visiteur (média prêt), soit l'état d'attente (média en cours de
   // traitement). Le jeton stable du lien de partage n'est jamais utilisé pour
-  // lire la playlist ; il sert uniquement à consulter le statut public.
+  // lire le flux ; il sert uniquement à consulter le statut public.
   const publicPlay =
     window.TK_PUBLIC_PLAY && typeof window.TK_PUBLIC_PLAY === "object"
       ? window.TK_PUBLIC_PLAY
@@ -234,10 +234,10 @@ async function main() {
   const query = isPublic ? `?t=${encodeURIComponent(publicPlay.token)}` : "";
   const manifestUrl = `${basePath}/master.m3u8${query}`;
 
-  // Le serveur peut répondre 422 URLS_PENDING (couverture TikTok incomplète :
-  // pages lues, segments restants, pause éventuelle) ou 503/502 pendant qu'il
-  // prépare les URLs : on affiche la progression et on réessaie avec un délai
-  // court au lieu d'afficher une erreur sèche ou de laisser hls.js expirer.
+  // Le serveur peut répondre 422 URLS_PENDING (préparation incomplète :
+  // pages lues, fichiers restants, pause éventuelle) ou 503/502 pendant qu'il
+  // prépare les adresses : on affiche la progression et on réessaie avec un délai
+  // court au lieu d'afficher une erreur sèche ou de laisser le lecteur expirer.
   const MANIFEST_RETRY_DELAYS_MS = [1000, 1500, 2000, 2500, 3000, 3000, 3000, 3000, 3000, 3000];
   const PENDING_RETRY_DELAY_MS = 2500;
   const PENDING_MAX_RETRIES = 120;
@@ -285,10 +285,10 @@ async function main() {
   })();
 
   if (!window.Hls || !Hls.isSupported()) {
-    return fail("hls.js n'est pas disponible ou n'est pas supporté par ce navigateur.");
+    return fail("La lecture vidéo n'est pas supportée par ce navigateur.");
   }
 
-  // Vérifie la playlist avant hls.js pour afficher une erreur claire (lien
+  // Vérifie le flux avant le lecteur pour afficher une erreur claire (lien
   // public invalide, contenu en corbeille/supprimé, session expirée).
   const check = await manifestCheck;
   if (check.network) {
@@ -299,7 +299,7 @@ async function main() {
     // Cloudflare et certains proxys remplacent le corps des réponses 5xx par
     // « error code: 502 » : ce n'est pas un message lisible, on préfère le
     // message clair ci-dessous au lieu d'afficher ce corps brut. Les erreurs
-    // de playlist du serveur (422 JSON { error }) restent lisibles en entier.
+    // de lecture du serveur (422 JSON { error }) restent lisibles en entier.
     const readable = readableManifestError(text);
     if (check.status === 401) {
       return fail(
@@ -329,7 +329,7 @@ async function main() {
     }
     if (check.status === 503) {
       // Les tentatives automatiques sont terminées : la vidéo n'est pas prête
-      // côté serveur (préparation ou recherche des segments en cours).
+      // côté serveur (préparation en cours).
       return fail(
         "La vidéo n'est pas encore prête sur le serveur (HTTP 503). Réessaie dans quelques instants."
       );
@@ -358,8 +358,8 @@ async function main() {
       const httpCode = data.response?.code;
       fail(
         isPublic
-          ? `Erreur réseau pendant la lecture (CDN TikTok${httpCode ? `, HTTP ${httpCode}` : ""}) : vérifie la connexion puis recharge la page.`
-          : "Erreur réseau pendant la lecture : vérifie la connexion, ou que la session TikTok est encore valide."
+          ? `Erreur réseau pendant la lecture${httpCode ? ` (HTTP ${httpCode})` : ""} : vérifie la connexion puis recharge la page.`
+          : "Erreur réseau pendant la lecture : vérifie la connexion puis recharge la page."
       );
     } else if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
       fail("Lecture impossible : le navigateur ne peut pas décoder cette vidéo.");

@@ -1,5 +1,5 @@
 // Onglet Médias : espace personnel de rangement (dossiers, sous-dossiers),
-// liste façon bibliothèque, fiche média, déplacement et couverture.
+// liste des médias, fiche média, déplacement et couverture.
 (() => {
   const $ = (id) => document.getElementById(id);
 
@@ -258,7 +258,7 @@
       return { key: "error", label: "Échec", hint: item.error || "La conversion a échoué" };
     }
     if (item.status === "recovered") {
-      return { key: "recovered", label: "Archive", hint: "Segments disponibles sur TikTok uniquement" };
+      return { key: "recovered", label: "Archive", hint: "Fichiers disponibles en ligne uniquement" };
     }
     return { key: "live", label: "En cours", hint: "Conversion en cours" };
   }
@@ -278,7 +278,7 @@
   function qualityLabel(item) {
     if (item.quality) return item.quality;
     if (item.resolution) return item.resolution;
-    return "HLS";
+    return "Vidéo";
   }
 
   function itemById(id) {
@@ -369,7 +369,7 @@
     }
     const scrollY = window.scrollY;
     try {
-      // Liste allégée : les segments sont chargés à l'ouverture de la fiche.
+      // Liste allégée : le détail des fichiers est chargé à l'ouverture de la fiche.
       const response = await fetch("/api/media?light=1", { cache: "no-store" });
       const text = await response.text();
       let payload = {};
@@ -412,7 +412,7 @@
         state.playingItemId = null;
       }
 
-      // La bibliothèque TikTok est lue en arrière-plan : le flux SSE prévient
+      // Les données en ligne sont lues en arrière-plan : le flux SSE prévient
       // dès qu'elle est prête (aucun sondage en boucle).
       const pending = Boolean(payload.libraryPending);
       if (pending) {
@@ -642,7 +642,7 @@
       qualityLabel(item),
       item.size ? formatSize(item.size) : null,
       item.createdAt ? formatDate(item.createdAt) : null,
-      segCount > 0 ? plural(segCount, "segment") : null,
+      segCount > 0 ? plural(segCount, "partie") : null,
     ]
       .filter(Boolean)
       .join(" · ");
@@ -741,7 +741,7 @@
           <span class="media-card-name">${escapeHtml(item.name)}</span>
           <span class="media-card-meta">
             <span class="media-pill">${escapeHtml(qualityLabel(item))}</span>
-            ${segCount > 0 ? `<span class="media-pill">${plural(segCount, "segment")}</span>` : ""}
+            ${segCount > 0 ? `<span class="media-pill">${plural(segCount, "partie")}</span>` : ""}
             ${item.duration ? `<span class="media-pill">${escapeHtml(formatDuration(item.duration))}</span>` : ""}
             ${item.size ? `<span class="media-pill">${escapeHtml(formatSize(item.size))}</span>` : ""}
           </span>
@@ -1229,7 +1229,7 @@
             }
             <span class="media-preview-caption">${
               playable
-                ? "Lecture dans le player HLS"
+                ? "Lecture dans le lecteur"
                 : escapeHtml(st.hint || "Lecture indisponible")
             }</span>
           </div>`;
@@ -1260,8 +1260,8 @@
             <strong>${escapeHtml(qualityLabel(item))}${item.resolution ? ` <small>${escapeHtml(item.resolution)}</small>` : ""}</strong>
           </div>
           <div class="media-meta-item">
-            <span>Segments</span>
-            <strong>${plural(segCount, "segment")}</strong>
+            <span>Parties</span>
+            <strong>${plural(segCount, "partie")}</strong>
           </div>
           <div class="media-meta-item">
             <span>Ajouté le</span>
@@ -1282,7 +1282,7 @@
                    <button type="button" class="btn ghost btn-sm" data-action="copy-link">${ICON.link}<span>Copier</span></button>
                    <button type="button" class="btn ghost btn-sm" data-action="reset-public-link" title="Crée un nouveau lien et invalide l'ancien">${ICON.restore}<span>Réinitialiser</span></button>
                  </div>
-                 <p class="muted">Chaque ouverture du player crée une lecture temporaire liée à l'adresse IP du visiteur, valable 4 h. Le reste du site reste privé. Le lien de partage reste le même après une restauration Dropbox.</p>
+                 <p class="muted">Chaque ouverture du player crée une lecture temporaire liée à l'adresse IP du visiteur, valable 4 h. Le reste du site reste privé. Le lien de partage reste le même après une restauration de la sauvegarde en ligne.</p>
                </div>`
             : ""
         }
@@ -1296,8 +1296,8 @@
       <div class="media-files">
         <div class="media-files-head">
           <div>
-            <p class="media-files-title">${plural(segCount, "segment")} enregistré${segCount > 1 ? "s" : ""}</p>
-            <p class="muted">Chaque segment est une image PNG hébergée sur TikTok. La playlist et la clé restent dans <code>outputs/${escapeHtml(item.id.slice(0, 8))}…/</code>.</p>
+            <p class="media-files-title">${plural(segCount, "partie")} enregistrée${segCount > 1 ? "s" : ""}</p>
+            <p class="muted">Les fichiers de cette vidéo sont hébergés en ligne. Le serveur ne garde que les petites fichiers nécessaires à la lecture.</p>
           </div>
           <div class="media-files-actions">
             ${
@@ -1305,10 +1305,10 @@
                 ? `<button type="button" class="btn secondary btn-sm" data-action="archive">${ICON.archive}<span>Télécharger l'archive</span></button>
                    <button type="button" class="btn ghost btn-sm" data-action="dropbox" ${!state.dropboxConfigured || item.dropbox?.status === "sending" ? "disabled" : ""}>${ICON.dropbox}<span>${
                      item.dropbox?.status === "sending"
-                       ? "Envoi Dropbox…"
+                       ? "Sauvegarde…"
                        : item.dropbox?.status === "sent"
-                         ? "Renvoyer sur Dropbox"
-                         : "Envoyer sur Dropbox"
+                         ? "Mettre à jour la sauvegarde"
+                         : "Sauvegarder en ligne"
                    }</span></button>`
                 : ""
             }
@@ -1322,12 +1322,12 @@
                     (segment, index) => `
                 <li class="media-file-row">
                   <span class="media-file-index">${String(index + 1).padStart(2, "0")}</span>
-                  <span class="media-file-name">${escapeHtml(segment.name || segment.segment || `Segment ${index + 1}`)}</span>
+                  <span class="media-file-name">${escapeHtml(segment.name || segment.segment || `Partie ${index + 1}`)}</span>
                   ${segment.fileId ? `<span class="media-file-id">#${escapeHtml(String(segment.fileId))}</span>` : ""}
                 </li>`
                   )
                   .join("")
-              : '<li class="media-file-row is-empty">Aucun segment enregistré pour ce média.</li>'
+              : '<li class="media-file-row is-empty">Aucune partie enregistrée pour ce média.</li>'
           }
         </ul>
       </div>`;
@@ -1361,7 +1361,7 @@
           }
           ${
             item.m3u8Direct
-              ? `<button type="button" class="btn ghost btn-sm" data-action="copy-m3u8">${ICON.link}<span>Lien m3u8</span></button>`
+              ? `<button type="button" class="btn ghost btn-sm" data-action="copy-m3u8">${ICON.link}<span>Lien direct</span></button>`
               : ""
           }
           <button type="button" class="btn ghost btn-sm" data-action="item-menu" aria-label="Actions du média">${ICON.more}<span>Actions</span></button>
@@ -1377,7 +1377,7 @@
             <span class="media-pill media-pill-quality">${escapeHtml(qualityLabel(item))}</span>
             ${item.duration ? `<span class="media-pill">${escapeHtml(formatDuration(item.duration))}</span>` : ""}
             ${item.size ? `<span class="media-pill">${escapeHtml(formatSize(item.size))}</span>` : ""}
-            ${segCount > 0 ? `<span class="media-pill">${plural(segCount, "segment")}</span>` : ""}
+            ${segCount > 0 ? `<span class="media-pill">${plural(segCount, "partie")}</span>` : ""}
             ${statusPill(item)}
           </div>
           ${
@@ -1410,12 +1410,12 @@
             </div>
             <div class="media-poster-actions">
               <button type="button" class="btn secondary btn-sm" data-action="cover-upload">${ICON.upload}<span>${item.coverUrl ? "Changer l'image" : "Choisir une image"}</span></button>
-              <button type="button" class="btn ghost btn-sm" data-action="cover-tiktok" ${segments.length === 0 ? "disabled" : ""} title="${segments.length === 0 ? "Aucune image TikTok associée" : "Extraire une image fixe d'une image TikTok"}">${ICON.image}<span>Depuis TikTok</span></button>
+              <button type="button" class="btn ghost btn-sm" data-action="cover-tiktok" ${segments.length === 0 ? "disabled" : ""} title="${segments.length === 0 ? "Aucune image disponible" : "Extraire une image fixe de la vidéo"}">${ICON.image}<span>Depuis la vidéo</span></button>
               ${item.coverUrl ? `<button type="button" class="btn ghost btn-sm" data-action="cover-remove">Retirer</button>` : ""}
             </div>
-            <input type="file" id="mediaCoverInput" accept="image/jpeg,image/png,image/webp" hidden />
-            <p class="media-poster-hint">JPEG, PNG ou WebP · 2 Mo max. L'image est redimensionnée (640 px max) puis stockée dans la bibliothèque Images TikTok.</p>
-            <p id="mediaCoverError" class="callout error media-inline-error" ${item.coverMissing ? "" : "hidden"}>${item.coverMissing ? "Couverture introuvable dans la bibliothèque TikTok : envoie une nouvelle image ou réessaie plus tard." : ""}</p>
+            <input type="file" id="mediaCoverInput" accept="image/*" hidden />
+            <p class="media-poster-hint">Image · 2 Mo max. L'image est redimensionnée (640 px max) puis enregistrée dans ton espace.</p>
+            <p id="mediaCoverError" class="callout error media-inline-error" ${item.coverMissing ? "" : "hidden"}>${item.coverMissing ? "Couverture introuvable sur le stockage : envoie une nouvelle image ou réessaie plus tard." : ""}</p>
           </section>
         </aside>
       </div>
@@ -1713,9 +1713,9 @@
       if (!response.ok) throw new Error(payload.error || `Erreur HTTP ${response.status}`);
       const url = new URL(payload.url, window.location.origin).href;
       await copyText(url);
-      toast("Lien m3u8 direct copié (valable 24 h).", "ok");
+      toast("Lien direct copié (valable 24 h).", "ok");
     } catch (err) {
-      toast(`Lien m3u8 impossible : ${err.message}`, "error");
+      toast("Impossible de copier le lien pour le moment, réessaie plus tard.", "error");
     }
   }
 
@@ -1752,10 +1752,10 @@
     }
   }
 
-  async function sendDropbox(item) {
+  async function sendBackup(item) {
     if (!state.dropboxConfigured) {
       toast(
-        "Dropbox n'est pas configuré sur le serveur : ajoute les clés Dropbox dans les variables d'environnement.",
+        "La sauvegarde en ligne n'est pas configurée sur le serveur.",
         "error"
       );
       return;
@@ -1770,13 +1770,13 @@
       if (payload.dropbox) item.dropbox = payload.dropbox;
       if (!response.ok) throw new Error(payload.error || `Erreur HTTP ${response.status}`);
       render();
-      toast("Archive envoyée sur Dropbox.", "ok");
+      toast("Archive sauvegardée en ligne.", "ok");
     } catch (err) {
       if (!item.dropbox || item.dropbox.status !== "error") {
         item.dropbox = { ...(item.dropbox || {}), status: "error", error: err.message };
       }
       render();
-      toast(`Envoi sur Dropbox impossible : ${err.message}`, "error");
+      toast("Impossible d'enregistrer la sauvegarde pour le moment, réessaie plus tard.", "error");
     }
   }
 
@@ -1793,8 +1793,8 @@
           : payload.mode === "queued"
             ? "Reprise lancée : la conversion repart depuis la source conservée."
             : payload.mode === "restart"
-              ? "Segments locaux absents : la conversion repart de zéro."
-              : `Reprise lancée à partir du segment ${payload.resumedFrom} sur ${payload.total}.`;
+              ? "Fichiers de travail absents : la conversion repart de zéro."
+              : `Reprise lancée à partir de la partie ${payload.resumedFrom} sur ${payload.total}.`;
       toast(text, "ok");
       window.TkStatus?.refresh?.();
       await load({ silent: true });
@@ -2001,9 +2001,9 @@
     }
     if (item.m3u8Direct) {
       entries.push({
-        label: "Copier le lien m3u8",
+        label: "Copier le lien direct",
         icon: ICON.link,
-        hint: "Lien direct réservé à l'administrateur (VLC, application externe), valable 24 h",
+        hint: "Lien direct réservé à l'administrateur (application externe), valable 24 h",
         onClick: () => copyM3u8(item),
       });
     }
@@ -2034,16 +2034,16 @@
       const dropboxSending = item.dropbox?.status === "sending";
       entries.push({
         label: dropboxSending
-          ? "Envoi Dropbox…"
+          ? "Sauvegarde…"
           : item.dropbox?.status === "sent"
-            ? "Renvoyer sur Dropbox"
-            : "Envoyer sur Dropbox",
+            ? "Mettre à jour la sauvegarde"
+            : "Sauvegarder en ligne",
         icon: ICON.dropbox,
         disabled: !state.dropboxConfigured || dropboxSending,
         hint: state.dropboxConfigured
-          ? "Envoyer l'archive de sauvegarde sur Dropbox"
-          : "Dropbox non configuré sur le serveur.",
-        onClick: () => sendDropbox(item),
+          ? "Enregistrer l'archive de sauvegarde en ligne"
+          : "Sauvegarde en ligne non configurée sur le serveur.",
+        onClick: () => sendBackup(item),
       });
       entries.push({
         label: "Télécharger l'archive",
@@ -2074,7 +2074,7 @@
         hint:
           item.status === "processing"
             ? "Conversion en cours : attends la fin avant de supprimer"
-            : "Supprime le média et ses segments TikTok",
+            : "Supprime le média et tous ses fichiers",
         onClick: () => openDeleteItemDialog(item),
       });
     }
@@ -2321,7 +2321,7 @@
     state.deleteItemId = item.id;
     deleteItemTitle.textContent = `Supprimer « ${item.name} » ?`;
     deleteItemText.textContent =
-      "Le média, ses segments TikTok et ses fichiers locaux (playlist, clé, couverture) seront supprimés.";
+      "Le média et tous ses fichiers seront supprimés définitivement.";
     deleteItemError.hidden = true;
     deleteItemError.textContent = "";
     deleteItemOk.disabled = false;
@@ -2382,13 +2382,13 @@
             <button type="button" class="media-cover-option" data-segment-name="${escapeHtml(segment.segment || segment.name || "")}">
               <span class="media-cover-index">${index + 1}</span>
               <span class="media-cover-text">
-                <strong>Image TikTok ${index + 1}</strong>
+                <strong>Image ${index + 1}</strong>
                 <small>${escapeHtml(segment.name || segment.segment || "")}</small>
               </span>
             </button>`
             )
             .join("")
-        : '<p class="muted">Aucune image TikTok n\'est associée à ce contenu.</p>';
+        : '<p class="muted">Aucune image n\'est associée à ce contenu.</p>';
     coverDialog.showModal();
   }
 
@@ -2427,7 +2427,7 @@
       coverDialog.close();
       state.coverItemId = null;
       await load({ silent: true });
-      toast("Couverture extraite et enregistrée sur TikTok.", "ok");
+      toast("Couverture extraite et enregistrée.", "ok");
     } catch (err) {
       coverDialogError.textContent = `Extraction impossible : ${err.message}`;
       coverDialogError.hidden = false;
@@ -2478,7 +2478,7 @@
     }
   });
 
-  // Une couverture dont l'image TikTok a disparu ne casse pas la fiche :
+  // Une couverture dont le fichier a disparu ne casse pas la fiche :
   // l'image est remplacée par un visuel de secours et un message clair s'affiche.
   function handleBrokenCover(img) {
     const poster = img.closest(".media-poster");
@@ -2486,12 +2486,12 @@
       img.remove();
       const empty = document.createElement("div");
       empty.className = "media-poster-empty";
-      empty.innerHTML = `${ICON.image}<span>Couverture indisponible sur TikTok</span>`;
+      empty.innerHTML = `${ICON.image}<span>Couverture indisponible</span>`;
       poster.appendChild(empty);
       const notice = document.getElementById("mediaCoverError");
       if (notice) {
         notice.textContent =
-          "Couverture introuvable dans la bibliothèque TikTok (image disparue ou TikTok indisponible). Choisis une nouvelle image ou réessaie plus tard.";
+          "Couverture introuvable sur le stockage. Choisis une nouvelle image ou réessaie plus tard.";
         notice.hidden = false;
       }
     }
@@ -2565,9 +2565,9 @@
     }
     const okType =
       !file.type ||
-      ["image/jpeg", "image/png", "image/webp"].includes(file.type);
+      file.type.startsWith("image/");
     if (!okType) {
-      showCoverError("Format d'image non pris en charge : utilise une image JPEG, PNG ou WebP.");
+      showCoverError("Format d'image non pris en charge : utilise une image.");
       toast("Format d'image non pris en charge.", "error");
       return;
     }
@@ -2585,7 +2585,7 @@
       const payload = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(payload.error || `Erreur HTTP ${response.status}`);
       await load({ silent: true });
-      toast("Couverture enregistrée sur TikTok.", "ok");
+      toast("Couverture enregistrée.", "ok");
     } catch (err) {
       showCoverError(`Couverture impossible : ${err.message}`);
       toast(`Couverture impossible : ${err.message}`, "error");
@@ -2752,7 +2752,7 @@
       return;
     }
     if (action === "dropbox") {
-      if (item) sendDropbox(item);
+      if (item) sendBackup(item);
       return;
     }
     if (action === "resume") {
@@ -2929,7 +2929,7 @@
 
   // ---------- Point d'entrée ----------
 
-  // Le flux SSE prévient quand la bibliothèque TikTok est prête : on relit la
+  // Le flux SSE prévient quand les données en ligne sont prêtes : on relit la
   // liste une seule fois, silencieusement, seulement si elle a changé.
   window.TkLibrarySync?.subscribe((info) => {
     if (info.reason === "library") {

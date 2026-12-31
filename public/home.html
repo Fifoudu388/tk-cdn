@@ -3,10 +3,10 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>tk-cdn — Tes vidéos, hébergées par le CDN de TikTok</title>
+    <title>tk-cdn — Tes vidéos, hébergées et prêtes à partager</title>
     <meta
       name="description"
-      content="tk-cdn convertit une vidéo en HLS chiffré AES-128, cache chaque segment dans un PNG et le sert depuis le CDN de TikTok. Dashboard privé, lecteur public, workers FFmpeg et sauvegarde Dropbox."
+      content="tk-cdn prépare chaque vidéo pour une lecture fluide, la stocke de façon privée et la partage par un lien sécurisé. Dashboard privé, lecteur public et suivi en temps réel."
     />
     <meta name="robots" content="index, follow" />
     <meta name="theme-color" content="#07080d" />
@@ -1051,12 +1051,11 @@
     <main id="accueil">
       <section class="shell hero" aria-labelledby="heroTitle">
         <div class="hero-copy">
-          <p class="eyebrow">HLS <i></i> AES-128 <i></i> PNG</p>
-          <h1 id="heroTitle">Tes vidéos, hébergées par le <span class="hl">CDN de TikTok</span>.</h1>
+          <p class="eyebrow">Vidéos <i></i> Hébergement <i></i> Partage</p>
+          <h1 id="heroTitle">Tes vidéos, hébergées et <span class="hl">prêtes à partager</span>.</h1>
           <p class="hero-lead">
-            tk-cdn convertit une vidéo en HLS chiffré, cache chaque segment dans les pixels d'un
-            PNG et l'envoie dans ta bibliothèque TikTok Business. Le lecteur les récupère
-            directement sur le CDN de TikTok.
+            tk-cdn prépare chaque vidéo pour une lecture fluide, la stocke de façon privée et la
+            sert à tes visiteurs par un lien de lecture sécurisé.
           </p>
           <div class="hero-actions">
             <a class="btn btn-primary" href="/login">
@@ -1065,7 +1064,7 @@
             </a>
             <a class="btn btn-ghost" href="#etapes">Comment ça marche</a>
           </div>
-          <p class="hero-note">Accès privé · Démo éducative · Aucun flux vidéo ne passe par le serveur en lecture publique.</p>
+          <p class="hero-note">Accès privé · Démo éducative · Partage par lien sécurisé.</p>
         </div>
 
         <div class="hero-visual">
@@ -1101,7 +1100,7 @@
               </div>
 
               <div class="demo-bars" id="demoBars" aria-hidden="true"></div>
-              <p class="demo-bars-label" id="demoSegments">420 segments estimés · 6 s chacun</p>
+              <p class="demo-bars-label" id="demoSegments">420 parties estimées · 6 s chacune</p>
 
               <dl class="demo-stats">
                 <div>
@@ -1113,12 +1112,12 @@
                   <dd id="demoDur">42:00</dd>
                 </div>
                 <div>
-                  <dt>Chiffrement</dt>
-                  <dd>AES-128 · clé aléatoire</dd>
+                  <dt>Protection</dt>
+                  <dd>Accès par lien sécurisé</dd>
                 </div>
                 <div>
                   <dt>Sortie</dt>
-                  <dd>HLS · segments .ts</dd>
+                  <dd>Vidéo prête à lire</dd>
                 </div>
               </dl>
 
@@ -1138,10 +1137,10 @@
         <div class="shell">
           <div class="section-head">
             <p class="section-kicker">Comment ça marche</p>
-            <h2 id="etapesTitle">Trois étapes, aucun serveur vidéo.</h2>
+            <h2 id="etapesTitle">Trois étapes, simple et rapide.</h2>
             <p>
-              Le serveur garde les comptes, les médias et les petites fichiers de lecture. Les
-              images et les segments vivent sur TikTok.
+              tk-cdn garde tes vidéos, tes dossiers et tes liens de partage. Tu déposes un
+              fichier, le reste se fait tout seul.
             </p>
           </div>
           <div class="steps">
@@ -1149,26 +1148,24 @@
               <span class="step-num">01</span>
               <h3>Conversion</h3>
               <p>
-                FFmpeg réencode la vidéo en H.264 + AAC, la découpe en segments de quelques
-                secondes et chiffre chaque segment en AES-128 avec une clé aléatoire.
+                La vidéo est convertie dans un format adapté au streaming et protégée pour une
+                lecture fluide sur tous les écrans.
               </p>
             </article>
             <article class="step">
               <span class="step-num">02</span>
-              <h3>Camouflage et envoi</h3>
+              <h3>Stockage et hébergement</h3>
               <p>
-                Chaque segment est écrit dans les pixels d'un PNG, puis envoyé dans la
-                bibliothèque Images de ton compte TikTok Business. Le serveur ne garde qu'un ou
-                deux segments locaux à la fois.
+                Le média est stocké de façon privée et sécurisée. Le serveur ne garde que les
+                petites informations nécessaires à la lecture et au partage.
               </p>
             </article>
             <article class="step">
               <span class="step-num">03</span>
               <h3>Lecture</h3>
               <p>
-                Le lecteur public demande la playlist et la clé à tk-cdn, puis télécharge les PNG
-                directement sur le CDN de TikTok. Un service worker extrait le segment et hls.js
-                le déchiffre.
+                Le lecteur public charge la vidéo depuis tk-cdn et la lit directement dans le
+                navigateur, sur mobile comme sur PC.
               </p>
             </article>
           </div>
@@ -1190,22 +1187,22 @@
               <span class="feature-icon" aria-hidden="true">
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="10.5" width="14" height="9.5" rx="2.5" /><path d="M8.5 10.5V8a3.5 3.5 0 0 1 7 0v2.5" /></svg>
               </span>
-              <h3>HLS chiffré AES-128</h3>
-              <p>Chaque vidéo devient un flux HLS découpé en segments chiffrés avec une clé aléatoire.</p>
+              <h3>Lecture fluide et protégée</h3>
+              <p>Chaque vidéo est préparée pour une lecture fluide et protégée par un lien de partage sécurisé.</p>
             </article>
             <article class="feature">
               <span class="feature-icon" aria-hidden="true">
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2.5" /><circle cx="8.5" cy="9.5" r="1.5" /><path d="m21 15-5-5-9 9" /></svg>
               </span>
-              <h3>Segments cachés dans des PNG</h3>
-              <p>Les segments sont stockés dans les pixels d'images de ton compte TikTok Business, sur le CDN de TikTok.</p>
+              <h3>Stockage privé</h3>
+              <p>Les médias sont hébergés de façon privée et servis par un lien sécurisé.</p>
             </article>
             <article class="feature">
               <span class="feature-icon" aria-hidden="true">
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="6.5" rx="2" /><rect x="3" y="13.5" width="18" height="6.5" rx="2" /><path d="M7 7.25h.01M7 16.75h.01" /></svg>
               </span>
-              <h3>File de workers FFmpeg</h3>
-              <p>Le serveur central garde l'état. Un ou plusieurs workers lancent FFmpeg en parallèle et envoient les segments.</p>
+              <h3>Traitement parallèle</h3>
+              <p>Plusieurs vidéos peuvent être préparées en même temps pour réduire la file d'attente.</p>
             </article>
             <article class="feature">
               <span class="feature-icon" aria-hidden="true">
@@ -1219,28 +1216,28 @@
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M10 13a5 5 0 0 0 7.07 0l2.12-2.12a5 5 0 0 0-7.07-7.07L11 4.93M14 11a5 5 0 0 0-7.07 0L4.81 13.12a5 5 0 0 0 7.07 7.07L13 19.07" /></svg>
               </span>
               <h3>Liens publics et partage de dossier</h3>
-              <p>Partage une vidéo ou un dossier en lecture seule, sans compte. Chaque lecture utilise un jeton temporaire lié à l'adresse IP (4 h).</p>
+              <p>Partage une vidéo ou un dossier en lecture seule, sans compte, avec un accès temporaire et sécurisé.</p>
             </article>
             <article class="feature">
               <span class="feature-icon" aria-hidden="true">
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M8 5.2v13.6a.6.6 0 0 0 .92.5l10.6-6.8a.6.6 0 0 0 0-1L8.92 4.7A.6.6 0 0 0 8 5.2Z" /></svg>
               </span>
               <h3>Player public, iframe et Visionary</h3>
-              <p>Le lecteur hls.js s'ouvre en plein écran, dans l'iframe du dashboard ou depuis Visionary, sur mobile comme sur PC.</p>
+              <p>Le lecteur s'ouvre en plein écran, dans l'iframe du dashboard ou depuis Visionary, sur mobile comme sur PC.</p>
             </article>
             <article class="feature">
               <span class="feature-icon" aria-hidden="true">
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h16v11a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V7Zm0 0 8 6 8-6" /><path d="M9 3.5h6" /></svg>
               </span>
-              <h3>Archives et sauvegarde Dropbox</h3>
-              <p>Un ZIP par contenu (playlist, clé, liste des segments) et une sauvegarde complète de l'état sur Dropbox, avec restauration.</p>
+              <h3>Archives et sauvegarde en ligne</h3>
+              <p>Une archive par contenu et une sauvegarde complète de l'état en ligne, avec restauration.</p>
             </article>
             <article class="feature">
               <span class="feature-icon" aria-hidden="true">
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12h4l2.5-7 4 14 2.5-7H21" /></svg>
               </span>
               <h3>Suivi en direct et reprise</h3>
-              <p>Suis chaque conversion en temps réel, par fichier ou par lien. Un contenu en échec peut reprendre ses segments restants.</p>
+              <p>Suis chaque conversion en temps réel, par fichier ou par lien. Un contenu en échec peut reprendre son traitement là où il s'est arrêté.</p>
             </article>
           </div>
         </div>
@@ -1261,25 +1258,21 @@
               </summary>
               <div class="faq-body">
                 <p>
-                  Les segments sont cachés dans des PNG rangés dans la bibliothèque Images de ton
-                  compte TikTok Business. Le serveur garde seulement la playlist
-                  (<code>master.m3u8</code>), la clé AES (<code>enc.key</code>) et la fiche du
-                  contenu (<code>job.json</code>). Les archives Dropbox sont de petits ZIP sans
-                  les segments.
+                  Les vidéos sont hébergées de façon privée et sécurisée. Le serveur ne garde que
+                  les petites informations nécessaires à la lecture et au partage. Les archives
+                  de sauvegarde en ligne ne contiennent pas les parties lourdes des médias.
                 </p>
               </div>
             </details>
             <details class="faq-item">
               <summary>
-                <span>Le flux vidéo passe-t-il par tk-cdn ?</span>
+                <span>La vidéo passe-t-elle par tk-cdn ?</span>
                 <span class="faq-icon" aria-hidden="true">+</span>
               </summary>
               <div class="faq-body">
                 <p>
-                  Non en lecture publique. Le navigateur télécharge les PNG directement depuis le
-                  CDN de TikTok, puis le service worker extrait le segment et hls.js le déchiffre.
-                  Seuls la playlist et la clé de 16 octets passent par tk-cdn. Exception : le lien
-                  <code>m3u8</code> direct admin et les segments locaux restaurés.
+                  En lecture publique, le navigateur lit le média depuis son hébergement sécurisé.
+                  Seules les petites informations nécessaires à la lecture passent par tk-cdn.
                 </p>
               </div>
             </details>
@@ -1290,23 +1283,22 @@
               </summary>
               <div class="faq-body">
                 <p>
-                  Chaque média prêt a un lien public stable
-                  (<code>/player.html?job=…&amp;t=…</code>). Un dossier peut aussi être partagé
-                  en lecture seule avec un lien <code>/partage/&lt;jeton&gt;</code>. Le
-                  propriétaire peut réinitialiser ou désactiver le lien à tout moment.
+                  Chaque média prêt a un lien public stable. Un dossier peut aussi être partagé
+                  en lecture seule avec un lien dédié. Le propriétaire peut réinitialiser ou
+                  désactiver le lien à tout moment.
                 </p>
               </div>
             </details>
             <details class="faq-item">
               <summary>
-                <span>Que se passe-t-il si une image TikTok manque ?</span>
+                <span>Que se passe-t-il si un fichier du média manque ?</span>
                 <span class="faq-icon" aria-hidden="true">+</span>
               </summary>
               <div class="faq-body">
                 <p>
-                  Le segment correspondant n'est plus lisible et la vidéo ne peut pas être lue en
-                  entier. tk-cdn indique combien de segments manquent et pourquoi. Une archive
-                  Dropbox restaure la playlist et la clé, mais pas les images supprimées de TikTok.
+                  La vidéo peut ne plus être lisible en entier. tk-cdn indique alors ce qui manque
+                  et pourquoi. Une archive de sauvegarde restaure les informations de lecture,
+                  mais pas les parties supprimées.
                 </p>
               </div>
             </details>
@@ -1317,9 +1309,8 @@
               </summary>
               <div class="faq-body">
                 <p>
-                  Le dashboard reste léger : il tourne sur un petit serveur (512 Mo de RAM, 1 Go
-                  de disque dans notre cas). Le serveur ne garde qu'un ou deux segments locaux
-                  pendant une conversion et délègue FFmpeg aux workers.
+                  Le dashboard reste léger : il tourne sur un petit serveur. Les traitements
+                  lourds sont délégués à des agents dédiés pour ne pas ralentir le site.
                 </p>
               </div>
             </details>
@@ -1369,7 +1360,7 @@
         </div>
         <div class="foot-inner">
           <p class="foot-note">
-            Démo éducative · les images sont stockées sur ton compte TikTok Business.
+            Démo éducative · tes vidéos sont hébergées de façon privée.
           </p>
           <nav class="foot-links" aria-label="Liens de pied de page">
             <a href="#fonctionnalites">Fonctionnalités</a>
@@ -1443,7 +1434,7 @@
           badgeEl.textContent = "Exemple";
           resEl.textContent = "1920 × 1080";
           durEl.textContent = "42:00";
-          segEl.textContent = "420 segments estimés · 6 s chacun";
+          segEl.textContent = "420 parties estimées · 6 s chacune";
           renderBars(64);
           setNote("Estimation locale — aucune donnée n'est envoyée.", false);
         }
@@ -1477,9 +1468,9 @@
             probe.removeAttribute("src");
             URL.revokeObjectURL(url);
             if (ok) {
-              setNote("Estimation locale — rien n'est envoyé. La conversion réelle utilise FFmpeg.", false);
+              setNote("Estimation locale — rien n'est envoyé. La conversion réelle se fait côté serveur.", false);
             } else {
-              setNote("Métadonnées illisibles dans ce navigateur. La conversion réelle utilise FFmpeg.", false);
+              setNote("Métadonnées illisibles dans ce navigateur. La conversion réelle se fait côté serveur.", false);
             }
           };
 
@@ -1487,7 +1478,7 @@
             if (settled) return;
             resEl.textContent = "Inconnue";
             durEl.textContent = "Inconnue";
-            segEl.textContent = "Segments estimés après conversion";
+            segEl.textContent = "Parties estimées après conversion";
             finish(false);
           }, 4000);
 
@@ -1501,12 +1492,12 @@
             if (duration > 0) {
               durEl.textContent = formatDuration(duration);
               const count = Math.max(1, Math.ceil(duration / SEG_SECONDS));
-              segEl.textContent = `${count.toLocaleString("fr-FR")} segments estimés · ${SEG_SECONDS} s chacun`;
+              segEl.textContent = `${count.toLocaleString("fr-FR")} parties estimées · ${SEG_SECONDS} s chacune`;
               sizeEl.textContent = `${formatSize(file.size)} · ${formatDuration(duration)}`;
               renderBars(count);
             } else {
               durEl.textContent = "Inconnue";
-              segEl.textContent = "Segments estimés après conversion";
+              segEl.textContent = "Parties estimées après conversion";
               renderBars(24);
             }
             finish(true);
@@ -1515,7 +1506,7 @@
           probe.addEventListener("error", () => {
             resEl.textContent = "Inconnue";
             durEl.textContent = "Inconnue";
-            segEl.textContent = "Segments estimés après conversion";
+            segEl.textContent = "Parties estimées après conversion";
             renderBars(24);
             finish(false);
           });

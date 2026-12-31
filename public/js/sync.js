@@ -1,9 +1,9 @@
-// Synchronisation de la bibliothèque TikTok entre le serveur et le Dashboard.
+// Synchronisation du catalogue entre le serveur et le Dashboard.
 // Le serveur pousse l'état par un flux d'événements (SSE, /api/events) quand
 // la lecture en arrière-plan se termine. Au repos : aucune requête de liste.
 // Si le flux n'est pas disponible (proxy qui bufferise, navigateur ancien),
 // repli automatique sur un sondage lent à délai croissant, uniquement tant
-// qu'une liste attend la bibliothèque. Onglet caché : tout est mis en pause.
+// qu'une liste attend le catalogue. Onglet caché : tout est mis en pause.
 (() => {
   const SSE_URL = "/api/events";
   const SSE_OPEN_TIMEOUT_MS = 8000;

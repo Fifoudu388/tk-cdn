@@ -1,5 +1,5 @@
-// Onglet Workers (administrateur) : liste les workers FFmpeg connectés, la
-// file d'attente et permet de créer ou révoquer un worker avec son jeton.
+// Onglet Workers (administrateur) : liste les workers de conversion connectés,
+// la file d'attente et permet de créer ou révoquer un worker avec son jeton.
 (() => {
   const $ = (id) => document.getElementById(id);
 
@@ -10,14 +10,14 @@
   const badgeEl = $("workersBadge");
   const refreshBtn = $("workersRefresh");
   const updateAllBtn = $("workersUpdateAll");
-  const dropboxBackupBtn = $("workersDropboxBackup");
-  const dropboxRestoreBtn = $("workersDropboxRestore");
-  const dropboxMessageEl = $("workersDropboxMessage");
+  const dropboxBackupBtn = $("workersOnlineBackup");
+  const dropboxRestoreBtn = $("workersOnlineRestore");
+  const dropboxMessageEl = $("workersOnlineMessage");
   const telegramTestBtn = $("workersTelegramTest");
   const telegramMessageEl = $("workersTelegramMessage");
-  const dropboxRestoreDialog = $("workerDropboxRestoreDialog");
-  const dropboxRestoreCancel = $("workerDropboxRestoreCancel");
-  const dropboxRestoreOk = $("workerDropboxRestoreOk");
+  const dropboxRestoreDialog = $("workerOnlineRestoreDialog");
+  const dropboxRestoreCancel = $("workerOnlineRestoreCancel");
+  const dropboxRestoreOk = $("workerOnlineRestoreOk");
   const messageEl = $("workerMessage");
   const form = $("workerForm");
   const nameInput = $("workerNameInput");
@@ -95,9 +95,9 @@
   }
 
   const DROPBOX_NOT_CONFIGURED =
-    "Dropbox n'est pas configuré sur le serveur : ajoute DROPBOX_APP_KEY, DROPBOX_APP_SECRET et DROPBOX_REFRESH_TOKEN dans les variables d'environnement, puis redémarre le serveur.";
+    "La sauvegarde en ligne n'est pas configurée sur ce serveur.";
 
-  function showDropboxMessage(text, kind = "ok") {
+  function showBackupMessage(text, kind = "ok") {
     if (!dropboxMessageEl) return;
     dropboxMessageEl.textContent = text || "";
     dropboxMessageEl.className = `callout ${kind}`;
@@ -117,16 +117,16 @@
     if (!telegramTestBtn || telegramTestBtn.disabled) return;
     telegramTestBtn.disabled = true;
     telegramTestBtn.textContent = "Envoi…";
-    showTelegramMessage("Envoi du message de test sur Telegram…", "info");
+    showTelegramMessage("Envoi d'une notification de test…", "info");
     try {
       const response = await fetch("/api/settings/test-telegram", { method: "POST" });
       const payload = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(payload.error || `Erreur HTTP ${response.status}`);
-      showTelegramMessage("Message de test envoyé sur Telegram. Vérifie le chat Telegram.", "ok");
-      toast("Message de test Telegram envoyé.", "ok");
+      showTelegramMessage("Notification de test envoyée. Vérifie la boîte de réception.", "ok");
+      toast("Notification de test envoyée.", "ok");
     } catch (err) {
-      showTelegramMessage(`Test Telegram impossible : ${err.message}`, "error");
-      toast(`Test Telegram impossible : ${err.message}`, "error");
+      showTelegramMessage("Test de notification impossible pour le moment, réessaie plus tard.", "error");
+      toast("Test de notification impossible pour le moment, réessaie plus tard.", "error");
     } finally {
       telegramTestBtn.disabled = false;
       telegramTestBtn.textContent = "Envoyer un test";
@@ -138,7 +138,7 @@
     return Number.isNaN(date.getTime()) ? dateTimeFmt.format(new Date()) : dateTimeFmt.format(date);
   }
 
-  function setDropboxBusy(busy, active = "") {
+  function setBackupBusy(busy, active = "") {
     state.dropboxBusy = busy;
     if (dropboxBackupBtn) {
       dropboxBackupBtn.disabled = busy;
@@ -154,15 +154,15 @@
     }
   }
 
-  async function sendAllToDropbox() {
+  async function sendAllToBackup() {
     if (state.dropboxBusy) return;
     if (state.data && state.data.dropboxConfigured === false) {
-      showDropboxMessage(DROPBOX_NOT_CONFIGURED, "error");
-      toast("Tout envoyer impossible : Dropbox n'est pas configuré.", "error");
+      showBackupMessage(DROPBOX_NOT_CONFIGURED, "error");
+      toast("Tout envoyer impossible : la sauvegarde en ligne n'est pas configurée.", "error");
       return;
     }
-    setDropboxBusy(true, "backup");
-    showDropboxMessage("Envoi de tout l'état vers Dropbox en cours…", "info");
+    setBackupBusy(true, "backup");
+    showBackupMessage("Envoi de tout l'état vers la sauvegarde en ligne en cours…", "info");
     try {
       const response = await fetch("/api/dropbox/backup", { method: "POST" });
       const payload = await response.json().catch(() => ({}));
@@ -171,44 +171,43 @@
       const summary = info.summary && typeof info.summary === "object" ? info.summary : {};
       const warnings = Array.isArray(info.warnings) ? info.warnings : [];
       const when = formatDateTime(info.uploadedAt);
-      const filename = info.filename || "tkcdn-state.zip";
       const size = Number(info.size) > 0 ? ` (${Number(info.size)} octets)` : "";
       const counts = `${Number(summary.users) || 0} compte(s), ${Number(summary.folders) || 0} dossier(s), ${Number(summary.items) || 0} média(s), ${Number(summary.covers) || 0} couverture(s), ${Number(summary.jobs) || 0} contenu(s), ${Number(summary.workers) || 0} worker(s)`;
       const details = warnings.length > 0 ? `\n${warnings.join("\n")}` : "";
-      showDropboxMessage(
-        `Tout envoyé sur Dropbox le ${when} : ${counts}. Fichier ${filename}${size}.${details}`,
+      showBackupMessage(
+        `Tout envoyé dans la sauvegarde en ligne le ${when} : ${counts}${size}.${details}`,
         warnings.length > 0 ? "warning" : "ok"
       );
-      toast("Tout l'état envoyé sur Dropbox.", "ok");
+      toast("Tout l'état envoyé dans la sauvegarde en ligne.", "ok");
     } catch (err) {
-      showDropboxMessage(`Envoi impossible : ${err.message}`, "error");
-      toast(`Envoi impossible : ${err.message}`, "error");
+      showBackupMessage("Envoi impossible pour le moment, réessaie plus tard.", "error");
+      toast("Envoi impossible pour le moment, réessaie plus tard.", "error");
     } finally {
-      setDropboxBusy(false);
+      setBackupBusy(false);
     }
   }
 
-  function openDropboxRestoreDialog() {
+  function openBackupRestoreDialog() {
     if (state.dropboxBusy) return;
     if (state.data && state.data.dropboxConfigured === false) {
-      showDropboxMessage(DROPBOX_NOT_CONFIGURED, "error");
-      toast("Tout récupérer impossible : Dropbox n'est pas configuré.", "error");
+      showBackupMessage(DROPBOX_NOT_CONFIGURED, "error");
+      toast("Tout récupérer impossible : la sauvegarde en ligne n'est pas configurée.", "error");
       return;
     }
     dropboxRestoreDialog?.showModal();
   }
 
-  async function restoreAllFromDropbox() {
+  async function restoreAllFromBackup() {
     if (state.dropboxBusy) return;
     if (state.data && state.data.dropboxConfigured === false) {
       dropboxRestoreDialog?.close();
-      showDropboxMessage(DROPBOX_NOT_CONFIGURED, "error");
-      toast("Tout récupérer impossible : Dropbox n'est pas configuré.", "error");
+      showBackupMessage(DROPBOX_NOT_CONFIGURED, "error");
+      toast("Tout récupérer impossible : la sauvegarde en ligne n'est pas configurée.", "error");
       return;
     }
     dropboxRestoreDialog?.close();
-    setDropboxBusy(true, "restore");
-    showDropboxMessage("Récupération de tout l'état depuis Dropbox en cours…", "info");
+    setBackupBusy(true, "restore");
+    showBackupMessage("Récupération de tout l'état depuis la sauvegarde en ligne en cours…", "info");
     try {
       const response = await fetch("/api/contents/dropbox/restore", { method: "POST" });
       const payload = await response.json().catch(() => ({}));
@@ -222,7 +221,7 @@
       const when = formatDateTime();
       const stateText = restored
         ? ` Comptes : ${Number(restored.users) || 0}, dossiers : ${Number(restored.folders) || 0}, médias : ${Number(restored.items) || 0}, couvertures : ${Number(restored.covers) || 0}, contenus : ${Number(restored.jobs) || 0}, workers : ${Number(restored.workers) || 0}.`
-        : " Aucune sauvegarde d'état trouvée dans Dropbox.";
+        : " Aucune sauvegarde d'état trouvée dans la sauvegarde en ligne.";
       const archivesText = ` Archives vidéo : ${recovered.length} récupérée(s), ${skipped.length} déjà présente(s), ${failed.length} en échec sur ${total}.`;
       const details = [];
       for (const failure of failed) {
@@ -230,24 +229,24 @@
       }
       for (const warning of warnings) details.push(warning);
       const extra = details.length > 0 ? `\n${details.join("\n")}` : "";
-      showDropboxMessage(
-        `Tout récupéré depuis Dropbox le ${when}.${stateText}${archivesText}${extra}`,
+      showBackupMessage(
+        `Tout récupéré depuis la sauvegarde en ligne le ${when}.${stateText}${archivesText}${extra}`,
         failed.length > 0 ? "error" : warnings.length > 0 || !restored ? "warning" : "ok"
       );
       if (failed.length > 0) {
         toast(`Récupération terminée avec ${failed.length} échec(s).`, "error");
       } else {
-        toast("Tout l'état récupéré depuis Dropbox.", "ok");
+        toast("Tout l'état récupéré depuis la sauvegarde en ligne.", "ok");
       }
       window.TkStatus?.refresh?.();
       window.TkMedia?.refreshIfLoaded?.();
       window.TkContents?.refreshIfLoaded?.();
       await load({ silent: true });
     } catch (err) {
-      showDropboxMessage(`Récupération impossible : ${err.message}`, "error");
-      toast(`Récupération impossible : ${err.message}`, "error");
+      showBackupMessage("Récupération impossible pour le moment, réessaie plus tard.", "error");
+      toast("Récupération impossible pour le moment, réessaie plus tard.", "error");
     } finally {
-      setDropboxBusy(false);
+      setBackupBusy(false);
     }
   }
 
@@ -353,11 +352,11 @@
     const modeText = distributed
       ? "File distribuée active : les nouvelles vidéos sont mises en attente et prises par un worker disponible."
       : data.distributedSetting === "off"
-        ? "File distribuée désactivée (WORKER_DISTRIBUTED=off) : le serveur convertit directement en flux."
+        ? "File distribuée désactivée : le serveur convertit directement en flux."
         : "Mode direct : le serveur convertit en flux tant qu'aucun worker externe n'est connecté.";
     const queue = data.queue || { queued: 0, active: 0 };
     const envNote = data.envTokenConfigured
-      ? " Un jeton partagé WORKER_TOKEN est aussi accepté sur le serveur."
+      ? " Un jeton partagé est aussi accepté sur le serveur."
       : "";
     const packageVersion = data.workerPackage?.version || "";
     summaryEl.innerHTML = `
@@ -374,9 +373,8 @@
         </div>
       </div>
       <p class="workers-note">
-        Le serveur principal garde les comptes, les médias, les clés et Dropbox. Un worker a besoin
-        de <code>WORKER_SERVER_URL</code>, <code>WORKER_TOKEN</code> et de FFmpeg ; il reçoit la
-        configuration TikTok du serveur.${escapeHtml(envNote)}${packageVersion ? ` Version du paquet worker : <code>${escapeHtml(packageVersion)}</code>.` : ""}
+        Le serveur principal garde les comptes, les médias, les clés et la sauvegarde en ligne.
+        Un worker reçoit sa configuration du serveur pour convertir les vidéos.${escapeHtml(envNote)}${packageVersion ? ` Version du paquet worker : <code>${escapeHtml(packageVersion)}</code>.` : ""}
       </p>`;
   }
 
@@ -432,13 +430,13 @@
         : worker.updateRequested
           ? `<span class="worker-update-pending">Mise à jour demandée</span>`
           : `<button type="button" class="btn ghost btn-sm" data-action="update" data-id="${escapeHtml(worker.id)}"${worker.version && !worker.updateAvailable ? " disabled" : ""}${
-              worker.version ? "" : ' title="Ancienne version : lance « tk update » une fois sur la box"'
+              worker.version ? "" : ' title="Ancienne version : lance « tk update » une fois sur le worker"'
             }>Mettre à jour</button>`;
 
     const actions = worker.managed
       ? `<button type="button" class="btn danger btn-sm" data-action="delete" data-id="${escapeHtml(worker.id)}">Révoquer</button>`
       : worker.source === "env"
-        ? `<span class="worker-hint-inline">Défini par <code>WORKER_TOKEN</code></span>`
+        ? `<span class="worker-hint-inline">Jeton partagé</span>`
         : "";
 
     const age = formatAge(worker.lastSeen, state.data?.now);
@@ -550,7 +548,7 @@
         `WORKER_NAME=${JSON.stringify(name)}`,
         `WORKER_CONCURRENCY=${concurrency}`,
       ].join("\n");
-      tokenIntro.textContent = `Worker « ${name} » créé (${pluralJobs(concurrency)}). Commande de démarrage : node worker.js. Variables à copier sur le worker :`;
+      tokenIntro.textContent = `Worker « ${name} » créé (${pluralJobs(concurrency)}). Configuration à copier sur le worker :`;
       tokenConfig.textContent = configText;
       tokenDialog.showModal();
       form.reset();
@@ -639,14 +637,14 @@
   });
   refreshBtn?.addEventListener("click", () => load().finally(schedule));
   updateAllBtn?.addEventListener("click", () => requestUpdate({ all: true }));
-  dropboxBackupBtn?.addEventListener("click", () => sendAllToDropbox());
+  dropboxBackupBtn?.addEventListener("click", () => sendAllToBackup());
   telegramTestBtn?.addEventListener("click", () => sendTelegramTestMessage());
-  dropboxRestoreBtn?.addEventListener("click", () => openDropboxRestoreDialog());
+  dropboxRestoreBtn?.addEventListener("click", () => openBackupRestoreDialog());
   dropboxRestoreCancel?.addEventListener("click", () => dropboxRestoreDialog?.close());
   dropboxRestoreDialog?.addEventListener("click", (event) => {
     if (event.target === dropboxRestoreDialog) dropboxRestoreDialog.close();
   });
-  dropboxRestoreOk?.addEventListener("click", () => restoreAllFromDropbox());
+  dropboxRestoreOk?.addEventListener("click", () => restoreAllFromBackup());
   listEl?.addEventListener("click", (event) => {
     const priorityButton = event.target.closest(
       "[data-action='priority-up'], [data-action='priority-down'], [data-action='priority-preferred']"

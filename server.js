@@ -738,7 +738,10 @@ app.post("/api/workers/jobs/:id/complete", express.json({ limit: "2mb" }), async
     }
   } catch (err) {
     console.error(`[workers complete ${id}]`, err.message);
-    res.status(500).json({ error: err.userMessage || err.message || "Finalisation impossible." });
+    console.error("[workers complete]", err.userMessage || err.message);
+    res.status(500).json({
+      error: visitorErrorMessage(err.userMessage || err.message, "Finalisation impossible pour le moment."),
+    });
   }
 });
 
@@ -750,7 +753,6 @@ const PUBLIC_STATIC_PATHS = new Set([
   "/login",
   "/partage",
   "/style.css",
-  "/js/png-payload.js",
   "/player.html",
   "/status.html",
   "/js/player.js",
@@ -771,7 +773,6 @@ const CORS_PUBLIC_PLAYER_PATHS = new Set([
   "/status.html",
   "/style.css",
   "/js/player.js",
-  "/js/png-payload.js",
   "/vendor/hls.min.js",
 ]);
 const CORS_ORIGINS = new Set(config.corsOrigins);
@@ -857,8 +858,68 @@ function escapeHtmlText(value) {
   );
 }
 
+// Texte lisible par un visiteur : jamais de nom de service, de format ou de
+// détail d'architecture interne. Les détails restent dans les journaux serveur.
+const VISITOR_FORBIDDEN_RE =
+  /tiktok|hugging\s*face|\bhf\b|hf_|dropbox|ad[-_\s]?site|\bpng\b|\bbmp\b|biblioth[eè]que|library|ffmpeg|\bhls\b|aes(?:-128)?|enc\.key|\.m3u8|playlist|segments?|cl[eé]\s*(?:aes|de chiffrement)|chiffr|tiktok_|dropbox_/i;
+
+function visitorErrorMessage(value, fallback = "Traitement impossible pour le moment. Réessaie plus tard.") {
+  const text = String((value && typeof value === "object" ? value.userMessage || value.message : value) || "")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!text) return fallback;
+  if (VISITOR_FORBIDDEN_RE.test(text)) return fallback;
+  return text;
+}
+
+function visitorWarnings(list, fallback = "Certaines données n'ont pas pu être traitées pour le moment.") {
+  return (Array.isArray(list) ? list : []).map((entry) => {
+    if (typeof entry === "string") return visitorErrorMessage(entry, fallback);
+    if (entry && typeof entry === "object") {
+      return { ...entry, error: visitorErrorMessage(entry.error, fallback) };
+    }
+    return entry;
+  });
+}
+
+// Remplace les noms de services/technologies par des mots neutres dans les
+// journaux affichés par le Dashboard (les journaux serveur bruts restent inchangés).
+function neutralVisitorLogText(text) {
+  return String(text || "")
+    .replace(/Hugging\s*Face/gi, "le service de stockage")
+    .replace(/Dropbox/gi, "la sauvegarde en ligne")
+    .replace(/TikTok/gi, "le service de stockage")
+    .replace(/ad[-_\s]?site/gi, "stockage")
+    .replace(/\bPNG\b|\bBMP\b/g, "image")
+    .replace(/biblioth[eè]ques?/gi, "stockage")
+    .replace(/FFmpeg/gi, "traitement")
+    .replace(/\bAES(?:-128)?\b/gi, "chiffrement")
+    .replace(/\bHLS\b/gi, "flux")
+    .replace(/\b(?:TIKTOK|DROPBOX|HF)_[A-Z0-9_]+\b/g, "configuration");
+}
+
+function neutralCleanupState(state) {
+  if (!state || typeof state !== "object") return state;
+  const copy = { ...state };
+  if (Array.isArray(copy.logs)) {
+    copy.logs = copy.logs.map((entry) =>
+      entry && typeof entry === "object"
+        ? { ...entry, text: neutralVisitorLogText(entry.text) }
+        : entry
+    );
+  }
+  for (const key of ["error", "message", "reason", "abortReason"]) {
+    if (typeof copy[key] === "string") copy[key] = neutralVisitorLogText(copy[key]);
+  }
+  if (copy.result && typeof copy.result === "object") {
+    copy.result = { ...copy.result, warnings: visitorWarnings(copy.result.warnings) };
+  }
+  return copy;
+}
+
 // Page d'erreur du player public : statut clair, sans cache, sans détail interne.
 function sendPublicPageError(res, status, message) {
+  message = visitorErrorMessage(message, "Impossible d'afficher cette page pour le moment. Réessaie plus tard.");
   res.status(status);
   res.setHeader("Cache-Control", "no-store, max-age=0");
   res.setHeader("Pragma", "no-cache");
@@ -869,6 +930,7 @@ function sendPublicPageError(res, status, message) {
 }
 
 function sendPublicTextError(res, status, message) {
+  message = visitorErrorMessage(message, "Ce média n'est pas disponible pour le moment.");
   res.status(status);
   res.setHeader("Cache-Control", "no-store, max-age=0");
   res.setHeader("Pragma", "no-cache");
@@ -887,6 +949,7 @@ function sendPlaylistJsonError(
   code = "PLAYLIST_UNAVAILABLE",
   extra = null
 ) {
+  message = visitorErrorMessage(message, "Impossible de préparer la vidéo pour le moment. Réessaie dans un instant.");
   res.status(status);
   res.setHeader("Cache-Control", "no-store, max-age=0");
   res.setHeader("Pragma", "no-cache");
@@ -1035,6 +1098,7 @@ app.get("/player.html", async (req, res) => {
 // /status.html, intégrable dans Visionary. Authentification par le même jeton
 // de partage stable que le lien du player ; aucune donnée interne.
 function sendPublicJsonError(res, status, message) {
+  message = visitorErrorMessage(message, "Service indisponible pour le moment. Réessaie plus tard.");
   res.status(status);
   res.setHeader("Cache-Control", "no-store, max-age=0");
   res.setHeader("Pragma", "no-cache");
@@ -1175,7 +1239,7 @@ function libraryEventPayload(snapshot) {
     libraryUpdatedAt: snapshot.fetchedAt || null,
     libraryLoaded: Boolean(snapshot.loaded),
     libraryFresh: Boolean(snapshot.fresh),
-    libraryError: snapshot.error || null,
+    libraryError: snapshot.error ? "Le service de stockage est temporairement indisponible." : null,
     libraryVersion: snapshot.version || 0,
   };
 }
@@ -1277,8 +1341,7 @@ function libraryImagesForUser(images, user) {
 function requireTiktok(req, res, next) {
   if (!config.tiktokConfigured && !config.hfConfigured && !config.tiktok?.adSite?.uploadUrl) {
     return res.status(503).json({
-      error:
-        "Stockage non configuré. Renseignez HF_TOKEN (stockage Hugging Face) ou TIKTOK_ORG_ID et TIKTOK_COOKIE (variables d'environnement ou fichier .env), puis relancez le serveur.",
+      error: "Le stockage des médias n'est pas disponible pour le moment. Réessaie plus tard.",
     });
   }
   next();
@@ -2148,9 +2211,9 @@ function assessJobResume(job, libraryImages = []) {
   if (canContinueLocal) return { resumable: true, issue: null, state };
   let issue;
   if (state.hasAll && !hasKey) {
-    issue = "la clé AES (enc.key) est absente du dossier du contenu";
+    issue = "le fichier de lecture nécessaire est absent du dossier du contenu";
   } else if (state.expected > 0 && state.missing > 0) {
-    issue = `il manque ${state.missing} segment(s) sur ${state.expected} (absents de job.json et de la bibliothèque TikTok)`;
+    issue = `il manque ${state.missing} fichier(s) de lecture sur ${state.expected}`;
   } else if (job.queue === "distributed" && job.sourceMode === "relay") {
     issue = "la vidéo envoyée en flux n'est pas conservée sur le serveur ; il faut renvoyer la vidéo";
   } else if (job.queue === "distributed") {
@@ -2200,7 +2263,7 @@ function jobFailureDiagnostic(job, resume) {
   else if (Number(job.convertOutTime) > 0 || Number(job.convertDuration) > 0) phase = "conversion";
   const phaseLabels = {
     finalize: "pendant la finalisation",
-    upload: "pendant l'envoi des segments",
+    upload: "pendant l'enregistrement du média",
     conversion: "pendant la conversion",
     source: "pendant la préparation de la source",
   };
@@ -2220,10 +2283,10 @@ function jobFailureDiagnostic(job, resume) {
   };
   if (diagnostic.resumable) {
     if (state.hasAll && hasKey) {
-      diagnostic.reason = `les ${sent}${expected ? ` / ${expected}` : ""} segments sont déjà envoyés avec leur image TikTok et la clé AES est là${playlist ? "" : " (la playlist sera reconstruite)"}`;
+      diagnostic.reason = `le média est entièrement traité${playlist ? "" : " (la finalisation sera refaite)"}`;
       diagnostic.action = "Clique sur « Reprendre » : le média est finalisé sans renvoyer la vidéo.";
     } else if (state.hasAll && !hasKey) {
-      diagnostic.reason = "tous les segments sont envoyés mais la clé AES est absente : la conversion peut repartir de la source conservée avec une nouvelle clé";
+      diagnostic.reason = "le média est traité mais un fichier de lecture manque : la conversion peut repartir de la source conservée";
       diagnostic.action = "Clique sur « Reprendre » : la conversion relance depuis la source conservée.";
     } else if (retained) {
       const size = formatDiagnosticSize(retained.size);
@@ -2241,9 +2304,7 @@ function jobFailureDiagnostic(job, resume) {
     }
   } else {
     diagnostic.reason = resume?.issue || "les données nécessaires ne sont pas disponibles";
-    diagnostic.action = /clé AES/i.test(diagnostic.reason)
-      ? "La clé de chiffrement est perdue : renvoie la vidéo pour recommencer."
-      : "Reprendre est impossible : renvoie la vidéo pour recommencer.";
+    diagnostic.action = "Reprendre est impossible : renvoie la vidéo pour recommencer.";
   }
   return diagnostic;
 }
@@ -2278,13 +2339,11 @@ function contentFromJob(job, libraryByJob = new Map(), { includeSegments = true,
     !rawError || /interrompu le téléchargement|renvoie la vidéo pour recommencer/i.test(rawError);
   const contentError = lateFinalize
     ? resume.resumable
-      ? oldBlame
-        ? `Les ${lateTotal} segments ont déjà été envoyés : l'échec s'est produit pendant la finalisation. Les segments sont conservés, utilise « Reprendre » pour finaliser sans renvoyer la vidéo.`
-        : rawError
-      : oldBlame
-        ? `Les ${lateTotal} segments ont déjà été envoyés : l'échec s'est produit pendant la finalisation.`
-        : rawError
-    : rawError;
+      ? "Le traitement s'est arrêté pendant la finalisation. Le média est conservé : utilise « Reprendre » pour finaliser sans renvoyer la vidéo."
+      : "Le traitement s'est arrêté pendant la finalisation."
+    : rawError
+      ? visitorErrorMessage(rawError, "Le traitement n'a pas abouti. Réessaie ou renvoie la vidéo.")
+      : null;
   const segmentName = (segment) =>
     segment.name ||
     (segment.segment ? `${job.id}-${String(segment.segment).replace(/\.ts$/, "")}` : null);
@@ -2412,7 +2471,10 @@ function publicDropboxState(job) {
     size: Number.isFinite(dropbox.size) ? dropbox.size : null,
     uploadedAt: Number.isFinite(dropbox.uploadedAt) ? dropbox.uploadedAt : null,
     failedAt: Number.isFinite(dropbox.failedAt) ? dropbox.failedAt : null,
-    error: typeof dropbox.error === "string" ? dropbox.error : null,
+    error:
+      typeof dropbox.error === "string"
+        ? visitorErrorMessage(dropbox.error, "Le service de sauvegarde est indisponible pour le moment.")
+        : null,
   };
 }
 
@@ -2519,7 +2581,7 @@ async function collectContents(user, { includeSegments = true } = {}) {
   contents.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
   return {
     contents,
-    warning: libraryError ? `Bibliothèque TikTok indisponible : ${libraryError}` : null,
+    warning: libraryError ? "Le service de stockage est temporairement indisponible." : null,
     libraryPending,
     libraryUpdatedAt,
     dropboxConfigured: config.dropboxConfigured,
@@ -2543,7 +2605,8 @@ async function contentSegments(req, id) {
   try {
     library = await listLibraryCached();
   } catch (err) {
-    return { error: [502, `Impossible de vérifier la bibliothèque TikTok : ${err.message}`] };
+    console.error("[contents segments]", err.message);
+    return { error: [502, "Le service de stockage est temporairement indisponible."] };
   }
   const prefix = `${id}-seg_`;
   const images = library.filter(
@@ -2641,12 +2704,12 @@ async function deleteCoverImageOnTikTok(cover) {
     if (results.some((result) => result.ok)) return { deleted: true, warning: null };
     return {
       deleted: false,
-      warning: `Ancienne couverture non supprimée de TikTok : ${results[0]?.error || "suppression refusée"}.`,
+      warning: "L'ancienne couverture n'a pas pu être supprimée pour le moment.",
     };
   } catch (err) {
     return {
       deleted: false,
-      warning: `Ancienne couverture non supprimée de TikTok : ${err.message}`,
+      warning: "L'ancienne couverture n'a pas pu être supprimée pour le moment.",
     };
   }
 }
@@ -2735,7 +2798,7 @@ app.get("/api/media", async (req, res) => {
   } catch (err) {
     console.error("[media]", err);
     res.status(err instanceof MediaError ? err.statusCode : 500).json({
-      error: err instanceof MediaError ? err.message : err.message,
+      error: visitorErrorMessage(err.message, "Opération impossible pour le moment. Réessaie plus tard."),
     });
   }
 });
@@ -2755,7 +2818,9 @@ app.post("/api/media/folders", express.json(), (req, res) => {
     });
     res.status(201).json({ ok: true, folder });
   } catch (err) {
-    res.status(err instanceof MediaError ? err.statusCode : 500).json({ error: err.message });
+    res.status(err instanceof MediaError ? err.statusCode : 500).json({
+      error: visitorErrorMessage(err.message, "Opération impossible pour le moment. Réessaie plus tard."),
+    });
   }
 });
 
@@ -2764,7 +2829,9 @@ app.patch("/api/media/folders/:folderId", express.json(), (req, res) => {
     const folder = renameFolder(req.user.username, req.params.folderId, req.body?.name);
     res.json({ ok: true, folder });
   } catch (err) {
-    res.status(err instanceof MediaError ? err.statusCode : 500).json({ error: err.message });
+    res.status(err instanceof MediaError ? err.statusCode : 500).json({
+      error: visitorErrorMessage(err.message, "Opération impossible pour le moment. Réessaie plus tard."),
+    });
   }
 });
 
@@ -2774,7 +2841,9 @@ app.delete("/api/media/folders/:folderId", (req, res) => {
     const result = deleteFolder(req.user.username, req.params.folderId, mode);
     res.json({ ok: true, ...result });
   } catch (err) {
-    res.status(err instanceof MediaError ? err.statusCode : 500).json({ error: err.message });
+    res.status(err instanceof MediaError ? err.statusCode : 500).json({
+      error: visitorErrorMessage(err.message, "Opération impossible pour le moment. Réessaie plus tard."),
+    });
   }
 });
 
@@ -2786,7 +2855,9 @@ app.post("/api/media/folders/:folderId/public-share", (req, res) => {
     res.setHeader("Cache-Control", "no-store");
     res.json({ ok: true, folderId: result.folderId, shared: true, publicFolderUrl: result.publicFolderUrl });
   } catch (err) {
-    res.status(err instanceof MediaError ? err.statusCode : 500).json({ error: err.message });
+    res.status(err instanceof MediaError ? err.statusCode : 500).json({
+      error: visitorErrorMessage(err.message, "Opération impossible pour le moment. Réessaie plus tard."),
+    });
   }
 });
 
@@ -2796,7 +2867,9 @@ app.post("/api/media/folders/:folderId/public-share/reset", (req, res) => {
     res.setHeader("Cache-Control", "no-store");
     res.json({ ok: true, folderId: result.folderId, shared: true, publicFolderUrl: result.publicFolderUrl });
   } catch (err) {
-    res.status(err instanceof MediaError ? err.statusCode : 500).json({ error: err.message });
+    res.status(err instanceof MediaError ? err.statusCode : 500).json({
+      error: visitorErrorMessage(err.message, "Opération impossible pour le moment. Réessaie plus tard."),
+    });
   }
 });
 
@@ -2806,7 +2879,9 @@ app.delete("/api/media/folders/:folderId/public-share", (req, res) => {
     res.setHeader("Cache-Control", "no-store");
     res.json({ ok: true, folderId: result.folderId, shared: false, publicFolderUrl: null });
   } catch (err) {
-    res.status(err instanceof MediaError ? err.statusCode : 500).json({ error: err.message });
+    res.status(err instanceof MediaError ? err.statusCode : 500).json({
+      error: visitorErrorMessage(err.message, "Opération impossible pour le moment. Réessaie plus tard."),
+    });
   }
 });
 
@@ -2866,7 +2941,9 @@ app.patch("/api/media/:id", express.json(), async (req, res) => {
     res.json({ ok: true, id, title: title || undefined });
   } catch (err) {
     console.error("[media]", err.message);
-    res.status(err instanceof MediaError ? err.statusCode : 500).json({ error: err.message });
+    res.status(err instanceof MediaError ? err.statusCode : 500).json({
+      error: visitorErrorMessage(err.message, "Opération impossible pour le moment. Réessaie plus tard."),
+    });
   }
 });
 
@@ -2877,7 +2954,9 @@ app.post("/api/media/:id/trash", (req, res) => {
     trashItem(req.user.username, req.params.id);
     res.json({ ok: true, id: req.params.id });
   } catch (err) {
-    res.status(err instanceof MediaError ? err.statusCode : 500).json({ error: err.message });
+    res.status(err instanceof MediaError ? err.statusCode : 500).json({
+      error: visitorErrorMessage(err.message, "Opération impossible pour le moment. Réessaie plus tard."),
+    });
   }
 });
 
@@ -2888,7 +2967,9 @@ app.post("/api/media/:id/restore", (req, res) => {
     restoreItem(req.user.username, req.params.id);
     res.json({ ok: true, id: req.params.id });
   } catch (err) {
-    res.status(err instanceof MediaError ? err.statusCode : 500).json({ error: err.message });
+    res.status(err instanceof MediaError ? err.statusCode : 500).json({
+      error: visitorErrorMessage(err.message, "Opération impossible pour le moment. Réessaie plus tard."),
+    });
   }
 });
 
@@ -2915,7 +2996,9 @@ app.post("/api/media/:id/public-link/reset", (req, res) => {
     });
   } catch (err) {
     console.error(`[media ${req.params.id}] réinitialisation du lien public :`, err.message);
-    res.status(err instanceof MediaError ? err.statusCode : 500).json({ error: err.message });
+    res.status(err instanceof MediaError ? err.statusCode : 500).json({
+      error: visitorErrorMessage(err.message, "Opération impossible pour le moment. Réessaie plus tard."),
+    });
   }
 });
 
@@ -2947,7 +3030,7 @@ app.get("/api/media/:id/cover", async (req, res) => {
       cover = await migrateLegacyCover(req.user.username, id, cover);
     }
     if (!cover?.webUri) {
-      return res.status(404).type("text/plain").send("Couverture introuvable sur TikTok.");
+      return res.status(404).type("text/plain").send("Couverture introuvable.");
     }
     let image;
     try {
@@ -2976,15 +3059,14 @@ app.get("/api/media/:id/cover", async (req, res) => {
     res
       .status(err.statusCode || 502)
       .type("text/plain")
-      .send(err.message || "Couverture indisponible sur TikTok.");
+      .send(visitorErrorMessage(err.message, "Couverture indisponible pour le moment."));
   }
 });
 
 app.post("/api/media/:id/cover", (req, res) => {
   if (!config.tiktokConfigured) {
     return res.status(503).json({
-      error:
-        "TikTok n'est pas configuré : impossible d'enregistrer la couverture sur TikTok. Renseigne TIKTOK_ORG_ID et TIKTOK_COOKIE, puis redémarre le serveur.",
+      error: "Le service de stockage n'est pas disponible pour le moment. Réessaie plus tard.",
     });
   }
   const preAccess = mediaAccess(req, req.params.id);
@@ -3029,7 +3111,9 @@ app.post("/api/media/:id/cover", (req, res) => {
     } catch (err) {
       console.error("[media cover]", err.message);
       const status = err instanceof MediaError ? err.statusCode : err.statusCode || 502;
-      res.status(status).json({ error: err.message });
+      res.status(status).json({
+        error: visitorErrorMessage(err.message, "Impossible d'enregistrer la couverture pour le moment. Réessaie plus tard."),
+      });
     }
   });
 });
@@ -3038,18 +3122,18 @@ app.post("/api/media/:id/cover/from-tiktok", express.json(), async (req, res) =>
   const access = mediaAccess(req, req.params.id);
   if (access.error) return res.status(access.error[0]).json({ error: access.error[1] });
   if (!access.job) {
-    return res.status(409).json({ error: "Aucune image TikTok n'est disponible pour ce contenu." });
+    return res.status(409).json({ error: "Aucune image n'est disponible pour ce contenu." });
   }
   if (!config.tiktokConfigured) {
     return res.status(503).json({
-      error: "TikTok n'est pas configuré : impossible d'enregistrer la couverture sur TikTok.",
+      error: "Le service de stockage n'est pas disponible pour le moment. Réessaie plus tard.",
     });
   }
   const job = getJob(req.params.id);
   await resolveJobSegments(job);
   const segments = (Array.isArray(job.segments) ? job.segments : []).filter((segment) => segment?.webUri);
   if (segments.length === 0) {
-    return res.status(409).json({ error: "Ce contenu n'a aucune image TikTok associée." });
+    return res.status(409).json({ error: "Ce contenu n'a aucune image associée." });
   }
   const requestedName =
     typeof req.body?.segmentName === "string" ? req.body.segmentName.trim() : null;
@@ -3057,7 +3141,7 @@ app.post("/api/media/:id/cover/from-tiktok", express.json(), async (req, res) =>
   const segment = requestedName
     ? segments.find((entry) => entry.segment === requestedName || entry.name === requestedName)
     : segments[Math.max(0, Math.min(segments.length - 1, requestedIndex))];
-  if (!segment) return res.status(404).json({ error: "Image TikTok introuvable pour ce contenu." });
+  if (!segment) return res.status(404).json({ error: "Image introuvable pour ce contenu." });
 
   const { id } = req.params;
   const oldCover = getMediaState(req.user.username).items[id]?.cover || null;
@@ -3127,10 +3211,10 @@ app.post("/api/media/:id/cover/from-tiktok", express.json(), async (req, res) =>
     console.error(`[media cover tiktok ${id}]`, err.userMessage || err.message);
     const status = err instanceof MediaError ? err.statusCode : err.statusCode || 502;
     res.status(status >= 400 && status < 600 ? status : 502).json({
-      error:
-        err.userMessage ||
-        err.message ||
-        "Impossible d'extraire et d'enregistrer la couverture sur TikTok.",
+      error: visitorErrorMessage(
+        err.userMessage || err.message,
+        "Impossible d'enregistrer la couverture pour le moment. Réessaie plus tard."
+      ),
     });
   }
 });
@@ -3149,7 +3233,9 @@ app.delete("/api/media/:id/cover", async (req, res) => {
     }
     res.json({ ok: true, warnings });
   } catch (err) {
-    res.status(err instanceof MediaError ? err.statusCode : 500).json({ error: err.message });
+    res.status(err instanceof MediaError ? err.statusCode : 500).json({
+      error: visitorErrorMessage(err.message, "Opération impossible pour le moment. Réessaie plus tard."),
+    });
   }
 });
 
@@ -3190,7 +3276,7 @@ app.get("/api/contents", async (req, res) => {
     });
   } catch (err) {
     console.error("[contents]", err);
-    res.status(500).json({ error: err.message });
+    res.status(500).json({ error: "Impossible de lire les médias pour le moment. Réessaie plus tard." });
   }
 });
 
@@ -3249,8 +3335,7 @@ app.post("/api/contents/:id/repair-playlist", async (req, res) => {
   const jobDir = path.join(config.outputsDir, id);
   if (!fs.existsSync(path.join(jobDir, "enc.key"))) {
     return res.status(409).json({
-      error:
-        "La clé AES (enc.key) est absente : la playlist ne suffit pas pour lire ce média, il faut renvoyer la vidéo.",
+      error: "Un fichier de lecture est absent : il faut renvoyer la vidéo.",
     });
   }
   try {
@@ -3263,13 +3348,13 @@ app.post("/api/contents/:id/repair-playlist", async (req, res) => {
       valid: true,
       segments,
       message: repaired
-        ? `Playlist reconstruite et validée depuis ${segments} segment(s) déjà envoyés, sans reconvertir la vidéo.`
-        : "La playlist stockée est déjà valide.",
+        ? "Le média a été finalisé et vérifié sans reconvertir la vidéo."
+        : "Le média est déjà prêt à la lecture.",
     });
   } catch (err) {
     console.error(`[repair-playlist ${id}]`, err.message);
     res.status(422).json({
-      error: `Playlist impossible à reconstruire : ${err.message}`,
+      error: "Impossible de finaliser le média pour le moment. Réessaie plus tard.",
       code: "PLAYLIST_REPAIR_FAILED",
     });
   }
@@ -3295,7 +3380,7 @@ app.patch("/api/contents/:id", express.json(), async (req, res) => {
     res.json({ content });
   } catch (err) {
     console.error("[contents]", err);
-    res.status(500).json({ error: err.message });
+    res.status(500).json({ error: "Impossible d'enregistrer ce média pour le moment. Réessaie plus tard." });
   }
 });
 
@@ -3315,7 +3400,9 @@ app.post("/api/contents/:id/resume", requireTiktok, async (req, res) => {
     res.status(202).json({ ok: true, id, ...info, job: job ? publicJob(job) : null });
   } catch (err) {
     console.error(`[resume ${id}]`, err.message);
-    res.status(err.statusCode || 500).json({ error: err.userMessage || err.message });
+    res.status(err.statusCode || 500).json({
+      error: visitorErrorMessage(err.userMessage || err.message, "Impossible de reprendre ce média pour le moment. Réessaie plus tard."),
+    });
   }
 });
 
@@ -3353,7 +3440,7 @@ app.get("/api/workers", (req, res) => {
     res.json(listWorkersView());
   } catch (err) {
     console.error("[workers]", err.message);
-    res.status(500).json({ error: err.message });
+    res.status(500).json({ error: "Impossible de lire les serveurs de traitement pour le moment. Réessaie plus tard." });
   }
 });
 
@@ -3375,10 +3462,12 @@ app.post("/api/workers", express.json(), async (req, res) => {
     });
   } catch (err) {
     if (err instanceof WorkerError) {
-      return res.status(err.statusCode).json({ error: err.userMessage || err.message });
+      return res.status(err.statusCode).json({
+        error: visitorErrorMessage(err.userMessage || err.message, "Opération impossible pour le moment. Réessaie plus tard."),
+      });
     }
     console.error("[workers create]", err.message);
-    res.status(500).json({ error: err.message });
+    res.status(500).json({ error: "Impossible d'ajouter ce serveur de traitement pour le moment. Réessaie plus tard." });
   }
 });
 
@@ -3392,10 +3481,12 @@ app.delete("/api/workers/:id", async (req, res) => {
     res.json(result);
   } catch (err) {
     if (err instanceof WorkerError) {
-      return res.status(err.statusCode).json({ error: err.userMessage || err.message });
+      return res.status(err.statusCode).json({
+        error: visitorErrorMessage(err.userMessage || err.message, "Opération impossible pour le moment. Réessaie plus tard."),
+      });
     }
     console.error("[workers delete]", err.message);
-    res.status(500).json({ error: err.message });
+    res.status(500).json({ error: "Impossible de retirer ce serveur de traitement pour le moment. Réessaie plus tard." });
   }
 });
 
@@ -3412,10 +3503,12 @@ app.post("/api/workers/update", express.json(), async (req, res) => {
     res.json(result);
   } catch (err) {
     if (err instanceof WorkerError) {
-      return res.status(err.statusCode).json({ error: err.userMessage || err.message });
+      return res.status(err.statusCode).json({
+        error: visitorErrorMessage(err.userMessage || err.message, "Opération impossible pour le moment. Réessaie plus tard."),
+      });
     }
     console.error("[workers update]", err.message);
-    res.status(500).json({ error: err.message });
+    res.status(500).json({ error: "Impossible de mettre à jour ce serveur de traitement pour le moment. Réessaie plus tard." });
   }
 });
 
@@ -3430,10 +3523,12 @@ app.post("/api/workers/priority", express.json(), async (req, res) => {
     res.json(result);
   } catch (err) {
     if (err instanceof WorkerError) {
-      return res.status(err.statusCode).json({ error: err.userMessage || err.message });
+      return res.status(err.statusCode).json({
+        error: visitorErrorMessage(err.userMessage || err.message, "Opération impossible pour le moment. Réessaie plus tard."),
+      });
     }
     console.error("[workers priority]", err.message);
-    res.status(500).json({ error: err.message });
+    res.status(500).json({ error: "Impossible d'enregistrer l'ordre de priorité pour le moment. Réessaie plus tard." });
   }
 });
 
@@ -3488,7 +3583,13 @@ app.get("/api/tiktok/sweep", (req, res) => {
   if (!isAdminUser(req.user)) {
     return res.status(403).json({ error: "Le scan du catalogue est réservé à l'administrateur." });
   }
-  res.json({ ok: true, ...getCatalogSweepState() });
+  const sweepState = getCatalogSweepState();
+  res.json({
+    ok: true,
+    ...sweepState,
+    pauseReason: sweepState.pauseReason ? "limite temporaire du service" : null,
+    lastError: sweepState.lastError ? "Erreur temporaire du service." : null,
+  });
 });
 
 // Bouton « Scan manuel » : relance un balayage complet de la bibliothèque
@@ -3501,7 +3602,7 @@ app.post("/api/tiktok/sweep", express.json(), (req, res) => {
   }
   if (!config.tiktokConfigured) {
     return res.status(503).json({
-      error: "TikTok n'est pas configuré (TIKTOK_ORG_ID, TIKTOK_COOKIE).",
+      error: "Le service de stockage n'est pas disponible pour le moment. Réessaie plus tard.",
     });
   }
   // Sans option, Scan manuel reprend au curseur enregistré. `{ restart: true }`
@@ -3561,7 +3662,11 @@ app.get("/api/legacy-cleanup/inventory", async (req, res) => {
   }
   try {
     const includeCreative = String(req.query.remote || "") !== "0";
-    res.json(await buildLegacyCleanupInventory({ includeCreative }));
+    const inventory = await buildLegacyCleanupInventory({ includeCreative });
+    if (inventory && typeof inventory === "object" && Array.isArray(inventory.warnings)) {
+      inventory.warnings = inventory.warnings.map(neutralVisitorLogText);
+    }
+    res.json(inventory);
   } catch (err) {
     console.error("[legacy-cleanup]", err.message);
     res.status(500).json({ error: "Impossible de préparer l'inventaire du nettoyage." });
@@ -3573,7 +3678,7 @@ app.get("/api/legacy-cleanup/state", (req, res) => {
   if (!isAdminUser(req.user)) {
     return res.status(403).json({ error: "Le nettoyage des anciens médias est réservé à l'administrateur." });
   }
-  res.json({ ok: true, state: getLegacyCleanupState() });
+  res.json({ ok: true, state: neutralCleanupState(getLegacyCleanupState()) });
 });
 
 // Démarre le nettoyage après double confirmation : le client doit envoyer le
@@ -3595,9 +3700,11 @@ app.post("/api/legacy-cleanup/start", express.json({ limit: "16kb" }), async (re
       mode,
       hooks: { rememberDeleted },
     });
-    res.status(202).json({ ok: true, state });
+    res.status(202).json({ ok: true, state: neutralCleanupState(state) });
   } catch (err) {
-    res.status(err.statusCode || 500).json({ error: err.message || "Nettoyage impossible." });
+    res.status(err.statusCode || 500).json({
+      error: visitorErrorMessage(err.message, "Nettoyage impossible pour le moment. Réessaie plus tard."),
+    });
   }
 });
 
@@ -3627,14 +3734,38 @@ app.get("/api/archive-cleanup/inventory", async (req, res) => {
     // Sans paramètre : attend la lecture complète (API directe, tests).
     const libraryMode =
       freshLibrary ? "start-full" : includeRemote ? "await-full" : "snapshot";
-    res.json(
-      await buildArchiveCleanupInventory({
-        includeRemote,
-        libraryMode,
-        freshLibrary: false,
-        retryFull,
-      })
-    );
+    const inventory = await buildArchiveCleanupInventory({
+      includeRemote,
+      libraryMode,
+      freshLibrary: false,
+      retryFull,
+    });
+    if (inventory && typeof inventory === "object") {
+      inventory.warnings = visitorWarnings(inventory.warnings);
+      if (inventory.libraryInfo) {
+        inventory.libraryInfo = {
+          ...inventory.libraryInfo,
+          error: inventory.libraryInfo.error
+            ? visitorErrorMessage(inventory.libraryInfo.error, "Le service de stockage est temporairement indisponible.")
+            : null,
+        };
+      }
+      if (typeof inventory.libraryError === "string") {
+        inventory.libraryError = visitorErrorMessage(
+          inventory.libraryError,
+          "Le service de stockage est temporairement indisponible."
+        );
+      }
+      if (inventory.dropboxInfo) {
+        inventory.dropboxInfo = {
+          ...inventory.dropboxInfo,
+          error: inventory.dropboxInfo.error
+            ? visitorErrorMessage(inventory.dropboxInfo.error, "Le service de sauvegarde est temporairement indisponible.")
+            : inventory.dropboxInfo.error,
+        };
+      }
+    }
+    res.json(inventory);
   } catch (err) {
     console.error("[archive-cleanup]", err.message);
     res.status(500).json({ error: "Impossible de préparer l'inventaire du nettoyage." });
@@ -3648,7 +3779,7 @@ app.get("/api/archive-cleanup/state", (req, res) => {
       error: "Le nettoyage des archives restantes est réservé à l'administrateur.",
     });
   }
-  res.json({ ok: true, state: getArchiveCleanupState() });
+  res.json({ ok: true, state: neutralCleanupState(getArchiveCleanupState()) });
 });
 
 // Démarre le nettoyage après confirmation exacte SUPPRIMER. Une seule
@@ -3671,9 +3802,11 @@ app.post("/api/archive-cleanup/start", express.json({ limit: "16kb" }), async (r
   const libraryMode = req.body?.libraryMode === "snapshot" ? "snapshot" : "full";
   try {
     const state = await startArchiveCleanup({ hooks: { rememberDeleted }, libraryMode });
-    res.status(202).json({ ok: true, state });
+    res.status(202).json({ ok: true, state: neutralCleanupState(state) });
   } catch (err) {
-    res.status(err.statusCode || 500).json({ error: err.message || "Nettoyage impossible." });
+    res.status(err.statusCode || 500).json({
+      error: visitorErrorMessage(err.message, "Nettoyage impossible pour le moment. Réessaie plus tard."),
+    });
   }
 });
 
@@ -3714,7 +3847,7 @@ async function restoreJobSnapshots(jobsMap) {
     if (!["done", "error", "recovered"].includes(job.status)) {
       job.status = "error";
       job.stage = "error";
-      job.error = job.error || "Traitement interrompu avant la sauvegarde Dropbox.";
+      job.error = job.error || "Traitement interrompu avant la sauvegarde en ligne.";
       job.finishedAt = job.finishedAt || Date.now();
     }
     if (
@@ -3726,9 +3859,9 @@ async function restoreJobSnapshots(jobsMap) {
       job.stage = "error";
       job.playerUrl = null;
       job.error =
-        "Archive vidéo absente de Dropbox : les données du contenu sont restaurées, mais la playlist et la clé manquent.";
+        "Fichiers de lecture absents de la sauvegarde : les données du contenu sont restaurées, mais la vidéo n'est pas lisible.";
       warnings.push(
-        `Contenu « ${job.name || `Vidéo ${jobId.slice(0, 8)}`} » : archive vidéo absente de Dropbox, fiche restaurée en échec sans vidéo lisible.`
+        `Contenu « ${job.name || `Vidéo ${jobId.slice(0, 8)}`} » : fichiers de lecture absents de la sauvegarde, fiche restaurée en échec sans vidéo lisible.`
       );
     }
     try {
@@ -3786,15 +3919,19 @@ async function restoreCoversFromState(parsedState, library, warnings) {
           restored++;
           reuploaded++;
           warnings.push(
-            `Couverture de « ${label} » introuvable dans la bibliothèque TikTok : réenvoyée depuis la sauvegarde Dropbox.`
+            `Couverture de « ${label} » introuvable : réenvoyée depuis la sauvegarde en ligne.`
           );
           continue;
         } catch (err) {
           entry.cover = { ...cover, missing: true };
           delete entry.cover.filename;
-          missing.push({ contentId, name: label, error: err.message });
+          missing.push({
+            contentId,
+            name: label,
+            error: visitorErrorMessage(err.message, "Image non récupérée pour le moment."),
+          });
           warnings.push(
-            `Couverture de « ${label} » introuvable dans la bibliothèque TikTok et réenvoi impossible (${err.message}). Le reste du média est restauré.`
+            `Couverture de « ${label} » introuvable et réenvoi impossible. Le reste du média est restauré.`
           );
           continue;
         }
@@ -3802,9 +3939,9 @@ async function restoreCoversFromState(parsedState, library, warnings) {
 
       entry.cover = { ...cover, missing: true };
       delete entry.cover.filename;
-      missing.push({ contentId, name: label, error: "Image absente de la bibliothèque TikTok" });
+      missing.push({ contentId, name: label, error: "Image absente de l'hébergement" });
       warnings.push(
-        `Couverture de « ${label} » introuvable dans la bibliothèque TikTok (image disparue) : couverture signalée indisponible, le reste du média est restauré.`
+        `Couverture de « ${label} » introuvable : couverture signalée indisponible, le reste du média est restauré.`
       );
     }
   }
@@ -4004,7 +4141,8 @@ async function recoverFromDropbox(owner) {
       try {
         downloadedArchives.set(file, await downloadRemoteArchive(file.path));
       } catch (err) {
-        downloadedArchives.set(file, { error: err.userMessage || err.message });
+        console.warn("[dropbox restore archive]", err.userMessage || err.message);
+        downloadedArchives.set(file, { error: "Archive non récupérée pour le moment." });
       }
     }
   };
@@ -4080,10 +4218,15 @@ async function recoverFromDropbox(owner) {
       }
       for (const warning of result.warnings || []) warnings.push(warning);
       for (const failure of result.failed || []) {
-        failed.push({ id: failure.id || id, file: file.name, error: failure.error });
+        failed.push({
+          id: failure.id || id,
+          file: file.name,
+          error: visitorErrorMessage(failure.error, "Récupération impossible pour ce média."),
+        });
       }
     } catch (err) {
-      failed.push({ id, file: file.name, error: err.userMessage || err.message });
+      console.error("[dropbox restore import]", err.userMessage || err.message);
+      failed.push({ id, file: file.name, error: "Récupération impossible pour ce média." });
     }
   }
 
@@ -4147,24 +4290,22 @@ async function recoverFromDropbox(owner) {
 app.post("/api/contents/dropbox/restore", async (req, res) => {
   if (!isAdminUser(req.user)) {
     return res.status(403).json({
-      error: "La récupération depuis Dropbox est réservée à l'administrateur.",
+      error: "La récupération est réservée à l'administrateur.",
     });
   }
   if (!config.dropboxConfigured) {
     return res.status(503).json({
-      error:
-        "Dropbox n'est pas configuré : renseigne DROPBOX_APP_KEY, DROPBOX_APP_SECRET et DROPBOX_REFRESH_TOKEN dans les variables d'environnement, puis redémarre le serveur.",
+      error: "Le service de sauvegarde n'est pas disponible pour le moment. Réessaie plus tard.",
     });
   }
   if (!config.tiktokConfigured) {
     return res.status(503).json({
-      error:
-        "TikTok n'est pas configuré. Renseignez TIKTOK_ORG_ID et TIKTOK_COOKIE (variables d'environnement ou fichier .env), puis relancez le serveur.",
+      error: "Le service de stockage n'est pas disponible pour le moment. Réessaie plus tard.",
     });
   }
   if (dropboxRestorePromise) {
     return res.status(409).json({
-      error: "Récupération depuis Dropbox déjà en cours. Patiente quelques secondes.",
+      error: "Une récupération est déjà en cours. Patiente quelques secondes.",
     });
   }
 
@@ -4172,11 +4313,28 @@ app.post("/api/contents/dropbox/restore", async (req, res) => {
   try {
     const result = await dropboxRestorePromise;
     res.setHeader("Cache-Control", "no-store");
-    res.json({ ok: true, ...result });
+    res.json({
+      ok: true,
+      ...result,
+      warnings: visitorWarnings(result.warnings),
+      failed: (Array.isArray(result.failed) ? result.failed : []).map((entry) =>
+        entry && typeof entry === "object"
+          ? { ...entry, error: visitorErrorMessage(entry.error, "Récupération impossible pour ce média.") }
+          : entry
+      ),
+      coversMissing: (Array.isArray(result.coversMissing) ? result.coversMissing : []).map((entry) =>
+        entry && typeof entry === "object"
+          ? { ...entry, error: visitorErrorMessage(entry.error, "Couverture non récupérée pour le moment.") }
+          : entry
+      ),
+    });
   } catch (err) {
     console.error("[dropbox restore]", err.userMessage || err.message);
     res.status(Number.isFinite(err?.statusCode) ? err.statusCode : 502).json({
-      error: err.userMessage || err.message,
+      error: visitorErrorMessage(
+        err.userMessage || err.message,
+        "Impossible de récupérer la sauvegarde pour le moment. Réessaie plus tard."
+      ),
     });
   } finally {
     dropboxRestorePromise = null;
@@ -4187,13 +4345,12 @@ app.post("/api/contents/dropbox/restore", async (req, res) => {
 app.post("/api/dropbox/backup", async (req, res) => {
   if (!isAdminUser(req.user)) {
     return res.status(403).json({
-      error: "La sauvegarde complète sur Dropbox est réservée à l'administrateur.",
+      error: "La sauvegarde complète est réservée à l'administrateur.",
     });
   }
   if (!config.dropboxConfigured) {
     return res.status(503).json({
-      error:
-        "Dropbox n'est pas configuré : renseigne DROPBOX_APP_KEY, DROPBOX_APP_SECRET et DROPBOX_REFRESH_TOKEN dans les variables d'environnement, puis redémarre le serveur.",
+      error: "Le service de sauvegarde n'est pas disponible pour le moment. Réessaie plus tard.",
     });
   }
   try {
@@ -4203,7 +4360,10 @@ app.post("/api/dropbox/backup", async (req, res) => {
   } catch (err) {
     console.error("[dropbox state backup]", err.userMessage || err.message);
     res.status(Number.isFinite(err?.statusCode) ? err.statusCode : 502).json({
-      error: err.userMessage || err.message,
+      error: visitorErrorMessage(
+        err.userMessage || err.message,
+        "Impossible d'enregistrer la sauvegarde pour le moment. Réessaie plus tard."
+      ),
     });
   }
 });
@@ -4230,9 +4390,25 @@ app.post("/api/contents/:id/dropbox", async (req, res) => {
     res.json({ ok: true, dropbox, state: null, stateWarning: null, stateScheduled: true });
   } catch (err) {
     console.error(`[dropbox ${id}]`, err.userMessage || err.message);
+    const safeDropbox =
+      err.dropbox && typeof err.dropbox === "object"
+        ? {
+            ...err.dropbox,
+            error: visitorErrorMessage(
+              err.dropbox.error,
+              "Le service de sauvegarde est indisponible pour le moment."
+            ),
+          }
+        : null;
     res
       .status(Number.isFinite(err?.statusCode) ? err.statusCode : 502)
-      .json({ error: err.userMessage || err.message, dropbox: err.dropbox || null });
+      .json({
+        error: visitorErrorMessage(
+          err.userMessage || err.message,
+          "Impossible d'enregistrer la sauvegarde pour le moment. Réessaie plus tard."
+        ),
+        dropbox: safeDropbox,
+      });
   }
 });
 
@@ -4262,7 +4438,9 @@ app.post("/api/contents/archive", express.json(), async (req, res) => {
     res.send(buffer);
   } catch (err) {
     console.error("[archive]", err.message);
-    res.status(err.statusCode || 500).json({ error: err.userMessage || err.message });
+    res.status(err.statusCode || 500).json({
+      error: visitorErrorMessage(err.userMessage || err.message, "Impossible de préparer l'archive pour le moment. Réessaie plus tard."),
+    });
   }
 });
 
@@ -4295,12 +4473,28 @@ app.post("/api/contents/import", requireTiktok, (req, res) => {
         void refreshLibraryInBackground();
       }
       res.setHeader("Cache-Control", "no-store");
-      res.json({ ok: true, ...result });
+      res.json({
+        ok: true,
+        ...result,
+        warnings: visitorWarnings(result.warnings),
+        failed: (Array.isArray(result.failed) ? result.failed : []).map((entry) =>
+          entry && typeof entry === "object"
+            ? { ...entry, error: visitorErrorMessage(entry.error, "Import impossible pour ce média.") }
+            : entry
+        ),
+      });
     } catch (err) {
       console.error("[import]", err.message);
       res.status(err.statusCode || 500).json({
-        error: err.userMessage || err.message,
-        failed: err.failed || [],
+        error: visitorErrorMessage(
+          err.userMessage || err.message,
+          "Impossible d'importer cette archive pour le moment. Réessaie plus tard."
+        ),
+        failed: (Array.isArray(err.failed) ? err.failed : []).map((entry) =>
+          entry && typeof entry === "object"
+            ? { ...entry, error: visitorErrorMessage(entry.error, "Import impossible pour ce média.") }
+            : entry
+        ),
       });
     }
   });
@@ -4333,7 +4527,7 @@ app.delete("/api/contents/:id", requireTiktok, async (req, res) => {
   } catch (err) {
     console.error("[contents]", err);
     return res.status(502).json({
-      error: `Impossible de vérifier la bibliothèque TikTok : ${err.message}`,
+      error: "Le service de stockage est temporairement indisponible.",
     });
   }
 
@@ -4356,13 +4550,23 @@ app.delete("/api/contents/:id", requireTiktok, async (req, res) => {
       results = await deleteImages([...owned]);
     } catch (err) {
       console.error("[contents]", err);
-      return res.status(502).json({ error: `Suppression TikTok impossible : ${err.message}` });
+      return res.status(502).json({ error: "Impossible de supprimer ce média pour le moment. Réessaie plus tard." });
     }
     const failed = results.filter((result) => !result.ok);
     if (failed.length > 0) {
       return res.status(502).json({
-        error: `Suppression TikTok incomplète : ${failed[0].error}`,
-        results,
+        error: "La suppression de ce média n'a pas pu être terminée. Réessaie plus tard.",
+        results: (Array.isArray(results) ? results : []).map((entry) =>
+          entry && typeof entry === "object"
+            ? {
+                ...entry,
+                error:
+                  typeof entry.error === "string"
+                    ? visitorErrorMessage(entry.error, "Suppression impossible pour ce média.")
+                    : entry.error,
+              }
+            : entry
+        ),
       });
     }
   }
@@ -4383,7 +4587,7 @@ app.delete("/api/contents/:id", requireTiktok, async (req, res) => {
     res.json({ ok: true, id, deletedImages: results.length });
   } catch (err) {
     console.error("[contents]", err);
-    res.status(500).json({ error: err.message });
+    res.status(500).json({ error: "Impossible de supprimer ce média pour le moment. Réessaie plus tard." });
   }
 });
 
@@ -4443,9 +4647,12 @@ app.post(
           ? 507
           : 500;
       console.warn(`[file] mise en attente impossible : ${err?.userMessage || err?.message || "erreur inconnue"}`);
-      res
-        .status(status)
-        .json({ error: err?.userMessage || err?.message || "Mise en file impossible." });
+      res.status(status).json({
+        error: visitorErrorMessage(
+          err?.userMessage || err?.message,
+          "Impossible de mettre cette vidéo en file pour le moment. Réessaie plus tard."
+        ),
+      });
     }
   }
 );
@@ -4545,7 +4752,9 @@ app.post(
           `[lien] téléchargement impossible (${logUrl}) : ${err?.userMessage || err?.message || "erreur inconnue"}`
         );
         if (err instanceof RemoteMediaError) {
-          return res.status(err.statusCode).json({ error: err.message });
+          return res.status(err.statusCode).json({
+            error: visitorErrorMessage(err.message, "Impossible de lire ce lien pour le moment. Vérifie le lien puis réessaie."),
+          });
         }
         throw err;
       }
@@ -4578,9 +4787,12 @@ app.post(
         console.warn(
           `[lien] mise en file impossible (${sourceLog}) : ${err?.userMessage || err?.message || "erreur inconnue"}`
         );
-        res
-          .status(status)
-          .json({ error: err?.userMessage || err?.message || "Mise en file du lien impossible." });
+        res.status(status).json({
+          error: visitorErrorMessage(
+            err?.userMessage || err?.message,
+            "Impossible de mettre ce lien en file pour le moment. Réessaie plus tard."
+          ),
+        });
       }
       return;
     }
@@ -4598,7 +4810,9 @@ app.post(
         `[lien] téléchargement impossible (${logUrl}) : ${err?.userMessage || err?.message || "erreur inconnue"}`
       );
       if (err instanceof RemoteMediaError) {
-        return res.status(err.statusCode).json({ error: err.message });
+        return res.status(err.statusCode).json({
+          error: visitorErrorMessage(err.message, "Impossible de lire ce lien pour le moment. Vérifie le lien puis réessaie."),
+        });
       }
       throw err;
     }
@@ -4653,9 +4867,12 @@ app.post(
       console.warn(
         `[lien] téléchargement impossible (${sourceUrl}) : ${err?.userMessage || err?.message || "erreur inconnue"}`
       );
-      res
-        .status(status)
-        .json({ error: err?.userMessage || err?.message || "Téléchargement du lien impossible." });
+      res.status(status).json({
+        error: visitorErrorMessage(
+          err?.userMessage || err?.message,
+          "Impossible de télécharger ce lien pour le moment. Réessaie plus tard."
+        ),
+      });
     }
   }
 );
@@ -4722,8 +4939,8 @@ app.get("/api/status", async (req, res) => {
         origin: "library",
         status: "recovered",
         stage: "recovered",
-        stageLabel: "Archive TikTok",
-        stageHint: "Fichiers locaux absents : segments retrouvés dans la bibliothèque TikTok",
+        stageLabel: "Archive",
+        stageHint: "Fichiers locaux absents : média retrouvé dans l'hébergement",
         active: false,
         percent: 100,
         etaSeconds: 0,
@@ -4751,7 +4968,7 @@ app.get("/api/status", async (req, res) => {
     const activeCount = activeJobs.length;
     const warnings = [];
     if (snapshot?.error && !snapshot.fresh) {
-      warnings.push(`Bibliothèque TikTok indisponible : ${snapshot.error}`);
+      warnings.push("Le service de stockage est temporairement indisponible.");
     }
 
     res.setHeader("Cache-Control", "no-store");
@@ -4764,7 +4981,7 @@ app.get("/api/status", async (req, res) => {
     });
   } catch (err) {
     console.error("[status]", err);
-    res.status(500).json({ error: err.message });
+    res.status(500).json({ error: "Impossible de lire l'état des traitements pour le moment. Réessaie plus tard." });
   }
 });
 
@@ -4776,7 +4993,7 @@ app.get("/api/library", requireTiktok, async (req, res) => {
     res.json({ images: libraryImagesForUser(images, req.user) });
   } catch (err) {
     console.error("[library]", err);
-    res.status(502).json({ error: err.message });
+    res.status(502).json({ error: "Le service de stockage est temporairement indisponible." });
   }
 });
 
@@ -4813,7 +5030,7 @@ app.delete("/api/library", requireTiktok, express.json(), async (req, res) => {
     res.json({ results });
   } catch (err) {
     console.error("[library]", err);
-    res.status(502).json({ error: err.message });
+    res.status(502).json({ error: "Le service de stockage est temporairement indisponible." });
   }
 });
 
@@ -5203,12 +5420,12 @@ function playlistProgressInfo({ mediaMissing = null, mediaTotal = null, jobId = 
     mediaRemaining: mediaMissing != null ? Number(mediaMissing) || 0 : mediaEntry?.remaining ?? null,
     mediaTotal: mediaTotal != null ? Number(mediaTotal) || 0 : mediaEntry?.total ?? null,
     mediaNamedImages: mediaEntry?.namedImages ?? null,
-    libraryComplete: Boolean(sweep.libraryComplete),
+    coverageComplete: Boolean(sweep.libraryComplete),
     paused: pauseSeconds > 0,
     pauseSeconds,
-    pauseReason: pauseSeconds > 0 ? sweep.pauseReason || "limite TikTok temporaire (code 10009)" : null,
+    pauseReason: pauseSeconds > 0 ? "limite temporaire du service" : null,
     pausedUntil: pauseSeconds > 0 ? pausedUntil : 0,
-    lastError: sweep.lastError || diag.error || null,
+    lastError: null,
   };
 }
 
@@ -5219,29 +5436,10 @@ function sendPlaylistPreparing(res, jobOrId = null, extra = {}) {
   const jobId =
     typeof jobOrId === "string" ? jobOrId : jobOrId?.id ? String(jobOrId.id) : null;
   const progress = playlistProgressInfo({ ...extra, jobId });
-  const parts = [];
-  parts.push(
-    progress.pagesRead > 0
-      ? `${progress.pagesRead} page(s) lue(s)`
-      : "scan pas encore commencé"
-  );
-  if (progress.cursor != null) parts.push(`curseur page ${progress.cursor}`);
-  if (progress.remainingSegments > 0) {
-    parts.push(
-      `${progress.remainingSegments} segment(s) restant(s)${
-        progress.totalSegments ? ` sur ${progress.totalSegments}` : ""
-      }`
-    );
-  }
-  if (extra.missing != null) {
-    parts.push(`${Number(extra.missing) || 0} segment(s) de ce média attendent leur URL`);
-  }
   const pauseText = progress.paused
-    ? ` Pause ${progress.pauseReason || "TikTok"} : nouvel essai dans ${progress.pauseSeconds} s.`
+    ? ` Nouvel essai dans ${progress.pauseSeconds} s.`
     : "";
-  const message = `Préparation de la vidéo en cours : la couverture de la bibliothèque TikTok n'est pas encore complète (${parts.join(
-    ", "
-  )}).${pauseText} Nouvelle tentative automatique…`;
+  const message = `Préparation de la vidéo en cours.${pauseText} Nouvelle tentative automatique…`;
   res.setHeader("Retry-After", "2");
   sendPlaylistJsonError(res, 422, message.slice(0, 480), "URLS_PENDING", {
     progress,
@@ -5512,6 +5710,7 @@ function setPublicFolderHeaders(res) {
 }
 
 function sendPublicFolderPageError(res, status, message) {
+  message = visitorErrorMessage(message, "Impossible d'afficher ce partage pour le moment. Réessaie plus tard.");
   setPublicFolderHeaders(res);
   res.status(status).type("html").send(assets.rewriteHtml(renderPublicFolderError(message)));
 }
@@ -5754,7 +5953,10 @@ app.use((err, req, res, next) => {
   if (Number.isFinite(err?.statusCode) && err.statusCode >= 400 && err.statusCode < 600) {
     if (err.statusCode === 503) res.setHeader("Connection", "close");
     return res.status(err.statusCode).json({
-      error: err.userMessage || err.message || "Le traitement a échoué.",
+      error: visitorErrorMessage(
+        err.userMessage || err.message,
+        "Le traitement a échoué pour le moment. Réessaie plus tard."
+      ),
     });
   }
   console.error(err);

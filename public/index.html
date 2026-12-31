@@ -3,9 +3,9 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>TK-CDN — Vidéo cachée dans des PNG sur le CDN TikTok</title>
+    <title>TK-CDN — Tes vidéos, hébergées simplement</title>
     <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect width='24' height='24' rx='6' fill='%238b7cff'/%3E%3Cpath d='M9 6.5v11l8.5-5.5z' fill='white'/%3E%3C/svg%3E" />
-    <meta name="description" content="Convertit une vidéo en HLS chiffré, la cache dans des PNG et la sert via le CDN de TikTok." />
+    <meta name="description" content="Convertit une vidéo pour une lecture en ligne fluide, avec stockage en ligne et liens de partage." />
     <link rel="preload" href="/fonts/inter-latin.woff2" as="font" type="font/woff2" crossorigin />
     <link rel="preload" href="/fonts/sora-latin.woff2" as="font" type="font/woff2" crossorigin />
     <link rel="stylesheet" href="/style.css" />
@@ -133,17 +133,17 @@
       <!-- Onglet Convertir -->
       <section class="panel" id="panel-convert" role="tabpanel" aria-labelledby="tab-convert">
         <div class="hero">
-          <p class="eyebrow">HLS <span>·</span> AES-128 <span>·</span> PNG</p>
-          <h1>Tes vidéos, hébergées par le CDN de <em>TikTok</em>.</h1>
+          <p class="eyebrow">Vidéo <span>·</span> Hébergement <span>·</span> Lecture</p>
+          <h1>Tes vidéos, hébergées <em>simplement</em>.</h1>
           <p class="lead">
-            Dépose une vidéo. Elle est convertie en streaming chiffré, cachée dans des images PNG,
-            puis servie par le CDN de TikTok.
+            Dépose une vidéo. Elle est convertie pour une lecture fluide, stockée en ligne et
+            partagée par un simple lien.
           </p>
         </div>
 
         <div id="configWarning" class="callout warning" hidden>
-          TikTok n'est pas configuré. Ajoutez <code>TIKTOK_ORG_ID</code> et <code>TIKTOK_COOKIE</code>
-          dans le fichier <code>.env</code> ou dans les variables d'environnement, puis relancez le serveur.
+          Le service d'hébergement n'est pas encore configuré. Contacte l'administrateur du serveur
+          ou réessaie plus tard.
         </div>
 
         <form id="uploadForm" class="card">
@@ -158,7 +158,7 @@
 
           <div class="remote-upload">
             <label class="field">
-              <span class="field-label">Ou un lien vers une vidéo (MP4, M3U8, …)</span>
+              <span class="field-label">Ou un lien vers une vidéo (MP4, …)</span>
               <span class="field-input remote-input">
                 <input
                   id="mediaUrlInput"
@@ -200,7 +200,7 @@
 
           <div class="form-row">
             <label class="field">
-              <span class="field-label">Durée des segments</span>
+              <span class="field-label">Durée des parties</span>
               <span class="field-input">
                 <input type="number" name="seg" id="segInput" value="6" min="2" max="10" step="1" required />
                 <span class="field-unit">secondes</span>
@@ -219,7 +219,7 @@
             <ol id="queueList" class="upload-queue-list"></ol>
             <p class="upload-queue-hint">Les vidéos partent l'une après l'autre automatiquement. Garde cet onglet ouvert pendant l'envoi : chaque vidéo continue ensuite côté serveur et worker.</p>
           </div>
-          <p class="hint">Chaque segment devient une image PNG envoyée dans ta bibliothèque TikTok Business. Pour un lien, le serveur le télécharge d'abord : ajoute un Referer et un Origin si le site source les demande.</p>
+          <p class="hint">Chaque vidéo est convertie puis stockée en ligne. Pour un lien, le serveur le télécharge d'abord : ajoute un Referer et un Origin si le site source les demande.</p>
           <p id="uploadError" class="callout error" hidden></p>
         </form>
 
@@ -231,22 +231,22 @@
             <li data-step="converting">
               <span class="step-index">1</span>
               <div class="step-text">
-                <p class="step-title">Conversion HLS chiffrée</p>
-                <p class="step-desc">FFmpeg encode en H.264 + AAC et chiffre chaque segment en AES-128.</p>
+                <p class="step-title">Conversion de la vidéo</p>
+                <p class="step-desc">La vidéo est convertie dans un format léger et protégé pour une lecture fluide.</p>
               </div>
             </li>
             <li data-step="uploading">
               <span class="step-index">2</span>
               <div class="step-text">
-                <p class="step-title">Camouflage et envoi</p>
-                <p class="step-desc">Chaque segment est caché dans les pixels d'un PNG puis envoyé à TikTok.</p>
+                <p class="step-title">Stockage et envoi</p>
+                <p class="step-desc">Les fichiers convertis sont envoyés vers l'espace de stockage en ligne.</p>
               </div>
             </li>
             <li data-step="done">
               <span class="step-index">3</span>
               <div class="step-text">
                 <p class="step-title">Prêt à lire</p>
-                <p class="step-desc">La playlist pointe vers les images hébergées sur le CDN.</p>
+                <p class="step-desc">La vidéo est prête à être lue par son lien de partage.</p>
               </div>
             </li>
           </ol>
@@ -272,7 +272,7 @@
           <div class="card-head">
             <div>
               <h2>Lecture prête</h2>
-              <p class="muted">Ta vidéo est servie depuis le CDN de TikTok.</p>
+              <p class="muted">Ta vidéo est prête à être lue.</p>
             </div>
             <a id="playerLink" class="btn secondary" href="#" target="_blank" rel="noopener">
               <span>Ouvrir dans un onglet</span>
@@ -455,32 +455,31 @@
           <p class="eyebrow">Contenus envoyés</p>
           <h1>Vidéos envoyées, <em>gérables</em>.</h1>
           <p class="lead">
-            Retrouve les vidéos converties et envoyées sur TikTok. Télécharge une archive de
-            sauvegarde pour les relire sur un autre serveur, ou supprime un ou plusieurs contenus :
-            leurs segments TikTok, leurs fichiers de travail et leur suivi sont effacés ensemble.
+            Retrouve les vidéos converties et envoyées. Télécharge une archive de sauvegarde pour
+            les relire sur un autre serveur, ou supprime un ou plusieurs contenus : leurs fichiers
+            stockés en ligne, leurs fichiers de travail et leur suivi sont effacés ensemble.
           </p>
         </div>
 
         <div class="archive-box">
           <div class="callout warning">
             <strong>Sauvegarde indispensable.</strong> Télécharge l'archive d'un contenu (ou envoie-la
-            sur Dropbox) : c'est le seul moyen de récupérer la vidéo (playlist
-            <code>master.m3u8</code>, clé <code>enc.key</code>, <code>job.json</code> et liste des
-            segments avec leurs liens TikTok) si le disque ou le serveur est perdu. Les liens
-            d'images TikTok signés expirent après environ 24 h ; à l'import sur un autre serveur, les
-            images sont retrouvées par leur <code>file_id</code> dans la bibliothèque TikTok du
-            compte. Garde l'archive en sécurité : elle contient la clé de déchiffrement.
+            vers la sauvegarde en ligne) : c'est le seul moyen de récupérer la vidéo (lecture, clé
+            et fiche du contenu) si le disque ou le serveur est perdu. Les liens signés expirent
+            après environ 24 h ; à l'import sur un autre serveur, les médias sont retrouvés dans
+            ton espace de stockage. Garde l'archive en sécurité : elle contient les données
+            nécessaires pour relire la vidéo.
           </div>
           <button type="button" id="contentImport" class="btn secondary">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 16V5m0 0 4 4m-4-4L8 9M5 19h14" /></svg>
             <span>Importer une archive</span>
           </button>
           <input type="file" id="contentImportInput" accept=".zip,application/zip,application/x-zip-compressed" hidden />
-          <button type="button" id="contentDropboxRecover" class="btn secondary" disabled title="Dropbox non configuré sur le serveur.">
+          <button type="button" id="contentOnlineRecover" class="btn secondary" disabled title="Sauvegarde en ligne non configurée sur le serveur.">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 17a4.5 4.5 0 0 1-.9-8.9 6 6 0 0 1 11.6 1.4A3.8 3.8 0 0 1 17 17H7Zm5-5v7m0 0-2.5-2.5M12 19l2.5-2.5" /></svg>
-            <span>Récupérer depuis Dropbox</span>
+            <span>Récupérer depuis la sauvegarde en ligne</span>
           </button>
-          <p id="dropboxStatus" class="archive-dropbox-status" hidden></p>
+          <p id="dropboxStatus" class="archive-backup-status" hidden></p>
         </div>
 
         <div id="contentToolbar" class="lib-toolbar" hidden>
@@ -519,63 +518,61 @@
       <!-- Onglet Workers (administrateur uniquement) -->
       <section class="panel" id="panel-workers" role="tabpanel" aria-labelledby="tab-workers" hidden>
         <div class="hero compact">
-          <p class="eyebrow">Workers FFmpeg <span>·</span> File distribuée</p>
+          <p class="eyebrow">Traitement distribué <span>·</span> File d'attente</p>
           <h1>Délègue les conversions à des <em>workers</em>.</h1>
           <p class="lead">
-            Le serveur garde les comptes, les médias, l'état et Dropbox. Les workers exécutent
-            FFmpeg et envoient les segments à TikTok, en parallèle, pour réduire la file d'attente.
+            Le serveur garde les comptes, les médias, l'état et la sauvegarde en ligne. Les workers
+            traitent les vidéos en parallèle pour réduire la file d'attente.
           </p>
         </div>
 
         <div id="workersSummary" class="workers-summary"></div>
 
-        <section class="card workers-dropbox" aria-labelledby="workersDropboxTitle">
+        <section class="card workers-backup" aria-labelledby="workersOnlineTitle">
           <div class="card-head">
             <div>
-              <h2 id="workersDropboxTitle">Sauvegarde Dropbox</h2>
+              <h2 id="workersOnlineTitle">Sauvegarde en ligne</h2>
               <p class="muted">
-                <strong>Tout envoyer</strong> sauvegarde maintenant sur Dropbox tout l'état du
-                Dashboard (<code>tkcdn-state.zip</code>) : comptes, dossiers et médias,
-                couvertures, fiches des contenus et configuration des workers (empreintes des
-                jetons uniquement). Les archives vidéo restent gérées par contenu dans
-                <strong>Contenus</strong> ou par l'envoi automatique.
+                <strong>Tout envoyer</strong> sauvegarde maintenant en ligne tout l'état du
+                Dashboard : comptes, dossiers et médias, couvertures, fiches des contenus et
+                configuration des workers (empreintes des jetons uniquement). Les archives vidéo
+                restent gérées par contenu dans <strong>Contenus</strong> ou par l'envoi automatique.
               </p>
               <p class="muted">
-                <strong>Tout récupérer</strong> restaure depuis Dropbox cet état complet (comptes,
-                dossiers et médias, couvertures, fiches, configuration des workers) ainsi que les
-                archives vidéo absentes localement. Les comptes, médias et workers locaux sont
-                remplacés par la sauvegarde.
+                <strong>Tout récupérer</strong> restaure depuis la sauvegarde en ligne cet état
+                complet (comptes, dossiers et médias, couvertures, fiches, configuration des
+                workers) ainsi que les archives vidéo absentes localement. Les comptes, médias et
+                workers locaux sont remplacés par la sauvegarde.
               </p>
             </div>
-            <div class="workers-dropbox-actions">
-              <button type="button" id="workersDropboxBackup" class="btn secondary btn-sm" title="Sauvegarder tout l'état du Dashboard sur Dropbox maintenant">Tout envoyer</button>
-              <button type="button" id="workersDropboxRestore" class="btn secondary btn-sm" title="Restaurer tout l'état depuis Dropbox (confirmation demandée)">Tout récupérer</button>
+            <div class="workers-backup-actions">
+              <button type="button" id="workersOnlineBackup" class="btn secondary btn-sm" title="Sauvegarder tout l'état du Dashboard en ligne maintenant">Tout envoyer</button>
+              <button type="button" id="workersOnlineRestore" class="btn secondary btn-sm" title="Restaurer tout l'état depuis la sauvegarde en ligne (confirmation demandée)">Tout récupérer</button>
             </div>
           </div>
-          <p id="workersDropboxMessage" class="callout" hidden></p>
+          <p id="workersOnlineMessage" class="callout" hidden></p>
           <p class="hint">
-            Réservé à l'administrateur. Sans configuration Dropbox, un message explique quelles
-            variables ajouter.
+            Réservé à l'administrateur. Si la sauvegarde en ligne n'est pas configurée, un message
+            indique quoi faire.
           </p>
         </section>
 
-        <section class="card workers-dropbox" aria-labelledby="workersTelegramTitle">
+        <section class="card workers-backup" aria-labelledby="workersTelegramTitle">
           <div class="card-head">
             <div>
-              <h2 id="workersTelegramTitle">Notifications Telegram</h2>
+              <h2 id="workersTelegramTitle">Notifications</h2>
               <p class="muted">
-                Le serveur envoie un message Telegram quand une vidéo est prête, quand un
-                traitement échoue, quand le cookie TikTok expire ou quand un worker disparaît.
-                Ajoute <code>TELEGRAM_BOT_TOKEN</code> et <code>TELEGRAM_CHAT_ID</code> dans les
-                variables d'environnement pour les activer.
+                Le serveur envoie une notification quand une vidéo est prête, quand un traitement
+                échoue, quand la connexion au stockage expire ou quand un worker disparaît. Les
+                notifications se configurent dans les variables d'environnement du serveur.
               </p>
             </div>
-            <div class="workers-dropbox-actions">
+            <div class="workers-backup-actions">
               <button type="button" id="workersTelegramTest" class="btn secondary btn-sm" title="Envoyer un message de test sur Telegram">Envoyer un test</button>
             </div>
           </div>
           <p id="workersTelegramMessage" class="callout" hidden></p>
-          <p class="hint">Réservé à l'administrateur. Sans configuration Telegram, un message explique quelles variables ajouter.</p>
+          <p class="hint">Réservé à l'administrateur. Si les notifications ne sont pas configurées, un message indique quoi faire.</p>
         </section>
 
         <section class="card workers-create">
@@ -584,7 +581,7 @@
               <h2>Ajouter un worker</h2>
               <p class="muted">
                 Génère un jeton pour un autre serveur ou une machine. Le worker reçoit la
-                configuration TikTok du serveur et n'a pas besoin de Dropbox.
+                configuration du serveur et n'a pas besoin de sauvegarde en ligne.
               </p>
             </div>
           </div>
@@ -608,8 +605,7 @@
           </form>
           <p id="workerMessage" class="callout error" hidden></p>
           <p class="hint">
-            Le jeton n'est affiché qu'une seule fois. Pour un worker défini par variable
-            d'environnement, utilise <code>WORKER_TOKEN</code> sur le serveur.
+            Le jeton n'est affiché qu'une seule fois. Garde-le en sécurité.
           </p>
         </section>
 
@@ -638,19 +634,18 @@
       <!-- Onglet Stockage (administrateur uniquement) -->
       <section class="panel" id="panel-storage" role="tabpanel" aria-labelledby="tab-storage" hidden>
         <div class="hero compact">
-          <p class="eyebrow">Stockage <span>·</span> Disque du Dashboard</p>
+          <p class="eyebrow">Stockage <span>·</span> Espace du Dashboard</p>
           <h1>Libère de la place, <em>sans rien casser</em>.</h1>
           <p class="lead">
-            Ce serveur Wispbyte ne dispose que de <strong>1 Go de disque</strong> et
+            Ce serveur ne dispose que de <strong>1 Go de disque</strong> et
             <strong>512 Mo de RAM</strong>. Cet onglet montre ce qui occupe la place, à quoi chaque
             élément sert et ce qui peut être supprimé sans risque.
           </p>
         </div>
 
         <div class="callout warning storage-limits">
-          <strong>Limites Wispbyte :</strong> 1 Go de disque, 512 Mo de RAM. Les médias prêts, les
-          conversions en cours, les clés (<code>enc.key</code>, jetons, <code>workers.json</code>,
-          <code>media.json</code>) et les fichiers de suivi ne sont jamais supprimés.
+          <strong>Limites du serveur :</strong> 1 Go de disque, 512 Mo de RAM. Les médias prêts, les
+          conversions en cours, les clés, jetons et fichiers de suivi ne sont jamais supprimés.
         </div>
 
         <div id="storageSummary" class="storage-summary"></div>
@@ -658,14 +653,14 @@
         <section class="card legacy-cleanup-card" id="archiveCleanupCard" aria-labelledby="archiveCleanupTitle">
           <div class="card-head">
             <div>
-              <h2 id="archiveCleanupTitle">Nettoyer les archives restantes et Dropbox</h2>
+              <h2 id="archiveCleanupTitle">Nettoyer les archives restantes et la sauvegarde en ligne</h2>
               <p class="muted">
-                Supprime les médias encore marqués « Archive » (archives TikTok ou contenus sans
-                lecture locale complète), leurs images TikTok, leurs fiches Médias, leurs liens
-                publics et leurs fichiers locaux. Purge aussi dans Dropbox (<code>/tk-cdn</code>)
-                les archives des anciens médias absents du tableau de bord, puis reconstruit
-                <code>tkcdn-state.zip</code>. Les médias encore dans le tableau de bord, les contenus
-                ad-site, les conversions en cours et la sauvegarde d'état sont conservés.
+                Supprime les médias encore marqués « Archive » (contenus sans lecture locale
+                complète), leurs fichiers stockés en ligne, leurs fiches Médias, leurs liens publics
+                et leurs fichiers locaux. Purge aussi dans la sauvegarde en ligne les archives des
+                anciens médias absents du tableau de bord. Les médias encore dans le tableau de
+                bord, les contenus actifs, les conversions en cours et la sauvegarde d'état sont
+                conservés.
               </p>
             </div>
             <button type="button" id="archiveCleanupRefresh" class="btn ghost btn-sm" title="Relire les compteurs locaux">Actualiser l'inventaire</button>
@@ -673,7 +668,7 @@
           <div id="archiveCleanupSummary" class="legacy-cleanup-summary"></div>
           <p id="archiveCleanupMessage" class="callout" hidden></p>
           <div class="legacy-cleanup-actions">
-            <button type="button" id="archiveCleanupBtn" class="btn danger btn-sm" disabled>Nettoyer les archives et Dropbox</button>
+            <button type="button" id="archiveCleanupBtn" class="btn danger btn-sm" disabled>Nettoyer les archives et la sauvegarde en ligne</button>
           </div>
           <div id="archiveCleanupProgress" class="legacy-cleanup-progress" hidden>
             <div class="legacy-cleanup-bar" aria-hidden="true"><span id="archiveCleanupBar"></span></div>
@@ -690,12 +685,10 @@
         <section class="card legacy-cleanup-card" id="legacyCleanupCard" aria-labelledby="legacyCleanupTitle">
           <div class="card-head">
             <div>
-              <h2 id="legacyCleanupTitle">Nettoyage des anciens médias (bascule ad-site)</h2>
+              <h2 id="legacyCleanupTitle">Nettoyage des anciens médias</h2>
               <p class="muted">
-                Supprime les anciens contenus tk-cdn qui utilisent la bibliothèque TikTok classique,
-                leurs images TikTok Business et leurs images correspondantes dans la Creative Library
-                TikTok Ads (session Ads Manager). Les contenus déjà en bundles ad-site et leurs
-                images ne sont jamais touchés.
+                Supprime les anciens contenus tk-cdn et leurs fichiers stockés en ligne. Les
+                contenus récents ne sont jamais touchés.
               </p>
             </div>
             <button type="button" id="legacyCleanupRefresh" class="btn ghost btn-sm" title="Relire les compteurs locaux">Actualiser l'inventaire</button>
@@ -703,8 +696,8 @@
           <div id="legacyCleanupSummary" class="legacy-cleanup-summary"></div>
           <p id="legacyCleanupMessage" class="callout" hidden></p>
           <div class="legacy-cleanup-actions">
-            <button type="button" id="legacyCleanupFullBtn" class="btn danger btn-sm" disabled>Tout nettoyer pour basculer ad-site</button>
-            <button type="button" id="legacyCleanupLibraryBtn" class="btn secondary btn-sm" disabled>Vider seulement la Creative Library</button>
+            <button type="button" id="legacyCleanupFullBtn" class="btn danger btn-sm" disabled>Tout nettoyer</button>
+            <button type="button" id="legacyCleanupLibraryBtn" class="btn secondary btn-sm" disabled>Vider seulement l'ancien stockage</button>
           </div>
           <div id="legacyCleanupProgress" class="legacy-cleanup-progress" hidden>
             <div class="legacy-cleanup-bar" aria-hidden="true"><span id="legacyCleanupBar"></span></div>
@@ -740,8 +733,8 @@
           <p class="eyebrow">Journaux <span>·</span> Derniers messages du serveur</p>
           <h1>Les derniers messages, <em>sans quitter le Dashboard</em>.</h1>
           <p class="lead">
-            Les 800 dernières lignes du serveur (info, avertissement, erreur), dont le battement
-            de cœur des liens TikTok. Les cookies, jetons et mots de passe sont masqués.
+            Les 800 dernières lignes du serveur (info, avertissement, erreur). Les cookies, jetons
+            et mots de passe sont masqués.
             Rafraîchissement automatique toutes les 5 secondes quand cet onglet est ouvert.
           </p>
         </div>
@@ -749,13 +742,12 @@
         <div class="sweep-card card" id="sweepCard">
           <div class="sweep-head">
             <div>
-              <h2>Scan complet du catalogue TikTok</h2>
+              <h2>Scan complet du catalogue</h2>
               <p class="muted">
-                Parcourt toute la bibliothèque TikTok pour retrouver les URLs signées des
-                segments en attente, par passages de 6 pages avec une pause entre chaque.
-                Aucun scan au démarrage : il ne démarre que sur ce bouton ou en cas de
-                besoin d'URLs manquantes. Le scan continue même si tu recharges la page ou
-                quittes le Dashboard.
+                Parcourt tout le catalogue pour retrouver les liens signés des fichiers en attente,
+                par passages de 6 pages avec une pause entre chaque. Aucun scan au démarrage : il
+                ne démarre que sur ce bouton ou en cas de besoin de liens manquants. Le scan
+                continue même si tu recharges la page ou quittes le Dashboard.
               </p>
             </div>
             <div class="sweep-actions">
@@ -764,7 +756,7 @@
                 type="button"
                 id="sweepStartBtn"
                 class="btn primary btn-sm"
-                title="Reprendre le scan complet du catalogue TikTok au curseur enregistré"
+                title="Reprendre le scan complet du catalogue au curseur enregistré"
               >
                 Scan manuel
               </button>
@@ -797,7 +789,7 @@
               <dd id="sweepCursor">—</dd>
             </div>
             <div>
-              <dt>Segments restants</dt>
+              <dt>Fichiers restants</dt>
               <dd id="sweepRemaining">—</dd>
             </div>
             <div>
@@ -841,7 +833,7 @@
       </section>
     </main>
 
-    <footer class="foot">Démo éducative · les images sont stockées sur ton compte TikTok Business.</footer>
+    <footer class="foot">Démo éducative · tes médias sont stockés en ligne.</footer>
 
     <dialog id="contentDialog" class="dialog" aria-labelledby="contentConfirmTitle">
       <div class="dialog-body">
@@ -852,8 +844,8 @@
         <p id="contentConfirmText" class="muted"></p>
         <ul id="contentConfirmList" class="confirm-list"></ul>
         <p class="dialog-warn">
-          Cette action est définitive : les segments TikTok associés et les fichiers locaux seront
-          supprimés. Les autres contenus et les images isolées ne sont pas touchés.
+          Cette action est définitive : les fichiers stockés en ligne associés et les fichiers
+          locaux seront supprimés. Les autres contenus et les éléments isolés ne sont pas touchés.
         </p>
         <div class="dialog-actions">
           <button type="button" class="btn ghost" id="contentConfirmCancel">Annuler</button>
@@ -946,7 +938,7 @@
         <h2 id="mediaDeleteItemTitle">Supprimer ce média ?</h2>
         <p class="muted" id="mediaDeleteItemText"></p>
         <p class="dialog-warn">
-          Cette action est définitive : les segments TikTok associés et les fichiers locaux seront supprimés.
+          Cette action est définitive : les fichiers stockés en ligne associés et les fichiers locaux seront supprimés.
         </p>
         <p id="mediaDeleteItemError" class="callout error" hidden></p>
         <div class="dialog-actions">
@@ -975,23 +967,23 @@
       </div>
     </dialog>
 
-    <dialog id="workerDropboxRestoreDialog" class="dialog" aria-labelledby="workerDropboxRestoreTitle">
+    <dialog id="workerOnlineRestoreDialog" class="dialog" aria-labelledby="workerOnlineRestoreTitle">
       <div class="dialog-body">
         <div class="dialog-icon" aria-hidden="true">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 17a4.5 4.5 0 0 1-.9-8.9 6 6 0 0 1 11.6 1.4A3.8 3.8 0 0 1 17 17H7Zm5-5v7m0 0-2.5-2.5M12 19l2.5-2.5" /></svg>
         </div>
-        <h2 id="workerDropboxRestoreTitle">Tout récupérer depuis Dropbox ?</h2>
-        <p class="muted" id="workerDropboxRestoreText">
+        <h2 id="workerOnlineRestoreTitle">Tout récupérer depuis la sauvegarde en ligne ?</h2>
+        <p class="muted" id="workerOnlineRestoreText">
           Les comptes, dossiers et médias locaux, ainsi que la configuration des workers, sont
-          remplacés par la sauvegarde Dropbox <code>tkcdn-state.zip</code>. Les couvertures, les
+          remplacés par la sauvegarde en ligne. Les couvertures, les
           fiches des contenus et les archives vidéo absentes localement sont aussi récupérées.
         </p>
         <p class="dialog-warn">
-          Les modifications locales non encore sauvegardées sur Dropbox seront perdues.
+          Les modifications locales non encore sauvegardées en ligne seront perdues.
         </p>
         <div class="dialog-actions">
-          <button type="button" class="btn ghost" id="workerDropboxRestoreCancel">Annuler</button>
-          <button type="button" class="btn primary" id="workerDropboxRestoreOk">Récupérer tout</button>
+          <button type="button" class="btn ghost" id="workerOnlineRestoreCancel">Annuler</button>
+          <button type="button" class="btn primary" id="workerOnlineRestoreOk">Récupérer tout</button>
         </div>
       </div>
     </dialog>
@@ -1030,8 +1022,8 @@
           </label>
           <p class="muted media-folder-share-hint">
             Toute personne avec ce lien voit les vidéos prêtes de ce dossier et de ses sous-dossiers,
-            sans compte. La lecture utilise un jeton temporaire lié à l'adresse IP (4 h) ; les segments
-            sont lus directement sur le CDN TikTok. Le reste du site reste privé.
+            sans compte. La lecture utilise un jeton temporaire lié à l'adresse IP (4 h) ; les fichiers
+            sont lus directement depuis le stockage en ligne. Le reste du site reste privé.
           </p>
         </div>
         <p id="mediaFolderShareError" class="callout error" hidden></p>
@@ -1049,10 +1041,10 @@
         <div class="dialog-icon rename-icon" aria-hidden="true">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2.5" /><circle cx="8.5" cy="9.5" r="1.5" /><path d="m21 15-5-5-9 9" /></svg>
         </div>
-        <h2 id="mediaCoverTitle">Image de couverture depuis TikTok</h2>
+        <h2 id="mediaCoverTitle">Image de couverture</h2>
         <p class="muted">
-          Choisis une image TikTok de ce contenu. Une image fixe (640 px max) en sera extraite et
-          rangée dans le dossier du média.
+          Choisis une image de ce contenu. Une image fixe (640 px max) en sera extraite et rangée
+          dans le dossier du média.
         </p>
         <div id="mediaCoverList" class="media-cover-list"></div>
         <p id="mediaCoverDialogError" class="callout error" hidden></p>
@@ -1071,8 +1063,8 @@
         <p class="muted" id="storageCleanupText"></p>
         <ul id="storageCleanupList" class="confirm-list"></ul>
         <p class="dialog-warn">
-          Les médias prêts, les conversions en cours, les clés (enc.key, jetons, workers.json,
-          media.json) et les fichiers de suivi ne seront pas touchés. La suppression est définitive.
+          Les médias prêts, les conversions en cours, les clés, jetons et fichiers de suivi ne
+          seront pas touchés. La suppression est définitive.
         </p>
         <p id="storageCleanupError" class="callout error" hidden></p>
         <div class="dialog-actions">
@@ -1087,12 +1079,12 @@
         <div class="dialog-icon" aria-hidden="true">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 9v4m0 4h.01M10.3 3.9 2.5 17.4A1.8 1.8 0 0 0 4.1 20h15.8a1.8 1.8 0 0 0 1.6-2.6L13.7 3.9a2 2 0 0 0-3.4 0Z" /></svg>
         </div>
-        <h2 id="archiveCleanupDialogTitle">Supprimer les archives restantes et purger Dropbox ?</h2>
+        <h2 id="archiveCleanupDialogTitle">Supprimer les archives restantes et purger la sauvegarde en ligne ?</h2>
         <p class="muted" id="archiveCleanupDialogText">
           Vérifie ce qui sera supprimé. Les archives des médias encore dans le tableau de bord,
-          les contenus ad-site, les conversions en cours et <code>tkcdn-state.zip</code> restent intacts.
+          les contenus actifs, les conversions en cours et la sauvegarde d'état restent intacts.
         </p>
-        <p id="archiveCleanupDialogLoading" class="muted legacy-cleanup-loading">Lecture de l'inventaire local, TikTok et Dropbox…</p>
+        <p id="archiveCleanupDialogLoading" class="muted legacy-cleanup-loading">Lecture de l'inventaire local et de la sauvegarde en ligne…</p>
         <ul id="archiveCleanupDialogList" class="confirm-list"></ul>
         <p class="dialog-warn" id="archiveCleanupDialogWarn">
           Action définitive : les archives supprimées ne pourront plus être lues ni restaurées.
@@ -1119,7 +1111,7 @@
         </div>
         <h2 id="legacyCleanupDialogTitle">Nettoyer les anciens médias ?</h2>
         <p class="muted" id="legacyCleanupDialogText"></p>
-        <p id="legacyCleanupDialogLoading" class="muted legacy-cleanup-loading">Lecture de l'inventaire et de la Creative Library TikTok Ads…</p>
+        <p id="legacyCleanupDialogLoading" class="muted legacy-cleanup-loading">Lecture de l'inventaire…</p>
         <ul id="legacyCleanupDialogList" class="confirm-list"></ul>
         <p class="dialog-warn" id="legacyCleanupDialogWarn">
           Cette action est définitive et ne peut pas être annulée.

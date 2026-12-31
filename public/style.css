@@ -1250,7 +1250,7 @@ input[type="checkbox"] {
   flex: 0 0 auto;
 }
 
-.archive-dropbox-status {
+.archive-backup-status {
   flex: 1 1 100%;
   margin: 0;
   padding: 0.65rem 0.85rem;
@@ -1262,21 +1262,21 @@ input[type="checkbox"] {
   line-height: 1.5;
 }
 
-.archive-dropbox-status strong {
+.archive-backup-status strong {
   color: var(--text);
 }
 
-.archive-dropbox-status code {
+.archive-backup-status code {
   font-family: var(--mono);
   font-size: 0.85em;
 }
 
-.archive-dropbox-status.is-ok {
+.archive-backup-status.is-ok {
   border-color: rgba(61, 219, 180, 0.3);
   background: rgba(61, 219, 180, 0.06);
 }
 
-.archive-dropbox-status.is-warning {
+.archive-backup-status.is-warning {
   border-color: rgba(255, 196, 107, 0.28);
   background: rgba(255, 196, 107, 0.05);
 }
@@ -4228,26 +4228,26 @@ body.login-page {
   gap: 0.4rem;
 }
 
-.workers-dropbox {
+.workers-backup {
   margin-bottom: 1.4rem;
 }
 
-.workers-dropbox .card-head {
+.workers-backup .card-head {
   margin-bottom: 0;
 }
 
-.workers-dropbox-actions {
+.workers-backup-actions {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
   gap: 0.5rem;
 }
 
-#workersDropboxMessage {
+#workersOnlineMessage {
   margin: 0.9rem 0 0;
 }
 
-.workers-dropbox .hint {
+.workers-backup .hint {
   margin-top: 0.65rem;
 }
 
@@ -4464,7 +4464,7 @@ body.login-page {
 
   .worker-form .btn,
   .worker-actions .btn,
-  .workers-dropbox-actions .btn {
+  .workers-backup-actions .btn {
     width: 100%;
     justify-content: center;
   }
@@ -5936,7 +5936,7 @@ body.is-waiting.player-page video {
   }
 }
 
-/* Nettoyage des anciens médias (bascule ad-site) */
+/* Nettoyage des anciens médias */
 
 .legacy-cleanup-card {
   padding: 1.1rem 1.15rem;
@@ -6327,7 +6327,7 @@ body.is-waiting.player-page video {
   }
 }
 
-/* ---------- Scan complet du catalogue TikTok (onglet Journaux) ---------- */
+/* ---------- Inventaire complet des médias (onglet Journaux) ---------- */
 
 .sweep-card {
   margin-bottom: 1rem;

@@ -1,5 +1,5 @@
 // Onglet Status : suivi en direct des conversions (sondage court de /api/status).
-// Fusionne les conversions du serveur (en cours, récentes, archives TikTok) et
+// Fusionne les conversions du serveur (en cours, récentes, archives) et
 // l'envoi de fichier en cours dans ce navigateur (progression réelle de l'upload).
 (() => {
   const $ = (id) => document.getElementById(id);
@@ -180,7 +180,7 @@
   // ---------- Rendu des cartes ----------
 
   function statusTag(item) {
-    if (item.origin === "library") return '<span class="status-tag warn">Archive TikTok</span>';
+    if (item.origin === "library") return '<span class="status-tag warn">Archive</span>';
     if (item.status === "done") return '<span class="status-tag ok">Terminé</span>';
     if (item.status === "error") return '<span class="status-tag err">Échec</span>';
     if (item.status === "queued" || item.stage === "queued") {
@@ -209,7 +209,7 @@
           : "—";
         return [
           ["Position dans la file", place],
-          ["Segments", segTotal ? `${segDone ?? 0} / ${segTotal}` : "—"],
+          ["Parties", segTotal ? `${segDone ?? 0} / ${segTotal}` : "—"],
           ["Écoulé", formatDuration(item.elapsedSeconds) || "—"],
           ["Restant", "—"],
         ];
@@ -233,7 +233,7 @@
         metrics.push(
           ["Vitesse", formatSpeed(item.speed)],
           [
-            "Segments générés",
+            "Parties générées",
             segTotal ? `${segDone ?? 0} / ${segTotal}` : `${segDone ?? 0}`,
           ],
           ["Écoulé", formatDuration(item.elapsedSeconds) || "—"],
@@ -257,14 +257,14 @@
         const total = item.segmentsTotal || 0;
         const done = item.segmentsUploaded || 0;
         return [
-          ["Segments envoyés", total ? `${done} / ${total}` : `${done}`],
-          ["Segments restants", total ? `${Math.max(0, total - done)}` : "—"],
+          ["Parties envoyées", total ? `${done} / ${total}` : `${done}`],
+          ["Parties restantes", total ? `${Math.max(0, total - done)}` : "—"],
           ["Écoulé", formatDuration(item.elapsedSeconds) || "—"],
           ["Restant", formatEta(item.etaSeconds)],
         ];
       }
       return [
-        ["Segments envoyés", item.segmentsTotal ? `${item.segmentsTotal} / ${item.segmentsTotal}` : "—"],
+        ["Parties envoyées", item.segmentsTotal ? `${item.segmentsTotal} / ${item.segmentsTotal}` : "—"],
         ["Écoulé", formatDuration(item.elapsedSeconds) || "—"],
         ["Restant", formatEta(item.etaSeconds)],
       ];
@@ -273,21 +273,21 @@
     if (item.status === "error") {
       return [
         ["Durée vidéo", item.duration ? formatDuration(item.duration) : "—"],
-        ["Segments envoyés", item.segmentsTotal ? `${item.segmentsUploaded ?? 0} / ${item.segmentsTotal}` : "—"],
+        ["Parties envoyées", item.segmentsTotal ? `${item.segmentsUploaded ?? 0} / ${item.segmentsTotal}` : "—"],
         ["Écoulé", formatDuration(item.elapsedSeconds) || "—"],
       ];
     }
 
     if (item.origin === "library") {
       return [
-        ["Segments", item.segmentsTotal ? `${item.segmentsTotal}` : "—"],
+        ["Parties", item.segmentsTotal ? `${item.segmentsTotal}` : "—"],
         ["Date", formatDate(item.createdAt)],
       ];
     }
 
     const doneMetrics = [
       ["Durée vidéo", item.duration ? formatDuration(item.duration) : "—"],
-      ["Segments", item.segmentsTotal ? `${item.segmentsTotal}` : "—"],
+      ["Parties", item.segmentsTotal ? `${item.segmentsTotal}` : "—"],
       ["Temps total", formatDuration(item.elapsedSeconds) || "—"],
       ["Taille", formatSize(item.size)],
     ];

@@ -1,6 +1,6 @@
-// Scan complet du catalogue TikTok (onglet Journaux, administrateur) :
+// Scan complet du catalogue (onglet Journaux, administrateur) :
 // bouton « Scan manuel » et affichage de l'état côté serveur (en cours,
-// pages lues, curseur, segments restants, pause éventuelle, dernière erreur
+// pages lues, curseur, fichiers restants, pause éventuelle, dernière erreur
 // et détail par média). Le scan tourne côté serveur : recharger la page ou
 // quitter le Dashboard ne l'interrompt pas.
 (() => {
@@ -87,9 +87,9 @@
         const named = Number(entry.namedImages) || 0;
         return `<li><strong>${escapeHtml(id)}</strong>${label} : ${plural(
           Number(entry.remaining) || 0,
-          "segment restant",
-          "segments restants"
-        )} sur ${Number(entry.total) || 0} · ${plural(named, "image nommée vue", "images nommées vues")}</li>`;
+          "fichier restant",
+          "fichiers restants"
+        )} sur ${Number(entry.total) || 0} · ${plural(named, "fichier nommé vu", "fichiers nommés vus")}</li>`;
       })
       .join("");
   }
@@ -123,7 +123,7 @@
     if (errorEl) {
       if (payload.paused) {
         errorEl.textContent = `Pause ${payload.pauseSeconds} s (${
-          payload.pauseReason || "limite TikTok 10009"
+          payload.pauseReason || "limite du service"
         })`;
       } else if (payload.lastError) {
         errorEl.textContent = String(payload.lastError);
@@ -169,7 +169,7 @@
       restart &&
       typeof window.confirm === "function" &&
       !window.confirm(
-        "Repartir de zéro ? Les curseurs seront effacés et le scan relira la bibliothèque depuis la page 1."
+        "Repartir de zéro ? Les curseurs seront effacés et le scan relira le catalogue depuis la page 1."
       )
     ) {
       return;

@@ -109,8 +109,8 @@
     messageEl.hidden = !text;
   }
 
-  // Appel JSON avec délai maximal : un serveur ou TikTok bloqué ne peut
-  // jamais laisser un bouton désactivé indéfiniment.
+  // Appel JSON avec délai maximal : un serveur bloqué ne peut jamais
+  // laisser un bouton désactivé indéfiniment.
   async function fetchJsonWithTimeout(url, options = {}, timeoutMs = 15_000) {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), Math.max(1000, Number(timeoutMs) || 15_000));
@@ -176,7 +176,7 @@
       </div>
       <div class="storage-disk-bar" aria-hidden="true"><span style="width:${usagePercent}%"></span></div>
       <p class="workers-note">
-        Limites Wispbyte : ${escapeHtml(formatBytes(limits.diskBytes || 0))} de disque et
+        Limites du serveur : ${escapeHtml(formatBytes(limits.diskBytes || 0))} de disque et
         ${escapeHtml(formatBytes(limits.ramBytes || 0))} de RAM. Les médias prêts, les conversions en
         cours et les clés ne sont jamais supprimés.
       </p>`;
@@ -368,7 +368,7 @@
     }
   }
 
-  // ---------- Nettoyage des anciens médias (bascule ad-site) ----------
+  // ---------- Nettoyage des anciens médias ----------
 
   const legacy = {
     inventory: null,
@@ -388,10 +388,10 @@
       {
         preparing: "Préparation",
         inventory: "Inventaire",
-        "listing-creative": "Lecture de la Creative Library TikTok Ads",
-        "creative-delete": "Suppression dans la Creative Library TikTok Ads",
-        "resolving-classic": "Recherche dans la bibliothèque TikTok classique",
-        "classic-delete": "Suppression dans la bibliothèque TikTok classique",
+        "listing-creative": "Lecture du stockage distant",
+        "creative-delete": "Suppression dans le stockage distant",
+        "resolving-classic": "Recherche dans l'ancien stockage",
+        "classic-delete": "Suppression dans l'ancien stockage",
         "local-delete": "Suppression des médias tk-cdn",
         done: "Terminé",
         error: "Erreur",
@@ -409,21 +409,21 @@
       const creative = inv.creativeLibrary || {};
       let creativeText = "à lister";
       if (!creative.pending) {
-        if (creative.available) creativeText = `${Number(creative.total) || 0} image${Number(creative.total) > 1 ? "s" : ""}`;
+        if (creative.available) creativeText = `${Number(creative.total) || 0} fichier${Number(creative.total) > 1 ? "s" : ""}`;
         else creativeText = creative.configured ? "indisponible" : "non configurée";
       }
       let html = `
         <div class="legacy-cleanup-stats">
           <div class="stat"><span class="stat-label">Anciens médias</span><span class="stat-value">${Number(counts.media) || 0}</span></div>
-          <div class="stat"><span class="stat-label">Segments anciens</span><span class="stat-value">${Number(counts.segments) || 0}</span></div>
-          <div class="stat"><span class="stat-label">Images anciennes</span><span class="stat-value">${Number(counts.images) || 0}</span></div>
-          <div class="stat"><span class="stat-label">Creative Library Ads</span><span class="stat-value">${escapeHtml(creativeText)}</span></div>
-          <div class="stat"><span class="stat-label">Protégés ad-site / en cours</span><span class="stat-value">${Number(counts.adsiteMedia) || 0} / ${Number(counts.activeMedia) || 0}</span></div>
+          <div class="stat"><span class="stat-label">Anciennes parties</span><span class="stat-value">${Number(counts.segments) || 0}</span></div>
+          <div class="stat"><span class="stat-label">Anciens fichiers</span><span class="stat-value">${Number(counts.images) || 0}</span></div>
+          <div class="stat"><span class="stat-label">Stockage distant</span><span class="stat-value">${escapeHtml(creativeText)}</span></div>
+          <div class="stat"><span class="stat-label">Protégés / en cours</span><span class="stat-value">${Number(counts.adsiteMedia) || 0} / ${Number(counts.activeMedia) || 0}</span></div>
         </div>`;
       if (creative.pending) {
-        html += `<p class="muted" style="margin:0.55rem 0 0;font-size:0.78rem;">La Creative Library TikTok Ads sera lue lentement (pagination) à l'ouverture de la confirmation.</p>`;
+        html += `<p class="muted" style="margin:0.55rem 0 0;font-size:0.78rem;">Le stockage distant sera lu lentement à l'ouverture de la confirmation.</p>`;
       } else if (creative.available) {
-        html += `<p class="muted" style="margin:0.55rem 0 0;font-size:0.78rem;">Images anciennes dans la Creative Library : <strong>${Number(creative.legacyMatches) || 0}</strong> · Images protégées ad-site ignorées : <strong>${Number(creative.protected) || 0}</strong> · Vidage de la Creative Library : <strong>${Number(creative.wipeTargets) || 0}</strong> image(s).</p>`;
+        html += `<p class="muted" style="margin:0.55rem 0 0;font-size:0.78rem;">Anciens fichiers dans le stockage distant : <strong>${Number(creative.legacyMatches) || 0}</strong> · Fichiers protégés ignorés : <strong>${Number(creative.protected) || 0}</strong> · Vidage du stockage distant : <strong>${Number(creative.wipeTargets) || 0}</strong> fichier(s).</p>`;
       }
       legacySummaryEl.innerHTML = html;
     }
@@ -432,9 +432,9 @@
       const creative = inv?.creativeLibrary || {};
       let message = "";
       if (inv && config.adsConfigured === false) {
-        message = `Session Ads Manager non configurée (${(config.adsMissing || []).join(", ")}) : le nettoyage complet supprimera les anciens médias tk-cdn et la bibliothèque classique, mais pas les images de la Creative Library. Le vidage de la Creative Library est indisponible.`;
+        message = "Le stockage distant n'est pas configuré : le nettoyage complet supprimera les anciens médias tk-cdn et l'ancien stockage local, mais pas les fichiers distants. Le vidage du stockage distant est indisponible.";
       } else if (inv && creative.error) {
-        message = `Creative Library TikTok Ads : ${creative.error}`;
+        message = "Le stockage distant est indisponible pour le moment.";
       }
       if (message) {
         legacyMessageEl.textContent = message;
@@ -464,8 +464,8 @@
       const adsConfigured = Boolean(inv?.config?.adsConfigured);
       legacyLibraryBtn.disabled = !inv || busy || !adsConfigured;
       legacyLibraryBtn.title = adsConfigured
-        ? "Supprimer toutes les images de la Creative Library TikTok Ads (sauf images ad-site protégées)"
-        : "Session Ads Manager non configurée";
+        ? "Supprimer tous les fichiers du stockage distant (sauf fichiers protégés)"
+        : "Stockage distant non configuré";
     }
   }
 
@@ -511,7 +511,7 @@
       if (st.running) parts.push(`En cours : ${legacyPhaseLabel(st.phase)}`);
       if (st.phase === "listing-creative" && st.running) {
         parts.push(
-          `Lecture de la Creative Library : ${Number(progress.creativeListed) || 0} image(s) lue(s)${
+          `Lecture du stockage distant : ${Number(progress.creativeListed) || 0} fichier(s) lu(s)${
             progress.creativeListTotal !== null && progress.creativeListTotal !== undefined
               ? ` sur ${Number(progress.creativeListTotal) || 0}`
               : ""
@@ -520,7 +520,7 @@
       }
       if ((Number(progress.creativeTotal) || 0) > 0 || (Number(progress.creativeDone) || 0) > 0 || (Number(progress.creativeFailed) || 0) > 0) {
         parts.push(
-          `Creative Library : ${Number(progress.creativeDone) || 0} image(s) supprimée(s) sur ${Number(progress.creativeTotal) || 0}${
+          `Stockage distant : ${Number(progress.creativeDone) || 0} fichier(s) supprimé(s) sur ${Number(progress.creativeTotal) || 0}${
             Number(progress.creativeFailed) ? ` · ${Number(progress.creativeFailed)} échec(s)` : ""
           }`
         );
@@ -535,7 +535,7 @@
         }
         if ((Number(progress.classicTotal) || 0) > 0) {
           parts.push(
-            `Bibliothèque classique : ${Number(progress.classicDone) || 0} supprimée(s) sur ${Number(progress.classicTotal) || 0}${
+            `Ancien stockage : ${Number(progress.classicDone) || 0} supprimé(s) sur ${Number(progress.classicTotal) || 0}${
               Number(progress.classicFailed) ? ` · ${Number(progress.classicFailed)} échec(s)` : ""
             }`
           );
@@ -662,8 +662,8 @@
       legacyDialogLoading.hidden = false;
       legacyDialogLoading.textContent =
         mode === "library"
-          ? "Lecture lente de la Creative Library TikTok Ads (pagination)…"
-          : "Inventaire des médias et lecture lente de la Creative Library TikTok Ads…";
+          ? "Lecture lente du stockage distant…"
+          : "Inventaire des médias et lecture lente du stockage distant…";
     }
     if (legacyDialogError) {
       legacyDialogError.hidden = true;
@@ -682,24 +682,24 @@
       const items = [];
       if (mode === "full") {
         items.push(`<li><span>Anciens médias tk-cdn à supprimer</span><strong>${Number(counts.media) || 0}</strong></li>`);
-        items.push(`<li><span>Segments anciens (bibliothèque classique)</span><strong>${Number(counts.segments) || 0}</strong></li>`);
-        items.push(`<li><span>Images anciennes (segments + couvertures)</span><strong>${Number(counts.images) || 0}</strong></li>`);
+        items.push(`<li><span>Anciennes parties (ancien stockage)</span><strong>${Number(counts.segments) || 0}</strong></li>`);
+        items.push(`<li><span>Anciens fichiers (parties + couvertures)</span><strong>${Number(counts.images) || 0}</strong></li>`);
         if (creative.available) {
-          items.push(`<li><span>Images correspondantes dans la Creative Library TikTok Ads</span><strong>${Number(creative.legacyMatches) || 0}</strong></li>`);
-          items.push(`<li><span>Images ad-site protégées dans la Creative Library (ignorées)</span><strong>${Number(creative.protected) || 0}</strong></li>`);
+          items.push(`<li><span>Fichiers correspondants dans le stockage distant</span><strong>${Number(creative.legacyMatches) || 0}</strong></li>`);
+          items.push(`<li><span>Fichiers protégés dans le stockage distant (ignorés)</span><strong>${Number(creative.protected) || 0}</strong></li>`);
         } else if (creative.error) {
-          items.push(`<li><span>Creative Library TikTok Ads</span><strong>non lue</strong></li>`);
+          items.push(`<li><span>Stockage distant</span><strong>non lu</strong></li>`);
         }
         if (Number(counts.adsiteMedia) > 0) {
-          items.push(`<li><span>Contenus ad-site et leurs images (jamais touchés)</span><strong>${Number(counts.adsiteMedia)}</strong></li>`);
+          items.push(`<li><span>Contenus récents et leurs fichiers (jamais touchés)</span><strong>${Number(counts.adsiteMedia)}</strong></li>`);
         }
         if (Number(counts.activeMedia) > 0) {
           items.push(`<li><span>Conversions en cours protégées</span><strong>${Number(counts.activeMedia)}</strong></li>`);
         }
       } else {
-        items.push(`<li><span>Images dans la Creative Library TikTok Ads</span><strong>${creative.available ? Number(creative.total) || 0 : "—"}</strong></li>`);
-        items.push(`<li><span>Images ad-site / en cours protégées (ignorées)</span><strong>${creative.available ? Number(creative.protected) || 0 : "—"}</strong></li>`);
-        items.push(`<li><span>Images à supprimer</span><strong>${creative.available ? Number(creative.wipeTargets) || 0 : "—"}</strong></li>`);
+        items.push(`<li><span>Fichiers dans le stockage distant</span><strong>${creative.available ? Number(creative.total) || 0 : "—"}</strong></li>`);
+        items.push(`<li><span>Fichiers protégés / en cours (ignorés)</span><strong>${creative.available ? Number(creative.protected) || 0 : "—"}</strong></li>`);
+        items.push(`<li><span>Fichiers à supprimer</span><strong>${creative.available ? Number(creative.wipeTargets) || 0 : "—"}</strong></li>`);
         items.push(`<li><span>Anciens médias tk-cdn (non modifiés)</span><strong>${Number(counts.media) || 0}</strong></li>`);
       }
       if (legacyDialogList) legacyDialogList.innerHTML = items.join("");
@@ -707,20 +707,20 @@
       if (mode === "full") {
         const hasWork = (Number(counts.media) || 0) > 0 || (creative.available && Number(creative.legacyMatches) > 0);
         if (!hasWork) {
-          legacy.dialogBlocker = "Rien à nettoyer : aucun ancien média dans tk-cdn et aucune image correspondante dans la Creative Library.";
+          legacy.dialogBlocker = "Rien à nettoyer : aucun ancien média dans tk-cdn et aucun fichier correspondant dans le stockage distant.";
         } else if (!creative.available && creative.error && (Number(counts.media) || 0) > 0) {
           legacy.dialogBlocker = null;
           if (legacyDialogList) {
             legacyDialogList.insertAdjacentHTML(
               "beforeend",
-              `<li><span>Attention : ${escapeHtml(creative.error)} La suppression des images de la Creative Library sera ignorée.</span><strong>—</strong></li>`
+              `<li><span>Attention : le stockage distant est indisponible pour le moment. La suppression des fichiers distants sera ignorée.</span><strong>—</strong></li>`
             );
           }
         }
       } else if (!creative.available) {
-        legacy.dialogBlocker = creative.error || "Impossible de lire la Creative Library TikTok Ads.";
+        legacy.dialogBlocker = "Le stockage distant est indisponible pour le moment.";
       } else if ((Number(creative.wipeTargets) || 0) === 0) {
-        legacy.dialogBlocker = "Aucune image à supprimer dans la Creative Library (toutes protégées ou bibliothèque vide).";
+        legacy.dialogBlocker = "Aucun fichier à supprimer dans le stockage distant (tous protégés ou stockage vide).";
       }
     } catch (err) {
       if (legacy.dialogMode !== mode) return;
@@ -753,13 +753,13 @@
     legacy.dialogLoading = true;
     if (legacyDialogTitle) {
       legacyDialogTitle.textContent =
-        mode === "full" ? "Tout nettoyer pour basculer ad-site ?" : "Vider la Creative Library TikTok Ads ?";
+        mode === "full" ? "Tout nettoyer ?" : "Vider le stockage distant ?";
     }
     if (legacyDialogText) {
       legacyDialogText.textContent =
         mode === "full"
-          ? "Vérifie ce qui sera supprimé. Les anciens contenus tk-cdn, leurs images TikTok classiques et leurs images correspondantes dans la Creative Library seront effacés. Les contenus ad-site et leurs images restent intacts."
-          : "Toutes les images de la Creative Library TikTok Ads seront supprimées, sauf celles des contenus ad-site ou des conversions en cours. Aucun média tk-cdn et aucune image de la bibliothèque classique ne seront touchés.";
+          ? "Vérifie ce qui sera supprimé. Les anciens contenus tk-cdn, leurs anciens fichiers et leurs fichiers correspondants dans le stockage distant seront effacés. Les contenus récents et leurs fichiers restent intacts."
+          : "Tous les fichiers du stockage distant seront supprimés, sauf ceux des contenus récents ou des conversions en cours. Aucun média tk-cdn et aucun fichier de l'ancien stockage ne seront touchés.";
     }
     if (legacyDialogLoading) legacyDialogLoading.hidden = false;
     if (legacyDialogList) legacyDialogList.innerHTML = "";
@@ -770,13 +770,13 @@
     if (legacyConfirmInput) legacyConfirmInput.value = "";
     if (legacyDialogOk) {
       legacyDialogOk.disabled = true;
-      legacyDialogOk.textContent = mode === "full" ? "Lancer le nettoyage complet" : "Vider la Creative Library";
+      legacyDialogOk.textContent = mode === "full" ? "Lancer le nettoyage complet" : "Vider le stockage distant";
     }
     if (legacyDialogWarn) {
       legacyDialogWarn.textContent =
         mode === "full"
-          ? "Action définitive : les vidéos anciennes ne pourront plus être lues et les images supprimées ne seront pas récupérables. Tape SUPPRIMER pour confirmer."
-          : "Action définitive : les images supprimées de la Creative Library ne seront pas récupérables. Tape SUPPRIMER pour confirmer.";
+          ? "Action définitive : les vidéos anciennes ne pourront plus être lues et les fichiers supprimés ne seront pas récupérables. Tape SUPPRIMER pour confirmer."
+          : "Action définitive : les fichiers supprimés du stockage distant ne seront pas récupérables. Tape SUPPRIMER pour confirmer.";
     }
     legacyDialog?.showModal();
     loadDialogInventory(mode);
@@ -857,7 +857,7 @@
   });
   legacyDialogOk?.addEventListener("click", () => submitLegacyDialog());
 
-  // ---------- Nettoyage des archives restantes et purge Dropbox ----------
+  // ---------- Nettoyage des archives restantes et purge de la sauvegarde en ligne ----------
 
   // Délai maximal d'attente dans la fenêtre de confirmation : au-delà, on
   // arrête le sondage et on propose de réessayer ou le plan B (lecture courte).
@@ -889,9 +889,9 @@
       {
         preparing: "Préparation",
         inventory: "Inventaire avant",
-        "media-delete": "Suppression des archives TikTok, fiches et fichiers locaux",
-        "dropbox-delete": "Purge des anciens médias dans Dropbox",
-        "state-backup": "Reconstruction de tkcdn-state.zip",
+        "media-delete": "Suppression des archives, fiches et fichiers locaux",
+        "dropbox-delete": "Purge des anciens médias dans la sauvegarde en ligne",
+        "state-backup": "Reconstruction de la sauvegarde d'état",
         "after-inventory": "Inventaire après",
         done: "Terminé",
         error: "Erreur",
@@ -924,10 +924,10 @@
       archiveSummaryEl.innerHTML = `
         <div class="legacy-cleanup-stats">
           <div class="stat"><span class="stat-label">Archives / médias à supprimer</span><span class="stat-value">${Number(counts.media) || 0}</span></div>
-          <div class="stat"><span class="stat-label">Images TikTok</span><span class="stat-value">${Number(counts.images) || 0}</span></div>
-          <div class="stat"><span class="stat-label">Entrées Dropbox à purger</span><span class="stat-value">${escapeHtml(dbxText)}</span></div>
+          <div class="stat"><span class="stat-label">Fichiers associés</span><span class="stat-value">${Number(counts.images) || 0}</span></div>
+          <div class="stat"><span class="stat-label">Entrées de la sauvegarde en ligne à purger</span><span class="stat-value">${escapeHtml(dbxText)}</span></div>
           <div class="stat"><span class="stat-label">Médias du tableau de bord protégés</span><span class="stat-value">${Number(counts.protectedJobs) || 0}</span></div>
-          <div class="stat"><span class="stat-label">Sauvegarde tkcdn-state.zip</span><span class="stat-value">${escapeHtml(stateText)}</span></div>
+          <div class="stat"><span class="stat-label">Sauvegarde d'état</span><span class="stat-value">${escapeHtml(stateText)}</span></div>
         </div>`;
       if (Array.isArray(inv.media) && inv.media.length > 0) {
         const names = inv.media
@@ -949,7 +949,7 @@
         const more = counts.dropboxEntries > 6 ? ` … et ${counts.dropboxEntries - 6} autre(s)` : "";
         archiveSummaryEl.insertAdjacentHTML(
           "beforeend",
-          `<p class="muted" style="margin:0.35rem 0 0;font-size:0.78rem;">Dropbox à purger : ${paths}${more}.</p>`
+          `<p class="muted" style="margin:0.35rem 0 0;font-size:0.78rem;">Sauvegarde en ligne à purger : ${paths}${more}.</p>`
         );
       }
       if (Array.isArray(inv.protectedJobs) && inv.protectedJobs.length > 0) {
@@ -968,7 +968,7 @@
       if (inv.library && inv.library.source !== "full") {
         archiveSummaryEl.insertAdjacentHTML(
           "beforeend",
-          `<p class="muted" style="margin:0.35rem 0 0;font-size:0.78rem;">Inventaire TikTok partiel (dernière lecture courte) : la lecture complète de toutes les pages est faite à l'ouverture de la confirmation.</p>`
+          `<p class="muted" style="margin:0.35rem 0 0;font-size:0.78rem;">Inventaire partiel (dernière lecture courte) : la lecture complète est faite à l'ouverture de la confirmation.</p>`
         );
       }
     }
@@ -983,19 +983,19 @@
       } else if (inv) {
         const dbx = inv.dropbox || {};
         if (inv.config?.tiktokConfigured && (inv.libraryError || lib.error)) {
-          message = `Bibliothèque TikTok indisponible : ${inv.libraryError || lib.error}. La confirmation sera bloquée tant que la lecture n'est pas rétablie.`;
+          message = "Le stockage distant est indisponible pour le moment. La confirmation sera bloquée tant que la lecture n'est pas rétablie.";
         } else if (inv.config?.tiktokConfigured && lib.pending) {
           message = lib.source === "full"
-            ? "Lecture complète de la bibliothèque TikTok en cours : les compteurs peuvent encore évoluer."
-            : "Lecture de la bibliothèque TikTok en cours : les archives au-delà des 1 000 premières images sont comptées à l'ouverture de la confirmation.";
+            ? "Lecture complète des médias en cours : les compteurs peuvent encore évoluer."
+            : "Lecture des médias en cours : le reste de l'inventaire sera compté à l'ouverture de la confirmation.";
           kind = "info";
         } else if (dbx.pending) {
-          message = "La liste Dropbox sera vérifiée à l'ouverture de la confirmation (lecture seule de /tk-cdn).";
+          message = "La sauvegarde en ligne sera vérifiée à l'ouverture de la confirmation (lecture seule).";
           kind = "info";
         } else if (!inv.config?.dropboxConfigured) {
-          message = "Dropbox non configuré : seule la suppression locale peut être lancée ; tkcdn-state.zip ne sera pas mis à jour.";
+          message = "Sauvegarde en ligne non configurée : seule la suppression locale peut être lancée ; la sauvegarde d'état ne sera pas mise à jour.";
         } else if (!dbx.available && dbx.error) {
-          message = `Dropbox indisponible : ${dbx.error} La confirmation sera bloquée tant que la lecture n'est pas rétablie.`;
+          message = "La sauvegarde en ligne est indisponible pour le moment. La confirmation sera bloquée tant que la lecture n'est pas rétablie.";
           kind = "error";
         }
       }
@@ -1053,14 +1053,14 @@
       }
       if ((Number(progress.imagesTotal) || 0) > 0) {
         parts.push(
-          `Images TikTok : ${Number(progress.imagesDone) || 0} sur ${Number(progress.imagesTotal) || 0}${
+          `Fichiers associés : ${Number(progress.imagesDone) || 0} sur ${Number(progress.imagesTotal) || 0}${
             Number(progress.imagesFailed) ? ` · ${Number(progress.imagesFailed)} échec(s)` : ""
           }`
         );
       }
       if ((Number(progress.dropboxEntriesTotal) || 0) > 0) {
         parts.push(
-          `Dropbox : ${Number(progress.dropboxEntriesDone) || 0} entrée(s) supprimée(s) sur ${Number(progress.dropboxEntriesTotal) || 0} (${Number(progress.dropboxFilesDeleted) || 0} fichier(s), ${formatBytes(progress.dropboxBytesDeleted || 0)})${
+          `Sauvegarde en ligne : ${Number(progress.dropboxEntriesDone) || 0} entrée(s) supprimée(s) sur ${Number(progress.dropboxEntriesTotal) || 0} (${Number(progress.dropboxFilesDeleted) || 0} fichier(s), ${formatBytes(progress.dropboxBytesDeleted || 0)})${
             Number(progress.dropboxEntriesFailed) ? ` · ${Number(progress.dropboxEntriesFailed)} échec(s)` : ""
           }`
         );
@@ -1229,7 +1229,7 @@
       archiveDialogError.className = "callout warning";
       archiveDialogError.textContent =
         `Plan B activé : seules les ${Number(archive.dialogPlanBTargets) || 0} cible(s) confirmée(s) par la lecture courte seront supprimées (liste ci-dessus). ` +
-        "Les archives situées au-delà des 1 000 premières images TikTok ne seront pas traitées aujourd'hui, et les médias du tableau de bord restent protégés. " +
+        "Les archives situées au-delà du premier lot de fichiers ne seront pas traitées aujourd'hui, et les médias du tableau de bord restent protégés. " +
         "Tape SUPPRIMER puis clique sur le bouton pour lancer.";
       archiveDialogError.hidden = false;
       return;
@@ -1263,7 +1263,7 @@
     archive.dialogPlanB = false;
     archive.dialogFullError =
       message ||
-      "La lecture complète de la bibliothèque TikTok n'a pas abouti dans le délai maximal (3 min 30). Aucune suppression n'a été lancée.";
+      "La lecture complète des médias n'a pas abouti dans le délai maximal (3 min 30). Aucune suppression n'a été lancée.";
     archive.dialogRetryAvailable = true;
     if (archiveDialogLoading) archiveDialogLoading.hidden = true;
     renderArchiveDialogErrorBox();
@@ -1280,7 +1280,7 @@
         Date.now() - archive.dialogWaitStartedAt >= ARCHIVE_DIALOG_MAX_WAIT_MS
       ) {
         failArchiveDialogWait(
-          "La lecture complète de la bibliothèque TikTok n'a pas abouti dans le délai maximal (3 min 30). Aucune suppression n'a été lancée."
+          "La lecture complète des médias n'a pas abouti dans le délai maximal (3 min 30). Aucune suppression n'a été lancée."
         );
         return;
       }
@@ -1303,7 +1303,7 @@
       clearArchiveDialogPoll();
       if (archiveDialogLoading) {
         archiveDialogLoading.hidden = false;
-        archiveDialogLoading.textContent = "Nouvelle lecture complète de la bibliothèque TikTok en cours…";
+        archiveDialogLoading.textContent = "Nouvelle lecture complète des médias en cours…";
       }
       if (archiveDialogError) {
         archiveDialogError.className = "callout error";
@@ -1314,7 +1314,7 @@
     if (archiveDialogLoading) {
       archiveDialogLoading.hidden = false;
       if (!archive.dialogPending) {
-        archiveDialogLoading.textContent = "Inventaire des archives, de TikTok et de Dropbox (/tk-cdn)…";
+        archiveDialogLoading.textContent = "Inventaire des archives et de la sauvegarde en ligne…";
       }
     }
     if (archiveDialogError && !retry && !archive.dialogPending && !archive.dialogFullError && !archive.dialogBlocker) {
@@ -1342,12 +1342,12 @@
       if (payload.config?.tiktokConfigured && (lib.source !== "full" || lib.pending || lib.error)) {
         const progressBits = [];
         if (Number(lib.pages) > 0) progressBits.push(`${Number(lib.pages)} page(s) lue(s)`);
-        if (Number(lib.images) > 0) progressBits.push(`${Number(lib.images)} image(s) repérée(s)`);
+        if (Number(lib.images) > 0) progressBits.push(`${Number(lib.images)} fichier(s) repéré(s)`);
         if (Number(lib.elapsedMs) > 0) progressBits.push(`${Math.round(Number(lib.elapsedMs) / 1000)} s écoulées`);
-        items.push(`<li><span>Lecture complète de la bibliothèque TikTok (toutes les pages${progressBits.length ? ` · ${progressBits.join(", ")}` : ""})</span><strong>${pending ? "en cours…" : lib.error ? (lib.timedOut ? "délai dépassé" : "indisponible") : "prête"}</strong></li>`);
+        items.push(`<li><span>Lecture complète des médias (toutes les pages${progressBits.length ? ` · ${progressBits.join(", ")}` : ""})</span><strong>${pending ? "en cours…" : lib.error ? (lib.timedOut ? "délai dépassé" : "indisponible") : "prête"}</strong></li>`);
       }
       items.push(`<li><span>Archives / médias à supprimer (fiches, jobs, liens publics, fichiers locaux)</span><strong>${Number(counts.media) || 0}</strong></li>`);
-      items.push(`<li><span>Images TikTok associées (segments et couvertures)</span><strong>${Number(counts.images) || 0}</strong></li>`);
+      items.push(`<li><span>Fichiers associés (parties et couvertures)</span><strong>${Number(counts.images) || 0}</strong></li>`);
       if (Array.isArray(payload.protectedJobs) && payload.protectedJobs.length > 0) {
         const names = payload.protectedJobs
           .slice(0, 8)
@@ -1360,31 +1360,31 @@
       }
       if (Array.isArray(payload.media)) {
         for (const target of payload.media.slice(0, 15)) {
-          items.push(`<li><span><code>${escapeHtml(target.name)}</code> (${escapeHtml(String(target.id || "").slice(0, 8))})</span><strong>${Number(target.imageCount) || 0} image(s) TikTok</strong></li>`);
+          items.push(`<li><span><code>${escapeHtml(target.name)}</code> (${escapeHtml(String(target.id || "").slice(0, 8))})</span><strong>${Number(target.imageCount) || 0} fichier(s) associé(s)</strong></li>`);
         }
         if (payload.mediaTotal > 15) {
           items.push(`<li><span>… et ${payload.mediaTotal - 15} autre(s) archive(s) ciblée(s)</span><strong>—</strong></li>`);
         }
       }
       if (dbx.available) {
-        items.push(`<li><span>Entrées Dropbox à purger sous /tk-cdn</span><strong>${Number(counts.dropboxEntries) || 0} · ${escapeHtml(formatBytes(counts.dropboxBytes || 0))}</strong></li>`);
-        items.push(`<li><span>Entrées Dropbox protégées (médias du tableau de bord + sauvegarde d'état)</span><strong>${Number(dbx.protectedCount) || 0}</strong></li>`);
+        items.push(`<li><span>Entrées de la sauvegarde en ligne à purger</span><strong>${Number(counts.dropboxEntries) || 0} · ${escapeHtml(formatBytes(counts.dropboxBytes || 0))}</strong></li>`);
+        items.push(`<li><span>Entrées de la sauvegarde en ligne protégées (médias du tableau de bord + sauvegarde d'état)</span><strong>${Number(dbx.protectedCount) || 0}</strong></li>`);
         if (Number(dbx.ignoredCount) > 0) {
-          items.push(`<li><span>Entrées Dropbox non reconnues (jamais touchées)</span><strong>${Number(dbx.ignoredCount) || 0}</strong></li>`);
+          items.push(`<li><span>Entrées de la sauvegarde en ligne non reconnues (jamais touchées)</span><strong>${Number(dbx.ignoredCount) || 0}</strong></li>`);
         }
-        items.push(`<li><span>Sauvegarde d'état tkcdn-state.zip</span><strong>${dbx.stateBackup?.present ? "conservée puis reconstruite" : "absente"}</strong></li>`);
+        items.push(`<li><span>Sauvegarde d'état</span><strong>${dbx.stateBackup?.present ? "conservée puis reconstruite" : "absente"}</strong></li>`);
         for (const entry of (dbx.targets || []).slice(0, 15)) {
           items.push(`<li><span><code>${escapeHtml(entry.path)}</code></span><strong>${entry.type === "folder" ? "dossier" : "fichier"} · ${escapeHtml(formatBytes(entry.bytes))}</strong></li>`);
         }
         if ((dbx.targets || []).length > 15) {
-          items.push(`<li><span>… et ${(dbx.targets || []).length - 15} autre(s) entrée(s) Dropbox</span><strong>—</strong></li>`);
+          items.push(`<li><span>… et ${(dbx.targets || []).length - 15} autre(s) entrée(s) de la sauvegarde en ligne</span><strong>—</strong></li>`);
         }
       } else if (pending) {
-        items.push(`<li><span>Dropbox</span><strong>vérifiée à la fin de la lecture TikTok ou au plan B</strong></li>`);
+        items.push(`<li><span>Sauvegarde en ligne</span><strong>vérifiée à la fin de la lecture ou au plan B</strong></li>`);
       } else if (payload.config?.dropboxConfigured) {
-        items.push(`<li><span>Dropbox</span><strong>non lue</strong></li>`);
+        items.push(`<li><span>Sauvegarde en ligne</span><strong>non lue</strong></li>`);
       } else {
-        items.push(`<li><span>Dropbox</span><strong>non configuré (ignoré)</strong></li>`);
+        items.push(`<li><span>Sauvegarde en ligne</span><strong>non configurée (ignorée)</strong></li>`);
       }
       if (archiveDialogList) archiveDialogList.innerHTML = items.join("");
 
@@ -1413,7 +1413,7 @@
         if (waitedMs >= ARCHIVE_DIALOG_MAX_WAIT_MS) {
           stillPending = false;
           failArchiveDialogWait(
-            `La lecture complète de la bibliothèque TikTok n'a pas abouti dans le délai maximal (3 min 30 ; ${Number(lib.pages) || 0} page(s) lue(s), ${Number(lib.images) || 0} image(s)).`
+            `La lecture complète des médias n'a pas abouti dans le délai maximal (3 min 30 ; ${Number(lib.pages) || 0} page(s) lue(s), ${Number(lib.images) || 0} fichier(s)).`
           );
           return;
         }
@@ -1423,7 +1423,7 @@
           if (Number(lib.pages) > 0) bits.push(`${Number(lib.pages)} page(s) lue(s)`);
           if (Number(lib.images) > 0) bits.push(`${Number(lib.images)} image(s) repérée(s)`);
           bits.push(`${Math.round(waitedMs / 1000)} s écoulées`);
-          archiveDialogLoading.textContent = `Lecture complète de la bibliothèque TikTok en cours (${bits.join(", ")}) : la confirmation s'activera dès que l'inventaire sera complet, ou tu peux réessayer / utiliser le plan B en cas d'échec.`;
+          archiveDialogLoading.textContent = `Lecture complète des médias en cours (${bits.join(", ")}) : la confirmation s'activera dès que l'inventaire sera complet, ou tu peux réessayer / utiliser le plan B en cas d'échec.`;
         }
         if (archiveDialogError) {
           archiveDialogError.hidden = true;
@@ -1449,18 +1449,18 @@
         if (payload.libraryError || lib.error) {
           const reason = payload.libraryError || lib.error;
           archive.dialogFullError = lib.timedOut
-            ? `La lecture complète de la bibliothèque TikTok a dépassé le délai maximal (${Number(lib.pages) || 0} page(s) lue(s), ${Number(lib.images) || 0} image(s)).`
-            : `Lecture complète de la bibliothèque TikTok impossible : ${reason}.`;
+            ? `La lecture complète des médias a dépassé le délai maximal (${Number(lib.pages) || 0} page(s) lue(s), ${Number(lib.images) || 0} fichier(s)).`
+            : "La lecture complète des médias est impossible pour le moment.";
         } else {
           archive.dialogFullError =
-            "La lecture complète de la bibliothèque TikTok n'a pas abouti. Tu peux réessayer, ou utiliser le plan B sur les cibles confirmées par la lecture courte.";
+            "La lecture complète des médias n'a pas abouti. Tu peux réessayer, ou utiliser le plan B sur les cibles confirmées par la lecture courte.";
         }
         archive.dialogRetryAvailable = true;
       } else if (payload.config?.dropboxConfigured && !dbx.available) {
-        archive.dialogBlocker = `Lecture Dropbox impossible : ${dbx.error || "erreur inconnue"}. Aucune suppression n'a été lancée.`;
+        archive.dialogBlocker = "La lecture de la sauvegarde en ligne est impossible pour le moment. Aucune suppression n'a été lancée.";
         archive.dialogRetryAvailable = true;
       } else if ((Number(counts.media) || 0) === 0 && (Number(counts.dropboxEntries) || 0) === 0) {
-        archive.dialogBlocker = "Rien à nettoyer : aucun média archivé restant et aucune entrée Dropbox à purger.";
+        archive.dialogBlocker = "Rien à nettoyer : aucun média archivé restant et aucune entrée de sauvegarde en ligne à purger.";
       } else if (fullReady) {
         // Lecture complète prête (ou réutilisée) : la confirmation s'active
         // tout de suite et reste active tant que le champ contient SUPPRIMER.
@@ -1479,8 +1479,8 @@
       clearArchiveDialogPoll();
       const timedOut = err?.name === "AbortError" || /délai|timeout|abort/i.test(String(err?.message || ""));
       archive.dialogFullError = timedOut
-        ? "TikTok n'a pas répondu à temps (délai maximal de l'inventaire dépassé). Tu peux réessayer."
-        : `Inventaire impossible : ${err?.message || "erreur inconnue"}. Tu peux réessayer.`;
+        ? "Le serveur n'a pas répondu à temps (délai maximal de l'inventaire dépassé). Tu peux réessayer."
+        : "Inventaire impossible pour le moment, réessaie plus tard.";
       archive.dialogRetryAvailable = true;
       archive.dialogPlanBTargets = 0;
       archive.dialogBlocker = null;
@@ -1514,7 +1514,7 @@
     archive.dialogReadStartedAt = 0;
     if (archiveDialogLoading) {
       archiveDialogLoading.hidden = false;
-      archiveDialogLoading.textContent = "Inventaire des archives, de TikTok et de Dropbox (/tk-cdn)…";
+      archiveDialogLoading.textContent = "Inventaire des archives et de la sauvegarde en ligne…";
     }
     if (archiveDialogList) archiveDialogList.innerHTML = "";
     if (archiveDialogError) {

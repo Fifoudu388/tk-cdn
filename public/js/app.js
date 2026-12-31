@@ -183,7 +183,7 @@ fetch("/api/config")
     if (!configured) {
       configWarning.hidden = false;
       submitBtn.disabled = true;
-      submitBtn.querySelector("span").textContent = "TikTok non configuré";
+      submitBtn.querySelector("span").textContent = "Service indisponible";
     }
   })
   .catch(() => {
@@ -601,7 +601,7 @@ function renderQueuePreview(files) {
 }
 
 // Envoie plusieurs vidéos l'une après l'autre : chaque fichier est d'abord
-// inscrit comme job en attente (petit job.json, aucun contenu sur le disque),
+// inscrit comme job en attente (petite fiche en attente, aucun contenu sur le disque),
 // puis envoyé en flux au worker quand vient son tour. Si une vidéo échoue, la
 // suivante part quand même.
 async function startFileQueue(files, seg) {
@@ -921,13 +921,13 @@ function renderJob(job) {
       job.queue === "distributed"
         ? job.workerName
           ? `Traité par ${job.workerName}…`
-          : "En attente d'un worker FFmpeg…"
+          : "En attente d'un worker…"
         : "Préparation de la conversion…";
     if (percent != null) setProgress(percent);
     return;
   }
   if (stage === "converting") {
-    const parts = [job.workerName ? `Conversion FFmpeg (${job.workerName})` : "Conversion FFmpeg"];
+    const parts = [job.workerName ? `Conversion (${job.workerName})` : "Conversion"];
     if (job.encodeLabel) parts.push(job.encodeLabel);
     parts.push(percent != null ? `${percent} %` : "calcul…");
     if (Number.isFinite(job.speed) && job.speed > 0) {
@@ -944,8 +944,8 @@ function renderJob(job) {
       }
     }
     const total = job.segmentsTotal || job.segmentsEstimated;
-    if (total) parts.push(`segments ${job.segmentsGenerated ?? 0}/${total}`);
-    else if (Number(job.segmentsGenerated) > 0) parts.push(`segments ${job.segmentsGenerated}`);
+    if (total) parts.push(`parties ${job.segmentsGenerated ?? 0}/${total}`);
+    else if (Number(job.segmentsGenerated) > 0) parts.push(`parties ${job.segmentsGenerated}`);
     if (Number.isFinite(job.etaSeconds)) parts.push(`reste ~${formatDuration(job.etaSeconds) || "0 s"}`);
     progressDetail.textContent = parts.join(" · ");
     if (percent != null) setProgress(percent);
@@ -955,15 +955,15 @@ function renderJob(job) {
     const total = job.segmentsTotal || 0;
     const done = job.segmentsUploaded || 0;
     const uploadPct = total > 0 ? Math.round((done / total) * 100) : 0;
-    const label = stage === "retrying" && job.stageLabel ? job.stageLabel : "Envoi TikTok";
-    const parts = [`${label} : ${done} / ${total || "?"} segments (${uploadPct} %)`];
+    const label = stage === "retrying" && job.stageLabel ? job.stageLabel : "Envoi des fichiers";
+    const parts = [`${label} : ${done} / ${total || "?"} parties (${uploadPct} %)`];
     if (Number.isFinite(job.etaSeconds)) parts.push(`reste ~${formatDuration(job.etaSeconds) || "0 s"}`);
     progressDetail.textContent = parts.join(" · ");
     if (percent != null) setProgress(percent);
     return;
   }
   if (stage === "finalizing") {
-    progressDetail.textContent = "Réécriture de la playlist et vérification des liens…";
+    progressDetail.textContent = "Finalisation et vérification des liens…";
     setProgress(percent != null ? percent : 98);
     return;
   }

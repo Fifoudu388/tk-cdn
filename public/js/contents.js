@@ -1,5 +1,5 @@
 // Onglet Contenus : liste les vidéos envoyées et permet de les gérer
-// (lire, copier le lien, renommer, voir les segments, supprimer).
+// (lire, copier le lien, renommer, voir les fichiers, supprimer).
 (() => {
   const $ = (id) => document.getElementById(id);
 
@@ -14,7 +14,7 @@
   const exportBtn = $("contentExport");
   const importBtn = $("contentImport");
   const importInput = $("contentImportInput");
-  const recoverBtn = $("contentDropboxRecover");
+  const recoverBtn = $("contentOnlineRecover");
   const dropboxStatusEl = $("dropboxStatus");
   const messageEl = $("contentMessage");
   const badge = $("contentsBadge");
@@ -115,7 +115,7 @@
 
   function statusTag(item) {
     if (item.status === "done") return '<span class="status-tag ok">Prête</span>';
-    if (item.status === "recovered") return '<span class="status-tag warn">Archive TikTok</span>';
+    if (item.status === "recovered") return '<span class="status-tag warn">Archive</span>';
     if (item.status === "error") return '<span class="status-tag err">Échec</span>';
     if (item.stage === "queued" || item.queuePosition) {
       return '<span class="status-tag live">En attente</span>';
@@ -140,26 +140,26 @@
       '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 18a4.5 4.5 0 0 1-.9-8.9 6 6 0 0 1 11.6 1.4A3.8 3.8 0 0 1 17 18H7Zm5-3v-6m0 0-2.5 2.5M12 9l2.5 2.5" /></svg>',
   };
 
-  function updateDropboxNotice() {
+  function updateBackupNotice() {
     if (!dropboxStatusEl) return;
     dropboxStatusEl.hidden = false;
     if (recoverBtn) {
       recoverBtn.disabled = !state.dropboxConfigured || state.recovering || !state.isAdmin;
       recoverBtn.title = !state.dropboxConfigured
-        ? "Dropbox non configuré sur le serveur."
+        ? "Sauvegarde en ligne non configurée sur le serveur."
         : !state.isAdmin
           ? "Récupération complète réservée à l'administrateur (comptes, dossiers et contenus de tous les comptes)"
-          : "Restaurer l'état complet (comptes, dossiers, médias, couvertures) et les archives manquantes depuis Dropbox";
+          : "Restaurer l'état complet (comptes, dossiers, médias, couvertures) et les archives manquantes depuis la sauvegarde en ligne";
     }
     if (state.dropboxConfigured) {
       const minutes = Number(state.dropboxBackupIntervalMinutes) || 30;
-      dropboxStatusEl.className = "archive-dropbox-status is-ok";
+      dropboxStatusEl.className = "archive-backup-status is-ok";
       dropboxStatusEl.innerHTML =
-        `<strong>Sauvegarde Dropbox active.</strong> Chaque contenu prêt est envoyé dans <code>/tk-cdn/&lt;id&gt;.zip</code>, et l'état complet (comptes, dossiers, médias, corbeille, couvertures) dans <code>/tk-cdn/tkcdn-state.zip</code> après sa conversion puis toutes les ${escapeHtml(String(minutes))} min (rattrapage au démarrage). Un échec Dropbox ne change pas le statut du contenu.`;
+        `<strong>Sauvegarde en ligne active.</strong> Chaque contenu prêt est sauvegardé automatiquement, ainsi que l'état complet (comptes, dossiers, médias, corbeille, couvertures) après sa conversion puis toutes les ${escapeHtml(String(minutes))} min (rattrapage au démarrage). Un échec de sauvegarde ne change pas le statut du contenu.`;
     } else {
-      dropboxStatusEl.className = "archive-dropbox-status is-warning";
+      dropboxStatusEl.className = "archive-backup-status is-warning";
       dropboxStatusEl.innerHTML =
-        "<strong>Dropbox non configuré.</strong> Ajoute <code>DROPBOX_APP_KEY</code>, <code>DROPBOX_APP_SECRET</code> et <code>DROPBOX_REFRESH_TOKEN</code> dans les variables du serveur pour activer l'envoi automatique et la récupération. La conversion et la lecture fonctionnent sans Dropbox.";
+        "<strong>Sauvegarde en ligne non configurée.</strong> Demande à l'administrateur de l'activer pour la sauvegarde automatique et la récupération. La conversion et la lecture fonctionnent sans sauvegarde en ligne.";
     }
   }
 
@@ -195,7 +195,7 @@
       );
       if (item.m3u8Direct) {
         actions.push(
-          `<button type="button" class="btn ghost btn-sm" data-action="copy-m3u8" title="Lien m3u8 direct réservé à l'administrateur (VLC, application externe), valable 24 h">${ICON.link}<span>Copier le lien m3u8</span></button>`
+          `<button type="button" class="btn ghost btn-sm" data-action="copy-m3u8" title="Lien direct réservé à l'administrateur (application externe), valable 24 h">${ICON.link}<span>Copier le lien direct</span></button>`
         );
       }
     }
@@ -204,15 +204,15 @@
         `<button type="button" class="btn ghost btn-sm" data-action="archive" title="Télécharger l'archive de sauvegarde (seul moyen de récupérer la vidéo si le disque ou le serveur est perdu)">${ICON.archive}<span>Archive</span></button>`
       );
       const dropboxLabel = dropboxSending
-        ? "Envoi Dropbox…"
+        ? "Sauvegarde…"
         : dropboxSent
-          ? "Renvoyer sur Dropbox"
-          : "Envoyer sur Dropbox";
+          ? "Mettre à jour la sauvegarde"
+          : "Sauvegarder en ligne";
       const dropboxTitle = !state.dropboxConfigured
-        ? "Dropbox non configuré sur le serveur."
+        ? "Sauvegarde en ligne non configurée sur le serveur."
         : dropboxSent && dropbox?.path
-          ? `Archive déjà envoyée sur Dropbox : ${dropbox.path}`
-          : "Envoyer l'archive de sauvegarde sur Dropbox";
+          ? "Archive déjà sauvegardée en ligne"
+          : "Enregistrer l'archive de sauvegarde en ligne";
       actions.push(
         `<button type="button" class="btn ghost btn-sm" data-action="dropbox" ${!state.dropboxConfigured || dropboxSending ? "disabled" : ""} title="${escapeHtml(dropboxTitle)}">${ICON.dropbox}<span>${dropboxLabel}</span></button>`
       );
@@ -224,7 +224,7 @@
     }
     if (segCount > 0) {
       actions.push(
-        `<button type="button" class="btn ghost btn-sm" data-action="segments" aria-expanded="${expanded}">${ICON.chevron}<span>${expanded ? "Masquer" : "Voir"} les segments (${segments ? segments.length : segCount})</span></button>`
+        `<button type="button" class="btn ghost btn-sm" data-action="segments" aria-expanded="${expanded}">${ICON.chevron}<span>${expanded ? "Masquer" : "Voir"} les fichiers (${segments ? segments.length : segCount})</span></button>`
       );
     }
 
@@ -234,17 +234,17 @@
             ? segments
                 .map((segment) => `<span class="segment-chip">${escapeHtml(segment.name)}</span>`)
                 .join("")
-            : '<span class="muted">Chargement des segments…</span>'
+            : '<span class="muted">Chargement des fichiers…</span>'
         }</div>`
       : "";
 
     const recoveredNote =
       item.origin === "library"
-        ? '<p class="content-note">Fichiers locaux absents : segments retrouvés depuis la bibliothèque TikTok.</p>'
+        ? '<p class="content-note">Fichiers de travail absents : parties récupérées depuis le stockage en ligne.</p>'
         : "";
     const missingImageNote =
       item.origin === "local" && missingImage > 0
-        ? `<p class="content-note">${plural(missingImage, "segment")} sans image TikTok : la lecture recherche l'image par nom et file_id dans la bibliothèque TikTok. Si elle reste introuvable, le player indique quels segments manquent et pourquoi.</p>`
+        ? `<p class="content-note">${plural(missingImage, "partie")} introuvable${missingImage > 1 ? "s" : ""} sur le stockage : la lecture tente de les retrouver. Si elles restent introuvables, le lecteur indique ce qui manque.</p>`
         : "";
     const resumeBlockedNote = resumeBlocked
       ? `<p class="content-note content-resume-issue">Reprise impossible : ${escapeHtml(item.resumeIssue || "les données nécessaires ne sont pas disponibles.")}.</p>`
@@ -253,11 +253,11 @@
       item.diagnostic && typeof item.diagnostic === "object" ? item.diagnostic : null;
     const diagnosticDetails = diagnostic
       ? diagnostic.segmentsExpected
-        ? `${escapeHtml(String(diagnostic.segmentsSent ?? 0))} / ${escapeHtml(String(diagnostic.segmentsExpected))} segments envoyés${
+        ? `${escapeHtml(String(diagnostic.segmentsSent ?? 0))} / ${escapeHtml(String(diagnostic.segmentsExpected))} parties envoyées${
             diagnostic.percent != null ? ` (${escapeHtml(String(diagnostic.percent))} %)` : ""
           }`
         : diagnostic.segmentsSent
-          ? `${escapeHtml(String(diagnostic.segmentsSent))} segment(s) envoyé(s)`
+          ? `${escapeHtml(String(diagnostic.segmentsSent))} partie(s) envoyée(s)`
           : ""
       : "";
     const diagnosticNote =
@@ -279,12 +279,12 @@
 
     const dropboxNote = dropboxSent
       ? dropboxOutdated
-        ? `<p class="content-note">Le contenu a changé depuis le dernier envoi Dropbox : l'archive sera renvoyée automatiquement${dropbox.path ? ` vers <code>${escapeHtml(dropbox.path)}</code>` : ""} (ou clique sur « Renvoyer sur Dropbox »).</p>`
-        : `<p class="content-note">Archive envoyée sur Dropbox${dropbox.path ? ` : <code>${escapeHtml(dropbox.path)}</code>` : ""}${dropbox.uploadedAt ? ` (${formatDate(dropbox.uploadedAt)})` : ""}.</p>`
+        ? `<p class="content-note">Le contenu a changé depuis la dernière sauvegarde : l'archive sera renvoyée automatiquement (ou clique sur « Mettre à jour la sauvegarde »).</p>`
+        : `<p class="content-note">Archive sauvegardée en ligne${dropbox.uploadedAt ? ` (${formatDate(dropbox.uploadedAt)})` : ""}.</p>`
       : dropboxSending
-        ? '<p class="content-note">Envoi de l\'archive sur Dropbox en cours…</p>'
+        ? '<p class="content-note">Enregistrement de la sauvegarde en ligne en cours…</p>'
         : dropboxFailed
-          ? `<p class="content-error">Dropbox : ${escapeHtml(dropbox.error || "envoi impossible.")}</p>`
+          ? `<p class="content-error">Sauvegarde en ligne impossible : ${escapeHtml(dropbox.error || "réessaie plus tard.")}</p>`
           : "";
 
     return `
@@ -300,14 +300,14 @@
               ${statusTag(item)}
               ${item.queuePosition ? `<span class="status-tag live" title="Position dans la file d'envoi">File n° ${escapeHtml(String(item.queuePosition))}${item.queueTotal ? ` / ${escapeHtml(String(item.queueTotal))}` : ""}</span>` : ""}
               ${item.encodeMode ? `<span class="status-tag ${item.encodeMode === "copy" ? "ok" : "warn"}" title="${escapeHtml(item.encodeLabel || (item.encodeMode === "copy" ? "Copié sans perte" : "Converti"))}">${escapeHtml(item.encodeMode === "copy" ? (item.audioAction === "convert" ? "Vidéo copiée, son converti" : "Copié sans perte") : "Converti")}</span>` : ""}
-              ${missingImage > 0 ? `<span class="status-tag warn" title="Segments sans image TikTok associée">${missingImage} sans image</span>` : ""}
-              ${dropboxSent ? `<span class="status-tag ${dropboxOutdated ? "warn" : "ok"}" title="${dropboxOutdated ? "Archive Dropbox à mettre à jour" : "Archive envoyée sur Dropbox"}">Dropbox</span>` : ""}
-              ${dropboxSending ? '<span class="status-tag live">Dropbox…</span>' : ""}
-              ${dropboxFailed ? '<span class="status-tag err" title="Échec de l\'envoi sur Dropbox">Dropbox</span>' : ""}
+              ${missingImage > 0 ? `<span class="status-tag warn" title="Parties introuvables sur le stockage">${missingImage} introuvable${missingImage > 1 ? "s" : ""}</span>` : ""}
+              ${dropboxSent ? `<span class="status-tag ${dropboxOutdated ? "warn" : "ok"}" title="${dropboxOutdated ? "Sauvegarde en ligne à mettre à jour" : "Archive sauvegardée en ligne"}">Sauvegarde</span>` : ""}
+              ${dropboxSending ? '<span class="status-tag live">Sauvegarde…</span>' : ""}
+              ${dropboxFailed ? '<span class="status-tag err" title="Échec de la sauvegarde en ligne">Sauvegarde</span>' : ""}
               <span>${formatDate(item.createdAt)}</span>
               ${duration ? `<span>${duration}</span>` : ""}
               ${size ? `<span>${escapeHtml(size)}</span>` : ""}
-              <span>${plural(segCount, "segment")}</span>
+              <span>${plural(segCount, "partie")}</span>
             </div>
           </div>
           ${recoveredNote}
@@ -427,7 +427,7 @@
     }
 
     try {
-      // Liste allégée : les segments sont chargés au clic sur « Voir les segments ».
+      // Liste allégée : les fichiers sont chargés au clic sur « Voir les fichiers ».
       const response = await fetch("/api/contents?light=1");
       const text = await response.text();
       let payload = {};
@@ -440,7 +440,7 @@
 
       const contents = Array.isArray(payload.contents) ? payload.contents : [];
       // Empreinte du contenu utile : si rien n'a changé, aucun rendu n'est
-      // refait (pas de clignotement, sélection et segments ouverts gardés).
+      // refait (pas de clignotement, sélection et fichiers ouverts gardés).
       const fingerprint = hashText(JSON.stringify([contents, payload.warning || null]));
       const changed = fingerprint !== state.fingerprint;
       if (changed) {
@@ -453,13 +453,13 @@
       state.isAdmin = payload.user?.role === "admin";
       state.loaded = true;
       state.libraryUpdatedAt = payload.libraryUpdatedAt ?? null;
-      updateDropboxNotice();
+      updateBackupNotice();
 
       const existing = new Set(state.items.map((item) => item.id));
       state.selected = new Set([...state.selected].filter((id) => existing.has(id)));
       state.expanded = new Set([...state.expanded].filter((id) => existing.has(id)));
 
-      // La bibliothèque TikTok est lue en arrière-plan : le flux SSE prévient
+      // Les données en ligne sont lues en arrière-plan : le flux SSE prévient
       // dès qu'elle est prête (aucun sondage en boucle).
       const pending = Boolean(payload.libraryPending);
       if (pending) {
@@ -573,7 +573,7 @@
     }
   }
 
-  // Lien m3u8 direct : demandé au serveur au clic (admin seulement), valable 24 h.
+  // Lien direct : demandé au serveur au clic (admin seulement), valable 24 h.
   async function copyM3u8Link(item, button) {
     if (!item.m3u8Direct || button.disabled) return;
     button.disabled = true;
@@ -585,9 +585,9 @@
       if (!response.ok) throw new Error(payload.error || `Erreur HTTP ${response.status}`);
       const url = new URL(payload.url, window.location.origin).href;
       await copyText(url);
-      toast("Lien m3u8 direct copié (valable 24 h).", "ok");
+      toast("Lien direct copié (valable 24 h).", "ok");
     } catch (err) {
-      toast(`Lien m3u8 impossible : ${err.message}`, "error");
+      toast("Impossible de copier le lien pour le moment, réessaie plus tard.", "error");
     } finally {
       button.disabled = false;
     }
@@ -621,8 +621,8 @@
           : payload.mode === "queued"
             ? "Reprise lancée : la conversion repart depuis la source conservée."
             : payload.mode === "restart"
-              ? "Segments locaux absents : la conversion repart de zéro."
-              : `Reprise lancée à partir du segment ${payload.resumedFrom} sur ${payload.total}.`;
+              ? "Fichiers de travail absents : la conversion repart de zéro."
+              : `Reprise lancée à partir de la partie ${payload.resumedFrom} sur ${payload.total}.`;
       toast(text, "ok");
       window.TkStatus?.refresh?.();
       state.selected.clear();
@@ -730,11 +730,9 @@
     }
   }
 
-  async function sendToDropbox(item) {
+  async function sendToBackup(item) {
     if (!state.dropboxConfigured) {
-      showMessage(
-        "Dropbox n'est pas configuré sur le serveur : ajoute DROPBOX_APP_KEY, DROPBOX_APP_SECRET et DROPBOX_REFRESH_TOKEN dans les variables d'environnement, puis redémarre le serveur."
-      );
+      showMessage("La sauvegarde en ligne n'est pas configurée sur le serveur.");
       return;
     }
     item.dropbox = { ...(item.dropbox || {}), status: "sending", error: null };
@@ -749,12 +747,12 @@
       if (!response.ok) throw new Error(payload.error || `Erreur HTTP ${response.status}`);
       render();
       if (payload.stateWarning) {
-        showMessage(`Archive envoyée, mais sauvegarde d'état incomplète : ${payload.stateWarning}`, "warning");
+        showMessage("Archive envoyée, mais la sauvegarde de l'état est incomplète.", "warning");
       }
       toast(
         payload.stateScheduled
-          ? "Archive envoyée sur Dropbox. Sauvegarde d'état lancée en arrière-plan."
-          : "Archive et état envoyés sur Dropbox.",
+          ? "Archive sauvegardée en ligne. Sauvegarde de l'état lancée en arrière-plan."
+          : "Archive et état sauvegardés en ligne.",
         "ok"
       );
     } catch (err) {
@@ -762,22 +760,20 @@
         item.dropbox = { ...(item.dropbox || {}), status: "error", error: err.message };
       }
       render();
-      showMessage(`Envoi sur Dropbox impossible : ${err.message}`);
-      toast("Envoi sur Dropbox impossible.", "error");
+      showMessage("Impossible d'enregistrer la sauvegarde pour le moment, réessaie plus tard.");
+      toast("Impossible d'enregistrer la sauvegarde pour le moment.", "error");
     }
   }
 
-  // Récupération depuis Dropbox : liste /tk-cdn, télécharge les archives
+  // Récupération depuis la sauvegarde en ligne : liste les archives
   // absentes localement et les réimporte.
-  async function recoverFromDropbox() {
+  async function recoverFromBackup() {
     if (!state.isAdmin) {
-      showMessage("La récupération depuis Dropbox est réservée à l'administrateur.");
+      showMessage("La récupération depuis la sauvegarde en ligne est réservée à l'administrateur.");
       return;
     }
     if (!state.dropboxConfigured) {
-      showMessage(
-        "Dropbox n'est pas configuré sur le serveur : ajoute DROPBOX_APP_KEY, DROPBOX_APP_SECRET et DROPBOX_REFRESH_TOKEN dans les variables d'environnement, puis redémarre le serveur."
-      );
+      showMessage("La sauvegarde en ligne n'est pas configurée sur le serveur.");
       return;
     }
     if (state.recovering) return;
@@ -785,7 +781,7 @@
     const span = recoverBtn?.querySelector("span");
     const previousLabel = span?.textContent;
     if (span) span.textContent = "Récupération…";
-    updateDropboxNotice();
+    updateBackupNotice();
     showMessage("");
     try {
       const response = await fetch("/api/contents/dropbox/restore", { method: "POST" });
@@ -804,7 +800,7 @@
         window.TkMedia?.refreshIfLoaded?.();
       }
       if (total === 0 && !restoredState) {
-        const text = "Aucune archive ni sauvegarde d'état trouvée dans Dropbox (dossier /tk-cdn).";
+        const text = "Aucune archive ni sauvegarde d'état trouvée en ligne.";
         showMessage(text, "warning");
         toast(text, "ok");
         return;
@@ -812,7 +808,7 @@
       const stateSummary = restoredState
         ? ` État restauré : ${plural(Number(restoredState.users) || 0, "compte")}, ${plural(Number(restoredState.folders) || 0, "dossier")}, ${plural(Number(restoredState.items) || 0, "média")}, ${plural(Number(restoredState.covers) || 0, "couverture")}${Array.isArray(restoredState.coversMissing) && restoredState.coversMissing.length > 0 ? ` (${restoredState.coversMissing.length} couverture(s) signalée(s) indisponible(s))` : ""}.`
         : "";
-      const summary = `${recovered.length} ${recovered.length > 1 ? "récupérées" : "récupérée"}, ${skipped.length} déjà ${skipped.length > 1 ? "présentes" : "présente"}, ${failed.length} ${failed.length > 1 ? "erreurs" : "erreur"} sur ${plural(total, "archive")} Dropbox.${stateSummary}`;
+      const summary = `${recovered.length} ${recovered.length > 1 ? "récupérées" : "récupérée"}, ${skipped.length} déjà ${skipped.length > 1 ? "présentes" : "présente"}, ${failed.length} ${failed.length > 1 ? "erreurs" : "erreur"} sur ${plural(total, "archive")} en ligne.${stateSummary}`;
       const details = [];
       for (const failure of failed) {
         details.push(`Échec${failure.file ? ` (${failure.file})` : ""} : ${failure.error}`);
@@ -822,29 +818,29 @@
       showMessage(fullText, failed.length > 0 ? "error" : warnings.length > 0 ? "warning" : "ok");
       if (recovered.length > 0 && failed.length === 0) {
         toast(
-          `${recovered.length} ${recovered.length > 1 ? "archives récupérées" : "archive récupérée"} depuis Dropbox.`,
+          `${recovered.length} ${recovered.length > 1 ? "archives récupérées" : "archive récupérée"} depuis la sauvegarde en ligne.`,
           "ok"
         );
       } else if (!recovered.length && restoredState && failed.length === 0) {
-        toast("Comptes, dossiers et médias restaurés depuis Dropbox.", "ok");
+        toast("Comptes, dossiers et médias restaurés depuis la sauvegarde en ligne.", "ok");
       } else if (recovered.length > 0) {
         toast(`${recovered.length} récupérée(s), ${failed.length} en échec.`, "error");
       } else if (failed.length > 0) {
         toast(`Aucune archive récupérée : ${failed.length} erreur(s).`, "error");
       } else {
-        toast("Toutes les archives Dropbox sont déjà présentes localement.", "ok");
+        toast("Toutes les archives en ligne sont déjà présentes localement.", "ok");
       }
     } catch (err) {
-      showMessage(`Récupération depuis Dropbox impossible : ${err.message}`);
-      toast("Récupération depuis Dropbox impossible.", "error");
+      showMessage("Impossible de récupérer la sauvegarde pour le moment, réessaie plus tard.");
+      toast("Impossible de récupérer la sauvegarde pour le moment.", "error");
     } finally {
       state.recovering = false;
       if (span && previousLabel) span.textContent = previousLabel;
-      updateDropboxNotice();
+      updateBackupNotice();
     }
   }
 
-  recoverBtn?.addEventListener("click", () => recoverFromDropbox());
+  recoverBtn?.addEventListener("click", () => recoverFromBackup());
   importBtn.addEventListener("click", () => importInput.click());
   importInput.addEventListener("change", () => {
     const file = importInput.files?.[0];
@@ -889,7 +885,7 @@
     } else if (action === "archive") {
       exportContents([item.id], button);
     } else if (action === "dropbox") {
-      sendToDropbox(item);
+      sendToBackup(item);
     } else if (action === "rename") {
       openRename(item);
     } else if (action === "segments") {
@@ -1042,7 +1038,7 @@
 
   // ---------- Point d'entrée ----------
 
-  // Le flux SSE prévient quand la bibliothèque TikTok est prête : on relit la
+  // Le flux SSE prévient quand les données en ligne sont prêtes : on relit la
   // liste une seule fois, silencieusement, seulement si elle a changé.
   window.TkLibrarySync?.subscribe((info) => {
     if (info.reason === "library") {
