@@ -9,6 +9,7 @@ if (MOCK_BASE) {
     ["https://api.dropboxapi.com", "/dropbox-api"],
     ["https://content.dropboxapi.com", "/dropbox-content"],
     ["https://mockcdn.tiktok.test", "/cdn"],
+    ["https://huggingface.co", "/hf"],
   ];
   globalThis.fetch = (input, init) => {
     let url = "";

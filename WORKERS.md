@@ -2,7 +2,9 @@
 
 Ce guide décrit exactement comment ajouter, configurer, sécuriser et dépanner un worker FFmpeg avec tk-cdn. Il suit le code du dépôt (branche `main`, dernier commit d'audit `37279ed`). Toutes les variables, messages et comportements cités viennent du code.
 
-> **À retenir** : le Dashboard tk-cdn reste le chef d'orchestre. Un worker est un processus séparé qui demande des jobs en HTTPS, télécharge la vidéo source, exécute FFmpeg, envoie les bundles BMP (format Vodix) sur TikTok ad-site et renvoie sa progression et sa playlist. Il n'a besoin ni de tes identifiants TikTok, ni de Dropbox, ni d'un domaine public, ni d'un volume.
+> **À retenir** : le Dashboard tk-cdn reste le chef d'orchestre. Un worker est un processus séparé qui demande des jobs en HTTPS, télécharge la vidéo source, exécute FFmpeg, envoie les segments sur leur stockage (Hugging Face en priorité si `HF_TOKEN` est configuré sur le Dashboard, sinon bundles BMP ad-site ou images Creative) et renvoie sa progression et sa playlist. Il n'a besoin ni de tes identifiants TikTok, ni de Dropbox, ni d'un domaine public, ni d'un volume.
+>
+> **Stockage Hugging Face** : le worker doit être à jour (nouvelle version du paquet worker, `tk update` ou mise à jour depuis le Dashboard) pour envoyer un fichier `.bin` chiffré par segment sur le dépôt privé. La configuration `HF_TOKEN`/`HF_REPO` lui est transmise par le Dashboard avec chaque job : inutile d'ajouter `HF_TOKEN` dans le `.env` du worker (c'est possible en secours). Le jeton n'est jamais journalisé. Le worker peut stocker temporairement la source sur son propre disque (ou la lire en flux), mais tk-cdn/Wispbyte ne stocke jamais la vidéo source entière en mode HF.
 
 ## Sommaire
 

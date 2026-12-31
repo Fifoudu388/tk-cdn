@@ -3,6 +3,7 @@ import fs from "node:fs";
 import http from "node:http";
 import fsp from "node:fs/promises";
 import path from "node:path";
+import { Readable } from "node:stream";
 import express from "express";
 import multer from "multer";
 import { buildBackupArchive, importBackupArchive, MAX_ARCHIVE_BYTES } from "./lib/archive.js";
@@ -104,6 +105,11 @@ import {
   rewritePlaylist,
   validateWorkerPlaylist,
 } from "./lib/playlist.js";
+import {
+  fetchHfSegment,
+  isHfJob,
+  isHfSegment,
+} from "./lib/huggingface.js";
 import { renderPublicFolderError, renderPublicFolderPage } from "./lib/public-folder.js";
 import {
   buildPublicMediaList,
@@ -1255,10 +1261,10 @@ function libraryImagesForUser(images, user) {
 }
 
 function requireTiktok(req, res, next) {
-  if (!config.tiktokConfigured) {
+  if (!config.tiktokConfigured && !config.hfConfigured && !config.tiktok?.adSite?.uploadUrl) {
     return res.status(503).json({
       error:
-        "TikTok n'est pas configuré. Renseignez TIKTOK_ORG_ID et TIKTOK_COOKIE (variables d'environnement ou fichier .env), puis relancez le serveur.",
+        "Stockage non configuré. Renseignez HF_TOKEN (stockage Hugging Face) ou TIKTOK_ORG_ID et TIKTOK_COOKIE (variables d'environnement ou fichier .env), puis relancez le serveur.",
     });
   }
   next();
@@ -1303,6 +1309,73 @@ function localSegmentSet(jobId) {
   } catch {
     return new Set();
   }
+}
+
+// Relaie en flux un segment chiffré stocké sur Hugging Face : le jeton HF reste
+// côté serveur, le lecteur ne reçoit que les octets du petit segment (aucune
+// écriture disque, aucune URL ni jeton Hugging Face dans la réponse).
+async function respondHfSegment(job, entry, req, res) {
+  if (!isHfSegment(entry)) {
+    res.setHeader("Cache-Control", "no-store, max-age=0");
+    return res.status(404).type("text/plain").send("Segment introuvable.");
+  }
+  let upstream;
+  try {
+    upstream = await fetchHfSegment(entry.hfPath, {
+      range: typeof req.headers.range === "string" ? req.headers.range : null,
+    });
+  } catch (err) {
+    console.warn(
+      `[hf] segment ${String(job.id).slice(0, 8)}/${entry.segment} indisponible : ${err?.message || "erreur inconnue"}`
+    );
+    const status = err?.hfConfig ? 503 : err?.hfMissing ? 404 : 502;
+    if (res.headersSent) {
+      try {
+        res.destroy();
+      } catch {}
+      return;
+    }
+    res.setHeader("Cache-Control", "no-store, max-age=0");
+    res.setHeader("Pragma", "no-cache");
+    res.setHeader("X-Robots-Tag", "noindex, nofollow");
+    return res
+      .status(status)
+      .type("text/plain")
+      .send(err?.hfConfig ? err.message : "Segment indisponible.");
+  }
+  res.setHeader("Cache-Control", "no-store, max-age=0");
+  res.setHeader("Pragma", "no-cache");
+  res.setHeader("X-Robots-Tag", "noindex, nofollow");
+  if (upstream.status === 416) {
+    const contentRange = upstream.headers.get("content-range");
+    if (contentRange) res.setHeader("Content-Range", contentRange);
+    return res.status(416).end();
+  }
+  res.status(upstream.status === 206 ? 206 : 200);
+  res.setHeader("Content-Type", "video/mp2t");
+  res.setHeader("Accept-Ranges", "bytes");
+  const contentLength = upstream.headers.get("content-length");
+  if (contentLength) res.setHeader("Content-Length", contentLength);
+  const contentRange = upstream.headers.get("content-range");
+  if (contentRange) res.setHeader("Content-Range", contentRange);
+  if (!upstream.body) return res.end();
+  let nodeStream;
+  try {
+    nodeStream = Readable.fromWeb(upstream.body);
+  } catch {
+    return res.end();
+  }
+  nodeStream.on("error", () => {
+    try {
+      res.destroy();
+    } catch {}
+  });
+  res.on("close", () => {
+    try {
+      nodeStream.destroy();
+    } catch {}
+  });
+  nodeStream.pipe(res);
 }
 // Lit une playlist stockée sur le disque et ne l'accepte que si c'est un vrai
 // manifeste HLS valide pour ce job. Retourne null si le fichier manque, est
@@ -1392,6 +1465,7 @@ async function resolveJobSegments(job, { force = false } = {}) {
       segment.segment &&
       !segment.webUri &&
       !isBundleSegment(segment) &&
+      !isHfSegment(segment) &&
       !hasLocalSegment(job.id, segment.segment)
   );
   if (missing.length === 0) return job;
@@ -1794,9 +1868,9 @@ function startMediaUrlRefresh() {
 
 function warmJobPlayback(job) {
   if (!job || !Array.isArray(job.segments) || job.segments.length === 0) return;
-  // Bundles ad-site : les URLs signées (~1 an) sont déjà dans job.bundles,
-  // aucune recherche dans la bibliothèque TikTok n'est nécessaire.
-  if (isBundleJob(job)) return;
+  // Bundles ad-site et segments Hugging Face : aucune recherche dans la
+  // bibliothèque TikTok n'est nécessaire.
+  if (isBundleJob(job) || isHfJob(job)) return;
   const entries = job.segments.filter((segment) => segment?.segment);
   const localSegments = localSegmentSet(job.id);
   const scope = jobLibraryDateScope(job);
@@ -1821,7 +1895,10 @@ function missingSegmentIssue(job) {
     : [];
   const missing = segments.filter(
     (segment) =>
-      !segment.webUri && !isBundleSegment(segment) && !hasLocalSegment(job.id, segment.segment)
+      !segment.webUri &&
+      !isBundleSegment(segment) &&
+      !isHfSegment(segment) &&
+      !hasLocalSegment(job.id, segment.segment)
   );
   if (missing.length === 0) return null;
   const diag = segmentLookupResults.get(job.id) || null;
@@ -2037,6 +2114,7 @@ function assessJobResume(job, libraryImages = []) {
     (entry) =>
       segmentNameForJob(job.id, entry) &&
       (isBundleSegment(entry) ||
+        isHfSegment(entry) ||
         (typeof entry?.webUri === "string" && entry.webUri.trim()))
   ).length;
   let localCount = 0;
@@ -2277,7 +2355,11 @@ function contentFromJob(job, libraryByJob = new Map(), { includeSegments = true,
     segmentsUploaded: job.segmentsUploaded ?? countSegments(),
     segmentsWithoutImage: segments.filter(
       (segment) =>
-        segment?.segment && !segment.webUri && !isBundleSegment(segment) && !hasLocal(segment.segment)
+        segment?.segment &&
+        !segment.webUri &&
+        !isBundleSegment(segment) &&
+        !isHfSegment(segment) &&
+        !hasLocal(segment.segment)
     ).length,
     localSegments: segments.filter(
       (segment) => segment?.segment && hasLocal(segment.segment)
@@ -4732,10 +4814,16 @@ app.get("/hls/:jobId/:file", async (req, res) => {
   // segments) : servi directement, sans passer par la bibliothèque TikTok.
   if (file !== "master.m3u8") {
     const target = localSegmentPath(job.id, file);
-    if (!target || !fs.existsSync(target)) return res.status(404).end("Introuvable");
-    res.setHeader("Content-Type", "video/mp2t");
-    res.setHeader("Cache-Control", "no-store");
-    return res.sendFile(target);
+    if (target && fs.existsSync(target)) {
+      res.setHeader("Content-Type", "video/mp2t");
+      res.setHeader("Cache-Control", "no-store");
+      return res.sendFile(target);
+    }
+    const hfEntry = Array.isArray(job.segments)
+      ? job.segments.find((segment) => segment?.segment === file && isHfSegment(segment))
+      : null;
+    if (hfEntry) return respondHfSegment(job, hfEntry, req, res);
+    return res.status(404).end("Introuvable");
   }
   const playlistPath = path.join(config.outputsDir, job.id, "master.m3u8");
 
@@ -4755,6 +4843,27 @@ app.get("/hls/:jobId/:file", async (req, res) => {
       const playlist = rewritePlaylist(storedPlaylist, job, {
         keyUri: `/key/${jobId}?k=${encodeURIComponent(job.token)}`,
         bundleUrls: bundleInfo.urls,
+      });
+      res.setHeader("Content-Type", "application/vnd.apple.mpegurl");
+      res.setHeader("Cache-Control", "no-store, max-age=0");
+      res.setHeader("Pragma", "no-cache");
+      return res.send(playlist);
+    }
+    if (isHfJob(job)) {
+      // Segments sur Hugging Face : la playlist pointe vers la route tk-cdn
+      // qui lit chaque segment avec le jeton côté serveur.
+      const { playlist: storedPlaylist } = await loadOrRepairStoredPlaylist(
+        job,
+        path.dirname(playlistPath)
+      );
+      const segmentUrls = {};
+      for (const segment of job.segments) {
+        if (!segment?.segment) continue;
+        segmentUrls[segment.segment] = `/hls/${jobId}/${encodeURIComponent(segment.segment)}`;
+      }
+      const playlist = rewritePlaylist(storedPlaylist, job, {
+        keyUri: `/key/${jobId}?k=${encodeURIComponent(job.token)}`,
+        segmentUrls,
       });
       res.setHeader("Content-Type", "application/vnd.apple.mpegurl");
       res.setHeader("Cache-Control", "no-store, max-age=0");
@@ -4907,6 +5016,7 @@ app.get("/hls-direct/:jobId/:file", async (req, res) => {
     res.setHeader("Cache-Control", "no-store");
     return res.sendFile(localTarget);
   }
+  if (isHfSegment(entry)) return respondHfSegment(job, entry, req, res);
   if (!entry.webUri) await resolveJobSegments(job);
   if (!entry?.webUri) {
     return res
@@ -5186,6 +5296,34 @@ app.get("/api/public/player/:jobId/master.m3u8", async (req, res) => {
       );
     }
   }
+  // Segments Hugging Face : la playlist pointe uniquement vers les routes
+  // tk-cdn (segments et clé avec le jeton de lecture éphémère lié à l'IP).
+  // Aucune URL ni jeton Hugging Face n'apparaît dans la playlist.
+  if (isHfJob(job)) {
+    const queryHf = encodeURIComponent(token);
+    try {
+      const segmentUrls = {};
+      for (const segment of entries) {
+        segmentUrls[segment.segment] = `/api/public/player/${jobId}/${encodeURIComponent(segment.segment)}?t=${queryHf}`;
+      }
+      const playlist = rewritePlaylist(storedPlaylist, job, {
+        keyUri: `/api/public/player/${jobId}/key?t=${queryHf}`,
+        segmentUrls,
+      });
+      res.setHeader("Content-Type", "application/vnd.apple.mpegurl");
+      res.setHeader("Cache-Control", "no-store, max-age=0");
+      res.setHeader("Pragma", "no-cache");
+      return res.send(playlist);
+    } catch (err) {
+      console.error(`[public player ${jobId}] segments Hugging Face indisponibles :`, err.message);
+      return sendPlaylistJsonError(
+        res,
+        422,
+        `Impossible de préparer la playlist : ${err.message}`,
+        "PLAYLIST_UNAVAILABLE"
+      );
+    }
+  }
   // Le player hls.js abandonne au bout de 8 s : on répond toujours avant.
   // Si les URLs TikTok ne sont pas encore prêtes, le serveur répond 503
   // aussitôt (le scan continue en arrière-plan) au lieu de laisser la requête
@@ -5300,26 +5438,40 @@ app.get("/api/public/player/:jobId/key", (req, res) => {
   res.sendFile(keyPath);
 });
 
-// Segment .ts rangé avec le contenu (archive qui contient ses propres
-// segments) : servi par tk-cdn avec le jeton de lecture éphémère. Les autres
-// segments restent lus directement sur le CDN TikTok, décodés par le service
-// worker, et ne passent jamais par tk-cdn.
-app.get("/api/public/player/:jobId/:file", (req, res, next) => {
+// Segments .ts servis par tk-cdn avec le jeton de lecture éphémère : soit le
+// fichier local rangé avec le contenu (archive), soit un segment chiffré
+// stocké sur Hugging Face que tk-cdn va chercher avec le jeton côté serveur.
+// Les segments TikTok historiques restent lus directement sur le CDN TikTok.
+app.get("/api/public/player/:jobId/:file", async (req, res, next) => {
   const file = String(req.params.file || "");
   if (!LOCAL_SEGMENT_RE.test(file)) return next();
-  // Sans fichier local, la route garde la réponse 404 existante (aucun segment
-  // public servi par tk-cdn). Un fichier local exige un jeton de lecture valide.
-  const existing = localSegmentPath(String(req.params.jobId || "").toLowerCase(), file);
-  if (!existing || !fs.existsSync(existing)) return next();
+  const rawJobId = String(req.params.jobId || "").toLowerCase();
+  const existing = localSegmentPath(rawJobId, file);
+  if (existing && fs.existsSync(existing)) {
+    const access = checkPublicPlayback(req, res, req.params.jobId);
+    if (!access) return;
+    const target = localSegmentPath(access.jobId, file);
+    if (!target || !fs.existsSync(target)) return next();
+    res.setHeader("Content-Type", "video/mp2t");
+    res.setHeader("Cache-Control", "no-store, max-age=0");
+    res.setHeader("Pragma", "no-cache");
+    res.setHeader("X-Robots-Tag", "noindex, nofollow");
+    res.sendFile(target);
+    return;
+  }
+  const job = getJob(rawJobId);
+  const hfEntry =
+    job && Array.isArray(job.segments)
+      ? job.segments.find((segment) => segment?.segment === file && isHfSegment(segment))
+      : null;
+  if (!hfEntry) return next();
   const access = checkPublicPlayback(req, res, req.params.jobId);
   if (!access) return;
-  const target = localSegmentPath(access.jobId, file);
-  if (!target || !fs.existsSync(target)) return next();
-  res.setHeader("Content-Type", "video/mp2t");
-  res.setHeader("Cache-Control", "no-store, max-age=0");
-  res.setHeader("Pragma", "no-cache");
-  res.setHeader("X-Robots-Tag", "noindex, nofollow");
-  res.sendFile(target);
+  const finalEntry = Array.isArray(access.job.segments)
+    ? access.job.segments.find((segment) => segment?.segment === file && isHfSegment(segment))
+    : null;
+  if (!finalEntry) return next();
+  await respondHfSegment(access.job, finalEntry, req, res);
 });
 
 // Les autres segments publics ne passent jamais par tk-cdn : la playlist pointe

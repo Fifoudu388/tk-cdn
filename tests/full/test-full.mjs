@@ -37,6 +37,16 @@ import {
   adSiteUrlFromWebUri,
   uploadAdSiteBundle,
 } from "../../lib/tiktok.js";
+import {
+  HF_DEFAULT_REPO,
+  HF_PATH_RE,
+  fetchHfSegment,
+  isHfEnabled,
+  isHfPath,
+  isHfSegment,
+  newHfSegmentPath,
+  uploadHfSegment,
+} from "../../lib/huggingface.js";
 import { config as appConfig } from "../../lib/config.js";
 import { collectMediaUrlRefreshCandidates } from "../../lib/url-refresh.js";
 import {
@@ -192,6 +202,8 @@ function makeServerEnv(dir, port, extra = {}) {
     ARCHIVE_DEEP_LIBRARY_PAGE_DELAY_MS: "0",
     // Les serveurs de test téléchargent depuis le mock sur 127.0.0.1.
     REMOTE_ALLOW_PRIVATE_HOSTS: "1",
+    HF_TOKEN: "",
+    HF_REPO: "",
     MOCK_BASE,
     ...extra,
   };
@@ -668,6 +680,8 @@ function makeWorkerEnv(dir, extra = {}) {
     TIKTOK_ORG_ID: "",
     TIKTOK_COOKIE: "",
     TIKTOK_CSRF_TOKEN: "",
+    HF_TOKEN: "",
+    HF_REPO: "",
     ...extra,
   };
 }
@@ -15322,6 +15336,498 @@ process.exit(0);`,
       await stopProcess(worker29?.child);
       await stopServer(server29);
       await mockConfig({ adSiteExpiresSeconds: 365 * 24 * 3600 }).catch(() => {});
+      await mockCall("/__mock/reset", { method: "POST", json: {} }).catch(() => {});
+    }
+  }
+
+  console.log("7z-hf. Stockage Hugging Face : segments chiffrés neutres, proxy de lecture, refus sans jeton");
+  {
+    const HF_MOCK_TOKEN = "hf_mock_token_test_0123456789";
+    const savedHfConfig = { token: appConfig.hf?.token, repo: appConfig.hf?.repo };
+    const savedFetch2 = globalThis.fetch;
+    let serverHf = null;
+    let workerHf = null;
+    let serverHfLocal = null;
+    const hfFetch = (input, init) => {
+      let url = "";
+      if (typeof input === "string") url = input;
+      else if (input instanceof URL) url = input.href;
+      else if (input && typeof input.url === "string") url = input.url;
+      if (url.startsWith("https://huggingface.co")) {
+        return savedFetch2(`${MOCK_BASE}/hf${url.slice("https://huggingface.co".length)}`, init);
+      }
+      return savedFetch2(input, init);
+    };
+    try {
+      // ----- A) Adaptateur : chemins neutres, refus sans jeton, envoi, repli LFS, lecture -----
+      const unitPaths = Array.from({ length: 40 }, () => newHfSegmentPath());
+      check(
+        unitPaths.every((value) => HF_PATH_RE.test(value) && isHfPath(value)) &&
+          new Set(unitPaths).size === unitPaths.length &&
+          unitPaths.every((value) => !/seg_|\.ts$|\.mp4$|\.m3u8$|video|film|test10m/i.test(value)) &&
+          HF_DEFAULT_REPO === "snapttkk/tk-cdn",
+        "Adaptateur HF : chemins aléatoires neutres d/<16 hex>/<32 hex>.bin, uniques, sans .ts/.mp4 ni titre, dépôt par défaut snapttkk/tk-cdn"
+      );
+      check(
+        !isHfPath("d/abc/def.bin") &&
+          !isHfPath("videos/test10m.mp4") &&
+          !isHfPath("../d/0123456789abcdef/0123456789abcdef0123456789abcdef.bin") &&
+          !isHfPath("d/0123456789abcdef/0123456789abcdef0123456789abcdef.ts") &&
+          isHfSegment({ storage: "hf", hfPath: unitPaths[0] }) &&
+          !isHfSegment({ storage: "hf", hfPath: "seg_00000.ts" }) &&
+          !isHfSegment({ storage: "adsite", hfPath: unitPaths[0] }),
+        "Adaptateur HF : seuls les chemins neutres d/<hex>/<hex>.bin sont acceptés ; un segment HF exige storage hf + chemin valide"
+      );
+      appConfig.hf = { token: "", repo: "snapttkk/tk-cdn" };
+      let missingUpload = null;
+      try {
+        await uploadHfSegment(Buffer.from("segment chiffre"), unitPaths[0]);
+      } catch (err) {
+        missingUpload = err;
+      }
+      let missingRead = null;
+      try {
+        await fetchHfSegment(unitPaths[0]);
+      } catch (err) {
+        missingRead = err;
+      }
+      check(
+        !isHfEnabled() &&
+          missingUpload?.hfConfig === true &&
+          /HF_TOKEN/.test(missingUpload.message || "") &&
+          missingRead?.hfConfig === true &&
+          /HF_TOKEN/.test(missingRead.message || ""),
+        "Refus si jeton manquant : envoi et lecture HF refusés avec un message clair qui demande HF_TOKEN, stockage HF désactivé"
+      );
+
+      appConfig.hf = { token: HF_MOCK_TOKEN, repo: HF_DEFAULT_REPO };
+      globalThis.fetch = hfFetch;
+      await mockCall("/__mock/reset", { method: "POST", json: {} });
+      await mockConfig({ hfToken: HF_MOCK_TOKEN, hfDirectFail: false, hfUploadFail: false, hfResolveFail: false });
+      const segA = crypto.randomBytes(64 * 1024 + 137);
+      const hfPathA = newHfSegmentPath();
+      const upA = await uploadHfSegment(segA, hfPathA);
+      const stateA = await mockState();
+      const fileA = stateA.hfFiles.find((file) => file.path === hfPathA);
+      const shaA = crypto.createHash("sha256").update(segA).digest("hex");
+      check(
+        isHfEnabled() &&
+          upA.path === hfPathA &&
+          upA.mode === "raw" &&
+          upA.bytes === segA.length &&
+          stateA.hits.hfUpload === 1 &&
+          stateA.hits.hfAuthFail === 0 &&
+          stateA.hfFiles.length === 1 &&
+          fileA?.size === segA.length &&
+          fileA?.sha256 === shaA,
+        "Envoi HF : un appel binaire brut par segment, un seul fichier neutre stocké, octets identiques (sha256)"
+      );
+      const dlA = await fetchHfSegment(hfPathA);
+      const dlABuf = Buffer.from(await dlA.arrayBuffer());
+      const dlRangeA = await fetchHfSegment(hfPathA, { range: "bytes=100-199" });
+      const dlRangeBuf = Buffer.from(await dlRangeA.arrayBuffer());
+      const dl416A = await fetchHfSegment(hfPathA, { range: `bytes=${segA.length}-` });
+      check(
+        dlA.status === 200 &&
+          dlABuf.equals(segA) &&
+          dlRangeA.status === 206 &&
+          dlRangeA.headers.get("content-range") === `bytes 100-199/${segA.length}` &&
+          dlRangeBuf.equals(segA.subarray(100, 200)) &&
+          dl416A.status === 416,
+        "Lecture HF avec le jeton côté serveur : segment complet identique, Range relayé (206 + Content-Range), plage hors limite 416"
+      );
+      await mockConfig({ hfDirectFail: true });
+      const segB = crypto.randomBytes(5000);
+      const hfPathB = newHfSegmentPath();
+      const upB = await uploadHfSegment(segB, hfPathB);
+      const stateB = await mockState();
+      const fileB = stateB.hfFiles.find((file) => file.path === hfPathB);
+      const shaB = crypto.createHash("sha256").update(segB).digest("hex");
+      check(
+        upB.mode === "lfs" &&
+          stateB.hits.hfLfsBatch === 1 &&
+          stateB.hits.hfLfsPut === 1 &&
+          stateB.hits.hfCommit === 1 &&
+          stateB.hits.hfAuthFail === 0 &&
+          fileB?.size === segB.length &&
+          fileB?.sha256 === shaB,
+        "Repli LFS : si l'envoi direct est refusé (405), lot LFS -> PUT -> commit NDJSON, fichier final identique (sha256)"
+      );
+      await mockConfig({ hfDirectFail: false });
+      await mockConfig({ hfToken: "hf_autre_jeton_simule" });
+      let authErr = null;
+      try {
+        await uploadHfSegment(Buffer.from("segment"), newHfSegmentPath());
+      } catch (err) {
+        authErr = err;
+      }
+      let authReadErr = null;
+      try {
+        await fetchHfSegment(hfPathA);
+      } catch (err) {
+        authReadErr = err;
+      }
+      await mockConfig({ hfToken: HF_MOCK_TOKEN });
+      let missingSegErr = null;
+      try {
+        await fetchHfSegment(newHfSegmentPath());
+      } catch (err) {
+        missingSegErr = err;
+      }
+      let emptyErr = null;
+      try {
+        await uploadHfSegment(Buffer.alloc(0), newHfSegmentPath());
+      } catch (err) {
+        emptyErr = err;
+      }
+      let badPathErr = null;
+      try {
+        await uploadHfSegment(Buffer.from("x"), "videos/film.mp4");
+      } catch (err) {
+        badPathErr = err;
+      }
+      check(
+        authErr?.hfAuth === true &&
+          authErr.httpStatus === 401 &&
+          /HF_TOKEN/.test(authErr.message || "") &&
+          authReadErr?.hfAuth === true &&
+          missingSegErr?.hfMissing === true &&
+          /vide/i.test(emptyErr?.message || "") &&
+          /invalide/i.test(badPathErr?.message || ""),
+        "Erreurs HF claires : jeton refusé (401, message HF_TOKEN), segment absent (404), segment vide ou chemin non neutre refusé"
+      );
+      globalThis.fetch = savedFetch2;
+
+      // ----- B) Intégration : worker réel -> HF simulé -> lecture publique par proxy tk-cdn -----
+      await mockCall("/__mock/reset", { method: "POST", json: {} });
+      await mockConfig({ hfToken: HF_MOCK_TOKEN, hfDirectFail: false, hfUploadFail: false, hfResolveFail: false });
+      const hfSample = path.join(FULL_DIR, "sample-hf.mp4");
+      const genHf = spawnSync(
+        FFMPEG,
+        [
+          "-y", "-v", "error",
+          "-f", "lavfi", "-i", "testsrc2=size=480x270:rate=25",
+          "-f", "lavfi", "-i", "sine=frequency=440",
+          "-t", "6", "-c:v", "libx264", "-preset", "ultrafast", "-g", "15", "-keyint_min", "15",
+          "-sc_threshold", "0", "-pix_fmt", "yuv420p",
+          "-c:a", "aac", "-b:a", "64k", "-movflags", "+faststart",
+          hfSample,
+        ],
+        { encoding: "utf8" }
+      );
+      const hfNoFast = path.join(FULL_DIR, "sample-hf-nofast.mp4");
+      const genHfNoFast = spawnSync(
+        FFMPEG,
+        [
+          "-y", "-v", "error",
+          "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=15",
+          "-t", "2", "-c:v", "libx264", "-preset", "ultrafast", "-g", "15", "-keyint_min", "15",
+          "-sc_threshold", "0", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "64k",
+          hfNoFast,
+        ],
+        { encoding: "utf8" }
+      );
+      check(
+        genHf.status === 0 && fs.existsSync(hfSample) && genHfNoFast.status === 0 && fs.existsSync(hfNoFast),
+        "Échantillons HF générés : vidéo Fast Start (6 s) et vidéo à index final (2 s)"
+      );
+      const DIR_HF = path.join(FULL_DIR, "run-hf");
+      const DIR_HF_WORKER = path.join(FULL_DIR, "worker-hf");
+      const DIR_HF_LOCAL = path.join(FULL_DIR, "run-hf-local");
+      fs.rmSync(DIR_HF, { recursive: true, force: true });
+      fs.rmSync(DIR_HF_WORKER, { recursive: true, force: true });
+      fs.rmSync(DIR_HF_LOCAL, { recursive: true, force: true });
+      fs.mkdirSync(DIR_HF, { recursive: true });
+      fs.mkdirSync(DIR_HF_WORKER, { recursive: true });
+      fs.mkdirSync(DIR_HF_LOCAL, { recursive: true });
+      const hfEnv = {
+        HF_TOKEN: HF_MOCK_TOKEN,
+        HF_REPO: HF_DEFAULT_REPO,
+        // ad-site reste configuré pour vérifier que Hugging Face est prioritaire.
+        TIKTOK_ADSITE_UPLOAD_URL:
+          "https://ads.tiktok.com/mi/api/v2/i18n/material/image/upload/?aadvid=7721009989862866996&is_compressed=0",
+        TIKTOK_ADSITE_COOKIE: "sessionid_ads=adsite-session; sid_tt_ads=adsite-sid; csrftoken=adsitecsrf",
+        TIKTOK_ADSITE_ADVERTISER_ID: "7721009989862866996",
+        TIKTOK_ADSITE_CDN_HOSTS: "mockcdn.tiktok.test",
+        TIKTOK_ADSITE_BUNDLE_SEGMENTS: "2",
+        TIKTOK_ADSITE_BUNDLE_MB: "1",
+      };
+      serverHf = await startServer(DIR_HF, 3360, hfEnv);
+      const adminHf = makeClient(serverHf.base);
+      const anonHf = makeClient(serverHf.base);
+      eq((await adminHf.login(ADMIN_USER, ADMIN_PASS)).status, 200, "Connexion admin sur le serveur Hugging Face");
+      const wHf = await adminHf.request("POST", "/api/workers", { json: { name: "Worker Hugging Face", concurrency: 1 } });
+      const tokenW = wHf.data?.token || "";
+      const workerIdHf = wHf.data?.worker?.id || "";
+      check(wHf.status === 201 && Boolean(tokenW), "Worker créé pour le stockage Hugging Face");
+      workerHf = await startWorkerProcess(DIR_HF_WORKER, {
+        WORKER_SERVER_URL: serverHf.base,
+        WORKER_TOKEN: tokenW,
+        WORKER_NAME: "Worker Hugging Face",
+        WORKER_CONCURRENCY: "1",
+        WORKER_POLL_MS: "150",
+        WORKER_HEARTBEAT_MS: "400",
+        // HF_TOKEN volontairement absent : le serveur transmet la config HF avec le job.
+      });
+      await waitFor(
+        async () => {
+          const view = (await adminHf.request("GET", "/api/workers")).data?.workers?.find((w) => w.id === workerIdHf);
+          return view?.online;
+        },
+        10_000,
+        "connexion du worker Hugging Face"
+      );
+      const jobHf = await uploadMedia(adminHf, serverHf.base, hfSample, "Film secret Hugging Face.mp4", 2);
+      const idHf = jobHf.id;
+      const jHf = jobHf.job;
+      const dirHfOut = path.join(DIR_HF, "outputs", idHf);
+      const diskHf = JSON.parse(fs.readFileSync(path.join(dirHfOut, "job.json"), "utf8"));
+      const stateHf = await mockState();
+      check(
+        jHf.status === "done" &&
+          jHf.segmentsTotal >= 2 &&
+          jHf.workerName === "Worker Hugging Face" &&
+          diskHf.storage === "hf" &&
+          diskHf.segments.length === jHf.segmentsTotal &&
+          diskHf.segments.every(
+            (segment) =>
+              segment.storage === "hf" &&
+              HF_PATH_RE.test(segment.hfPath) &&
+              !segment.webUri &&
+              !segment.bundle &&
+              Number.isInteger(segment.bytes) &&
+              segment.bytes > 0 &&
+              segment.name === `${idHf}-${String(segment.segment).replace(/\.ts$/, "")}`
+          ) &&
+          new Set(diskHf.segments.map((segment) => segment.hfPath)).size === diskHf.segments.length &&
+          diskHf.segments.every(
+            (segment) =>
+              !segment.hfPath.includes(idHf) &&
+              !/\.ts$|\.mp4$|\.m3u8$|film|secret|video|hugging/i.test(segment.hfPath)
+          ),
+        "Job Hugging Face terminé par le worker : un fichier par segment chiffré, chemins neutres aléatoires, aucun webUri/bundle"
+      );
+      const storedHf = fs.readFileSync(path.join(dirHfOut, "master.m3u8"), "utf8");
+      check(
+        storedHf.startsWith("#EXTM3U") &&
+          storedHf.includes("#EXT-X-KEY:METHOD=AES-128") &&
+          storedHf.includes("seg_00000.ts") &&
+          !/https?:\/\//.test(storedHf) &&
+          !storedHf.includes(".bin") &&
+          !storedHf.includes("huggingface") &&
+          !storedHf.includes("hfPath"),
+        "Playlist stockée : HLS standard chiffrée AES-128 (seg_XXXXX.ts), aucune URL ni chemin Hugging Face"
+      );
+      const totalBytesHf = diskHf.segments.reduce((sum, segment) => sum + segment.bytes, 0);
+      check(
+        stateHf.hfFiles.length === diskHf.segments.length &&
+          stateHf.hfFiles.every(
+            (file) => HF_PATH_RE.test(file.path) && !/\.(ts|mp4|m3u8)$/i.test(file.path) && !/film|secret/i.test(file.path)
+          ) &&
+          diskHf.segments.every((segment) =>
+            stateHf.hfFiles.some((file) => file.path === segment.hfPath && file.size === segment.bytes)
+          ) &&
+          stateHf.hfFiles.reduce((sum, file) => sum + file.size, 0) === totalBytesHf &&
+          stateHf.hits.hfUpload === diskHf.segments.length &&
+          stateHf.hits.adSiteUpload === 0 &&
+          stateHf.adSiteFiles.length === 0 &&
+          stateHf.images.length === 0,
+        "Stockage Hugging Face prioritaire sur ad-site : un fichier .bin par segment sur HF, aucun envoi ad-site ni image Creative"
+      );
+      const localFilesHf = fs.readdirSync(dirHfOut);
+      check(
+        localFilesHf.every((name) => !/\.(ts|mp4|bin)$/i.test(name)) &&
+          !localFilesHf.includes("source") &&
+          !fs.existsSync(path.join(dirHfOut, "source")) &&
+          !fs.existsSync(path.join(DIR_HF_WORKER, "outputs", idHf)),
+        "Aucune vidéo source ni segment .ts conservé sur le disque : pipeline en flux, un seul fichier par segment sur HF"
+      );
+      const contentsHf = await adminHf.request("GET", "/api/contents");
+      const contentHf = contentsHf.data?.contents?.find((content) => content.id === idHf);
+      const shareHf = new URL(contentHf?.publicPlayerUrl || "/", "http://x/").searchParams.get("t") || "";
+      const openHf = await openPublicPlayer(anonHf, idHf, shareHf);
+      const playTokHf = openHf.play?.token || "";
+      check(
+        openHf.res.status === 200 && openHf.play?.state === "ready" && Boolean(playTokHf),
+        "Player public : média Hugging Face prêt avec jeton éphémère lié à l'IP"
+      );
+      const servedHf = await anonHf.request(
+        "GET",
+        `/api/public/player/${idHf}/master.m3u8?t=${encodeURIComponent(playTokHf)}`
+      );
+      const servedHfText = String(servedHf.data || "");
+      const urlsHf = [...new Set(cdnSegmentUrls(servedHfText))];
+      const encPlayTokHf = encodeURIComponent(playTokHf);
+      check(
+        servedHf.status === 200 &&
+          String(servedHf.headers.get("cache-control") || "").includes("no-store") &&
+          servedHfText.includes(
+            `#EXT-X-KEY:METHOD=AES-128,URI="/api/public/player/${idHf}/key?t=${encPlayTokHf}"`
+          ) &&
+          urlsHf.length === diskHf.segments.length &&
+          urlsHf.every((url) => {
+            const segName = url.split("/").pop().split("?")[0];
+            return (
+              /^\/api\/public\/player\/[^/]+\/seg_\d{5}\.ts\?t=/.test(url) &&
+              url === `/api/public/player/${idHf}/${segName}?t=${encPlayTokHf}`
+            );
+          }) &&
+          !/huggingface|\.bin|hf_mock|hfPath/i.test(servedHfText),
+        "Playlist publique HF : segments et clé pointent uniquement vers tk-cdn avec le jeton éphémère, aucune URL/chemin/jeton Hugging Face"
+      );
+      const keyHf = await anonHf.request(
+        "GET",
+        `/api/public/player/${idHf}/key?t=${encodeURIComponent(playTokHf)}`
+      );
+      check(
+        keyHf.status === 200 && Buffer.isBuffer(keyHf.data) && keyHf.data.length === 16,
+        "Clé AES-HF servie séparément par /key avec le jeton de lecture éphémère"
+      );
+      const firstSeg = diskHf.segments[0];
+      const firstUrl = urlsHf.find((url) => url.includes(`/${firstSeg.segment}?`)) || "";
+      const rangeHf = await anonHf.request("GET", firstUrl, { headers: { Range: "bytes=0-99" } });
+      const rangeHeadersHf = JSON.stringify([...rangeHf.headers.entries()]);
+      check(
+        rangeHf.status === 206 &&
+          String(rangeHf.headers.get("content-type") || "") === "video/mp2t" &&
+          String(rangeHf.headers.get("cache-control") || "").includes("no-store") &&
+          String(rangeHf.headers.get("content-range") || "") === `bytes 0-99/${firstSeg.bytes}` &&
+          String(rangeHf.headers.get("x-robots-tag") || "").includes("noindex") &&
+          Buffer.isBuffer(rangeHf.data) &&
+          rangeHf.data.length === 100 &&
+          !/hf_mock|huggingface/i.test(rangeHeadersHf),
+        "Proxy de segment HF : Range relayé (206 + Content-Range), video/mp2t, no-store, aucun en-tête Hugging Face"
+      );
+      let proxyOkHf =
+        keyHf.status === 200 && Buffer.isBuffer(keyHf.data) && keyHf.data.length === 16;
+      const decHf = [];
+      for (let i = 0; i < urlsHf.length && proxyOkHf; i++) {
+        const url = urlsHf[i];
+        const servedSeg = await anonHf.request("GET", url);
+        const storedSeg = diskHf.segments.find((segment) => url.includes(`/${segment.segment}?`));
+        if (
+          servedSeg.status !== 200 ||
+          String(servedSeg.headers.get("content-type") || "") !== "video/mp2t" ||
+          String(servedSeg.headers.get("cache-control") || "").includes("no-store") === false ||
+          !Buffer.isBuffer(servedSeg.data) ||
+          servedSeg.data.length !== storedSeg?.bytes
+        ) {
+          proxyOkHf = false;
+          break;
+        }
+        try {
+          const iv = Buffer.alloc(16);
+          iv.writeUInt32BE(i, 12);
+          const decipher = crypto.createDecipheriv("aes-128-cbc", keyHf.data, iv);
+          const ts = Buffer.concat([decipher.update(servedSeg.data), decipher.final()]);
+          if (ts.length < 100 || ts[0] !== 0x47) proxyOkHf = false;
+          else decHf.push(ts);
+        } catch {
+          proxyOkHf = false;
+        }
+      }
+      const afterHfState = await mockState();
+      check(
+        proxyOkHf &&
+          decHf.length === diskHf.segments.length &&
+          urlsHf.every((url) => !url.includes("huggingface")) &&
+          afterHfState.hits.hfResolve >= diskHf.segments.length + 1 &&
+          afterHfState.hits.hfRange >= 1,
+        "Lecture publique : chaque segment est lu sur HF par tk-cdn avec le jeton serveur, relayé en flux, déchiffré AES-128 par le lecteur (en-tête TS valide)"
+      );
+      const hfDecTsPath = path.join(FULL_DIR, "hf-decrypted.ts");
+      if (decHf.length === diskHf.segments.length) {
+        // Comme pour les bundles ad-site : retire les paquets PSI de tête de
+        // chaque segment (FFmpeg 7 plante sur un TS reconstitué sinon).
+        const cleanedHf = decHf.map((ts) => {
+          let offset = 0;
+          while (offset + 188 <= ts.length && ts[offset] === 0x47) {
+            const pid = ((ts[offset + 1] & 0x1f) << 8) | ts[offset + 2];
+            if (pid === 0 || pid === 17 || pid === 4096) offset += 188;
+            else break;
+          }
+          return ts.subarray(offset);
+        });
+        fs.writeFileSync(hfDecTsPath, Buffer.concat(cleanedHf));
+      }
+      const sourceHashHf = ffmpegDecodedVideoHash(hfSample);
+      const tsHashHf = ffmpegDecodedVideoHash(hfDecTsPath);
+      check(
+        Boolean(sourceHashHf) && tsHashHf === sourceHashHf,
+        "TS de bout en bout : les segments déchiffrés via le proxy tk-cdn donnent exactement les mêmes trames vidéo que la source"
+      );
+      const noTokHf = await anonHf.request("GET", `/api/public/player/${idHf}/${firstSeg.segment}`);
+      const badTokHf = await anonHf.request(
+        "GET",
+        `/api/public/player/${idHf}/${firstSeg.segment}?t=jeton-invalide-0123456789`
+      );
+      const noAuthHls = await anonHf.request("GET", `/hls/${idHf}/${firstSeg.segment}`);
+      check(
+        [noTokHf.status, badTokHf.status].every((status) => status === 401 || status === 403) &&
+          (noAuthHls.status === 401 || noAuthHls.status === 403 || noAuthHls.status === 302),
+        "Protection conservée : segment HF refusé sans jeton de lecture ou avec un mauvais jeton, /hls privé refusé sans session"
+      );
+      const anonHfDirect = await fetch(
+        `${MOCK_BASE}/hf/datasets/${HF_DEFAULT_REPO}/resolve/main/${firstSeg.hfPath}`
+      );
+      check(
+        anonHfDirect.status === 401,
+        "Dépôt Hugging Face privé (simulé) : un accès anonyme au segment est refusé (401)"
+      );
+      const jobHfRes = await adminHf.request("GET", `/api/jobs/${idHf}`);
+      const logsHf = `${serverHf.logs.join("")}\n${workerHf.logs.join("")}`;
+      check(
+        !JSON.stringify(contentsHf.data).includes(HF_MOCK_TOKEN) &&
+          !JSON.stringify(jobHfRes.data).includes(HF_MOCK_TOKEN) &&
+          !openHf.html.includes(HF_MOCK_TOKEN) &&
+          !servedHfText.includes(HF_MOCK_TOKEN) &&
+          !rangeHeadersHf.includes(HF_MOCK_TOKEN) &&
+          !logsHf.includes(HF_MOCK_TOKEN) &&
+          !logsHf.includes("adsite-session") &&
+          !/Unhandled|ERR_UNHANDLED/i.test(logsHf),
+        "Jeton HF jamais exposé : absent des réponses (contenus, job, player, playlist, en-têtes proxy) et des journaux serveur/worker, aucune erreur non gérée"
+      );
+
+      // Refus Wispbyte : une vidéo MP4 à index final (moov en fin de fichier)
+      // ne doit jamais être spoolée sur le disque du serveur en mode HF.
+      serverHfLocal = await startServer(DIR_HF_LOCAL, 3361, hfEnv);
+      const adminHfLocal = makeClient(serverHfLocal.base);
+      eq((await adminHfLocal.login(ADMIN_USER, ADMIN_PASS)).status, 200, "Connexion admin sur le serveur HF local");
+      const noFastId = crypto.randomUUID();
+      const noFastForm = new FormData();
+      noFastForm.append("seg", "2");
+      noFastForm.append("video", new Blob([fs.readFileSync(hfNoFast)], { type: "video/mp4" }), "Index final Wispbyte.mp4");
+      const noFastRes = await fetch(`${serverHfLocal.base}/upload?id=${encodeURIComponent(noFastId)}&seg=2`, {
+        method: "POST",
+        headers: { cookie: adminHfLocal.cookie },
+        body: noFastForm,
+      });
+      const noFastData = await noFastRes.json().catch(() => ({}));
+      const noFastDir = path.join(DIR_HF_LOCAL, "outputs", noFastId);
+      const noFastNames = fs.existsSync(noFastDir) ? fs.readdirSync(noFastDir) : [];
+      let noFastJob = null;
+      try {
+        noFastJob = JSON.parse(fs.readFileSync(path.join(noFastDir, "job.json"), "utf8"));
+      } catch {
+        noFastJob = null;
+      }
+      check(
+        noFastRes.status === 422 &&
+          /Fast Start|worker FFmpeg|Hugging Face/i.test(String(noFastData.error || "")) &&
+          noFastJob?.status === "error" &&
+          Array.isArray(noFastJob?.segments) &&
+          noFastJob.segments.length === 0 &&
+          !noFastNames.includes("source") &&
+          noFastNames.every((name) => name === "job.json"),
+        "Upload Wispbyte en mode HF : vidéo MP4 à index final refusée (422, Fast Start/worker FFmpeg), aucun spool ni fichier source écrit (job en erreur, job.json seul)"
+      );
+    } finally {
+      globalThis.fetch = savedFetch2;
+      appConfig.hf = savedHfConfig;
+      await stopProcess(workerHf?.child);
+      await stopServer(serverHf);
+      await stopServer(serverHfLocal);
+      await mockConfig({ hfToken: HF_MOCK_TOKEN, hfDirectFail: false, hfUploadFail: false, hfResolveFail: false }).catch(() => {});
       await mockCall("/__mock/reset", { method: "POST", json: {} }).catch(() => {});
     }
   }

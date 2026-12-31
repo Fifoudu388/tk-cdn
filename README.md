@@ -1,6 +1,6 @@
 # tk-cdn
 
-Convertit une vidéo en HLS chiffré AES-128, regroupe les segments dans des bundles BMP 24 bits envoyés sur le stockage ad-site de TikTok (comme Vodix) et les lit directement par plages Range depuis les URLs TikTok signées, sans service worker.
+Convertit une vidéo en HLS chiffré AES-128 et stocke les nouveaux médias par segments sur un dépôt dataset Hugging Face privé (`snapttkk/tk-cdn`), relayés par tk-cdn sans exposer le jeton. L'ancien stockage ad-site TikTok (bundles BMP 24 bits) reste lu pour les médias existants.
 
 > Projet de démonstration, à but éducatif uniquement.
 
@@ -27,6 +27,16 @@ Ouvrir http://localhost:3000 : la page d'accueil publique s'affiche. Cliquer sur
 Toute la configuration passe par des variables d'environnement (voir `.env.example`). Le fichier `.env` reste local et n'est jamais commité. `ADMIN_USER` et `ADMIN_PASSWORD` sont obligatoires : sans eux, le serveur refuse de démarrer avec un message clair. TikTok est obligatoire. Dropbox est facultatif : sans `DROPBOX_APP_KEY`, `DROPBOX_APP_SECRET` et `DROPBOX_REFRESH_TOKEN`, l'application fonctionne normalement et l'envoi Dropbox est simplement indiqué comme non configuré.
 
 Le cookie se copie depuis une session connectée sur business.tiktok.com (outils de développement → onglet Réseau → en-tête `Cookie`). Le jeton CSRF est extrait du cookie `csrftoken` s'il n'est pas renseigné. L'`org_id` est l'identifiant du Business Center (pas celui du compte annonceur).
+
+## Stockage Hugging Face des nouveaux médias
+
+Quand `HF_TOKEN` est renseigné (et `HF_REPO`, défaut `snapttkk/tk-cdn`), les nouveaux uploads utilisent Hugging Face **avant** ad-site et la bibliothèque Creative :
+
+- **Un fichier par segment chiffré** : FFmpeg découpe et chiffre déjà en HLS AES-128 (~6 s par segment, clé servie séparément par `/key/<id>`). Chaque petit fichier TS chiffré est envoyé seul dans le dépôt dataset privé sous un chemin neutre aléatoire `d/<16 hex>/<32 hex>.bin` (aucun `.ts`/`.mp4`, aucun titre ni nom de film). La vidéo entière n'est jamais stockée en un fichier.
+- **Jeton côté serveur uniquement** : `HF_TOKEN` n'est jamais envoyé au navigateur ni mis dans une URL. `master.m3u8` et les playlists réécrites pointent vers `/api/public/player/<id>/seg_XXXXX.ts?t=<jeton éphémère>` (ou `/hls/...` en privé) ; tk-cdn télécharge le segment sur Hugging Face avec le jeton et le renvoie en flux, sans écriture disque. La clé AES reste servie séparément par `/api/public/player/<id>/key?t=...`, avec la même protection de lecture éphémère liée à l'IP (4 h).
+- **Upload sans stocker la source sur Wispbyte** : le chemin recommandé est le **worker FFmpeg Altare** (ou le worker local intégré côté serveur) : la vidéo source est lue/tamponnée en flux ou sur le disque du worker, segmentée, puis chaque segment est envoyé sur HF ; le serveur tk-cdn ne stocke jamais la vidéo source entière. En mode HF, un MP4 à index final (moov en fin de fichier) qui exigerait un stockage complet sur le disque du serveur est refusé avec un message clair (HTTP 422) : réexporter en « Fast Start » ou passer par le worker FFmpeg. L'upload direct navigateur → HF n'est pas utilisé car il stockerait la vidéo entière non chiffrée, contraire à l'exigence d'un fichier par segment chiffré.
+- **Configuration** : `HF_TOKEN` (jeton Hugging Face avec droit write sur le dépôt privé) et `HF_REPO` (`snapttkk/tk-cdn` par défaut) à ajouter dans les variables d'environnement Wispbyte, puis redéployer. Le worker Altare reçoit la configuration HF du Dashboard avec chaque job (le `HF_TOKEN` du worker est optionnel) mais doit être mis à jour vers la nouvelle version du paquet worker (`tk update` ou mise à jour depuis le Dashboard) car `lib/huggingface.js` fait partie du paquet.
+- **Sans `HF_TOKEN`** : le comportement existant est conservé (ad-site si `TIKTOK_ADSITE_UPLOAD_URL` est configuré, sinon bibliothèque Creative PNG). Les médias ad-site existants (bundles BMP, `#EXT-X-BYTERANGE`) restent lisibles sans changement.
 
 ## Connexion et comptes
 

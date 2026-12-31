@@ -19,6 +19,11 @@ const images = new Map(); // webUri -> { webUri, fileId, name, uploadName, bytes
 const files = new Map(); // remotePath -> { bytes, modified }
 // Fichiers .image du stockage ad-site simulé (p16/p19-ad-site-sign-*.tiktokcdn.com).
 const adSiteFiles = new Map(); // key -> { bytes, name, createdAt, orgId, advertiserId }
+// Dépôt dataset Hugging Face simulé : chemin neutre -> { bytes, createdAt }.
+const hfFiles = new Map();
+// Objets LFS envoyés avant le commit : oid -> { bytes }.
+const hfLfs = new Map();
+const HF_MOCK_TOKEN_DEFAULT = "hf_mock_token_test_0123456789";
 // Images de la Creative Library TikTok Ads (simulation Ads Manager) :
 // material_id -> { id, name, webUri, imageUrl, source }
 const creativeImages = new Map();
@@ -33,6 +38,14 @@ const hits = {
   imageCreate: 0,
   imageDelete: 0,
   adSiteUpload: 0,
+  hfUpload: 0,
+  hfLfsBatch: 0,
+  hfLfsPut: 0,
+  hfCommit: 0,
+  hfResolve: 0,
+  hfRange: 0,
+  hfAuthFail: 0,
+  hfInvalid: 0,
   adSiteInvalid: 0,
   adSiteCreate: 0,
   adSiteRange: 0,
@@ -82,6 +95,11 @@ const config = {
   adSiteOmitUrl: false,
   // Durée de validité des liens signés renvoyés (secondes ; négatif = expiré).
   adSiteExpiresSeconds: 365 * 24 * 3600,
+  // Stockage Hugging Face simulé (dépôt privé : tout exige le Bearer).
+  hfToken: HF_MOCK_TOKEN_DEFAULT,
+  hfUploadFail: false,
+  hfDirectFail: false,
+  hfResolveFail: false,
   // Creative Library TikTok Ads (simulation Ads Manager).
   adsListFail: false,
   adsListRateLimitOnce: false,
@@ -346,6 +364,11 @@ const server = http.createServer(async (req, res) => {
           modified: entry.modified,
         })),
         creativeImages: [...creativeImages.values()].map((image) => ({ ...image })),
+        hfFiles: [...hfFiles.entries()].map(([path, entry]) => ({
+          path,
+          size: entry.bytes.length,
+          sha256: crypto.createHash("sha256").update(entry.bytes).digest("hex"),
+        })),
         adSiteFiles: [...adSiteFiles.entries()].map(([path, entry]) => ({
           path,
           size: entry.bytes.length,
@@ -449,6 +472,8 @@ const server = http.createServer(async (req, res) => {
       images.clear();
       files.clear();
       adSiteFiles.clear();
+      hfFiles.clear();
+      hfLfs.clear();
       creativeImages.clear();
       nextImage = 1;
       nextFileId = 1001;
@@ -459,6 +484,14 @@ const server = http.createServer(async (req, res) => {
       hits.imageCreate = 0;
       hits.imageDelete = 0;
       hits.adSiteUpload = 0;
+      hits.hfUpload = 0;
+      hits.hfLfsBatch = 0;
+      hits.hfLfsPut = 0;
+      hits.hfCommit = 0;
+      hits.hfResolve = 0;
+      hits.hfRange = 0;
+      hits.hfAuthFail = 0;
+      hits.hfInvalid = 0;
       hits.adSiteInvalid = 0;
       hits.adSiteCreate = 0;
       hits.adSiteRange = 0;
@@ -495,6 +528,10 @@ const server = http.createServer(async (req, res) => {
         adSiteReencodeBmpOnce: false,
         adSiteOmitUrl: false,
         adSiteExpiresSeconds: 365 * 24 * 3600,
+        hfToken: HF_MOCK_TOKEN_DEFAULT,
+        hfUploadFail: false,
+        hfDirectFail: false,
+        hfResolveFail: false,
         adsListFail: false,
         adsListRateLimitOnce: false,
         adsSessionExpired: false,
@@ -1013,6 +1050,136 @@ const server = http.createServer(async (req, res) => {
         "Dropbox-API-Result": JSON.stringify({ size: entry.bytes.length }),
       });
       return res.end(entry.bytes);
+    }
+
+    // ----- Hugging Face dataset privé (simulation) -----
+    const hfAuthOk = () => {
+      const auth = String(req.headers.authorization || "");
+      const ok = auth === `Bearer ${config.hfToken}`;
+      if (!ok) hits.hfAuthFail++;
+      return ok;
+    };
+    if (pathname === "/hf" || pathname.startsWith("/hf/")) {
+      const hfMethod = req.method || "GET";
+      // Envoi direct d'un fichier : POST /api/datasets/<repo>/upload/main/<chemin>
+      const uploadMatch = /^\/hf\/api\/datasets\/([^/]+\/[^/]+)\/upload\/main\/(.+)$/.exec(pathname);
+      if (uploadMatch && hfMethod === "POST") {
+        const body = await readBody(req);
+        if (!hfAuthOk()) return json(res, 401, { error: "Invalid username or password." });
+        const hfPath = decodeURIComponent(uploadMatch[2]);
+        if (!/^d\/[0-9a-f]{16}\/[0-9a-f]{32}\.bin$/.test(hfPath)) {
+          hits.hfInvalid++;
+          return json(res, 400, { error: "Invalid path" });
+        }
+        if (config.hfUploadFail) return json(res, 500, { error: "simulated upload failure" });
+        if (config.hfDirectFail) return json(res, 405, { error: "method not allowed" });
+        hfFiles.set(hfPath, { bytes: body, createdAt: Date.now() });
+        hits.hfUpload++;
+        return json(res, 200, { ok: true, path: hfPath });
+      }
+      // Commit NDJSON (protocole LFS) : POST /api/datasets/<repo>/commit/main
+      const commitMatch = /^\/hf\/api\/datasets\/([^/]+\/[^/]+)\/commit\/main$/.exec(pathname);
+      if (commitMatch && hfMethod === "POST") {
+        const body = await readBody(req);
+        if (!hfAuthOk()) return json(res, 401, { error: "Invalid username or password." });
+        const lines = body.toString("utf8").split("\n").filter(Boolean);
+        const added = [];
+        for (const line of lines) {
+          let item = null;
+          try {
+            item = JSON.parse(line);
+          } catch {
+            continue;
+          }
+          if (item?.key !== "lfsFile" || !item.value) continue;
+          const { path: hfPath, oid } = item.value;
+          if (!/^d\/[0-9a-f]{16}\/[0-9a-f]{32}\.bin$/.test(String(hfPath || ""))) {
+            hits.hfInvalid++;
+            return json(res, 400, { error: "Invalid path" });
+          }
+          const pending = hfLfs.get(String(oid || ""));
+          if (!pending) return json(res, 404, { error: "LFS object not found" });
+          hfFiles.set(hfPath, { bytes: pending.bytes, createdAt: Date.now() });
+          added.push(hfPath);
+        }
+        hits.hfCommit++;
+        return json(res, 200, { ok: true, added });
+      }
+      // Lot LFS : POST /datasets/<repo>.git/info/lfs/objects/batch
+      const batchMatch = /^\/hf\/datasets\/([^/]+\/[^/]+)\.git\/info\/lfs\/objects\/batch$/.exec(pathname);
+      if (batchMatch && hfMethod === "POST") {
+        const body = await readBody(req);
+        if (!hfAuthOk()) return json(res, 401, { error: "Invalid username or password." });
+        let data = {};
+        try {
+          data = JSON.parse(body.toString("utf8") || "{}");
+        } catch {}
+        hits.hfLfsBatch++;
+        const objects = (Array.isArray(data.objects) ? data.objects : []).map((object) => ({
+          oid: String(object?.oid || ""),
+          size: Number(object?.size) || 0,
+          actions: {
+            upload: {
+              href: `http://127.0.0.1:${PORT}/hf/lfs-upload/${encodeURIComponent(String(object?.oid || ""))}`,
+              header: { "x-mock-lfs": "1" },
+            },
+          },
+        }));
+        return json(res, 200, { transfer: "basic", objects });
+      }
+      // Envoi d'un objet LFS : PUT /lfs-upload/<oid>
+      const putMatch = /^\/hf\/lfs-upload\/([0-9a-f]+)$/.exec(pathname);
+      if (putMatch && hfMethod === "PUT") {
+        const body = await readBody(req);
+        hfLfs.set(putMatch[1], { bytes: body });
+        hits.hfLfsPut++;
+        const etag = `"${crypto.createHash("md5").update(body).digest("hex")}"`;
+        res.writeHead(200, { ETag: etag, "Content-Length": 0 });
+        return res.end();
+      }
+      // Lecture : GET /datasets/<repo>/resolve/main/<chemin> (Bearer obligatoire)
+      const resolveMatch = /^\/hf\/datasets\/([^/]+\/[^/]+)\/resolve\/main\/(.+)$/.exec(pathname);
+      if (resolveMatch && (hfMethod === "GET" || hfMethod === "HEAD")) {
+        if (!hfAuthOk()) return json(res, 401, { error: "Invalid username or password." });
+        hits.hfResolve++;
+        if (config.hfResolveFail) return json(res, 500, { error: "simulated resolve failure" });
+        const hfPath = decodeURIComponent(resolveMatch[2]);
+        const entry = hfFiles.get(hfPath);
+        if (!entry) return json(res, 404, { error: "Entry not found" });
+        const bytes = entry.bytes;
+        const total = bytes.length;
+        const rangeHeader = typeof req.headers.range === "string" ? req.headers.range.trim() : "";
+        const rangeMatch = /^bytes=(\d*)-(\d*)$/.exec(rangeHeader);
+        if (rangeMatch) {
+          hits.hfRange++;
+          const start = rangeMatch[1] === "" ? Math.max(0, total - Number(rangeMatch[2] || 0)) : Number(rangeMatch[1]);
+          const end = rangeMatch[1] === "" || rangeMatch[2] === "" ? total - 1 : Number(rangeMatch[2]);
+          if (!Number.isFinite(start) || !Number.isFinite(end) || start > end || start >= total) {
+            res.writeHead(416, {
+              "Content-Type": "application/json",
+              "Content-Range": `bytes */${total}`,
+            });
+            return res.end(JSON.stringify({ error: "invalid range" }));
+          }
+          const stop = Math.min(end, total - 1);
+          const part = bytes.subarray(start, stop + 1);
+          res.writeHead(206, {
+            "Content-Type": "application/octet-stream",
+            "Content-Length": part.length,
+            "Content-Range": `bytes ${start}-${stop}/${total}`,
+            "Accept-Ranges": "bytes",
+            "x-mock-hf": "1",
+          });
+          return res.end(hfMethod === "HEAD" ? undefined : part);
+        }
+        res.writeHead(200, {
+          "Content-Type": "application/octet-stream",
+          "Content-Length": total,
+          "Accept-Ranges": "bytes",
+          "x-mock-hf": "1",
+        });
+        return res.end(hfMethod === "HEAD" ? undefined : bytes);
+      }
     }
 
     return text(res, 404, `Route mock inconnue : ${req.method} ${pathname}`);
