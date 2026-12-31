@@ -151,7 +151,7 @@
     if (state.loading) return;
     state.loading = true;
     try {
-      const response = await fetch("/api/tiktok/sweep", { cache: "no-store" });
+      const response = await fetch("/api/catalog/sweep", { cache: "no-store" });
       const payload = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(payload.error || `Erreur HTTP ${response.status}`);
       showError("");
@@ -179,7 +179,7 @@
     if (restartBtn) restartBtn.disabled = true;
     showError("");
     try {
-      const response = await fetch("/api/tiktok/sweep", {
+      const response = await fetch("/api/catalog/sweep", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ restart: Boolean(restart) }),

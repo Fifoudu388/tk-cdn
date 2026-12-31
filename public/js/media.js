@@ -98,8 +98,8 @@
     loading: false,
     username: "",
     userRole: "user",
-    dropboxConfigured: false,
-    dropboxBackupIntervalMinutes: 30,
+    backupConfigured: false,
+    backupIntervalMinutes: 30,
     currentFolderId: null, // null = racine, "unfiled", "trash" ou id de dossier
     selection: null, // { kind: "folder" | "item" | "special", id }
     openItemId: null,
@@ -224,7 +224,7 @@
       '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 20h4l10.5-10.5a2.1 2.1 0 0 0-3-3L5 17v3ZM13.5 6.5l4 4" /></svg>',
     move:
       '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 7.5a2 2 0 0 1 2-2h4l2 2h7a2 2 0 0 1 2 2v7.5a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2V7.5Z" /><path d="M12 10.5v5m0 0-2-2m2 2 2-2" /></svg>',
-    dropbox:
+    backup:
       '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 18a4.5 4.5 0 0 1-.9-8.9 6 6 0 0 1 11.6 1.4A3.8 3.8 0 0 1 17 18H7Zm5-3v-6m0 0-2.5 2.5M12 9l2.5 2.5" /></svg>',
     archive:
       '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v11m0 0 4-4m-4 4-4-4M5 19h14" /></svg>',
@@ -393,8 +393,8 @@
       }
       if (payload.user?.username) state.username = payload.user.username;
       if (payload.user?.role) state.userRole = payload.user.role;
-      state.dropboxConfigured = Boolean(payload.dropboxConfigured);
-      state.dropboxBackupIntervalMinutes = Number(payload.dropboxBackupIntervalMinutes) || 30;
+      state.backupConfigured = Boolean(payload.backupConfigured);
+      state.backupIntervalMinutes = Number(payload.backupIntervalMinutes) || 30;
       state.loaded = true;
       state.loadedAt = Date.now();
       state.libraryUpdatedAt = payload.libraryUpdatedAt ?? null;
@@ -634,7 +634,7 @@
       : item.folderPath?.length
         ? item.folderPath.map((folder) => folder.name).join(" › ")
         : "Sans dossier";
-    const typeLabel = item.origin === "library" ? "Archive" : "Vidéo";
+    const typeLabel = item.origin === "online" ? "Archive" : "Vidéo";
     const sizeLabel = formatSize(item.size) || "—";
     const dateLabel = item.createdAt ? formatDate(item.createdAt) : "—";
     const mobileMeta = [
@@ -1303,10 +1303,10 @@
             ${
               item.archivable
                 ? `<button type="button" class="btn secondary btn-sm" data-action="archive">${ICON.archive}<span>Télécharger l'archive</span></button>
-                   <button type="button" class="btn ghost btn-sm" data-action="dropbox" ${!state.dropboxConfigured || item.dropbox?.status === "sending" ? "disabled" : ""}>${ICON.dropbox}<span>${
-                     item.dropbox?.status === "sending"
+                   <button type="button" class="btn ghost btn-sm" data-action="backup" ${!state.backupConfigured || item.backup?.status === "sending" ? "disabled" : ""}>${ICON.backup}<span>${
+                     item.backup?.status === "sending"
                        ? "Sauvegarde…"
-                       : item.dropbox?.status === "sent"
+                       : item.backup?.status === "sent"
                          ? "Mettre à jour la sauvegarde"
                          : "Sauvegarder en ligne"
                    }</span></button>`
@@ -1410,7 +1410,7 @@
             </div>
             <div class="media-poster-actions">
               <button type="button" class="btn secondary btn-sm" data-action="cover-upload">${ICON.upload}<span>${item.coverUrl ? "Changer l'image" : "Choisir une image"}</span></button>
-              <button type="button" class="btn ghost btn-sm" data-action="cover-tiktok" ${segments.length === 0 ? "disabled" : ""} title="${segments.length === 0 ? "Aucune image disponible" : "Extraire une image fixe de la vidéo"}">${ICON.image}<span>Depuis la vidéo</span></button>
+              <button type="button" class="btn ghost btn-sm" data-action="cover-video" ${segments.length === 0 ? "disabled" : ""} title="${segments.length === 0 ? "Aucune image disponible" : "Extraire une image fixe de la vidéo"}">${ICON.image}<span>Depuis la vidéo</span></button>
               ${item.coverUrl ? `<button type="button" class="btn ghost btn-sm" data-action="cover-remove">Retirer</button>` : ""}
             </div>
             <input type="file" id="mediaCoverInput" accept="image/*" hidden />
@@ -1753,27 +1753,27 @@
   }
 
   async function sendBackup(item) {
-    if (!state.dropboxConfigured) {
+    if (!state.backupConfigured) {
       toast(
         "La sauvegarde en ligne n'est pas configurée sur le serveur.",
         "error"
       );
       return;
     }
-    item.dropbox = { ...(item.dropbox || {}), status: "sending", error: null };
+    item.backup = { ...(item.backup || {}), status: "sending", error: null };
     render();
     try {
-      const response = await fetch(`/api/contents/${encodeURIComponent(item.id)}/dropbox`, {
+      const response = await fetch(`/api/contents/${encodeURIComponent(item.id)}/backup`, {
         method: "POST",
       });
       const payload = await response.json().catch(() => ({}));
-      if (payload.dropbox) item.dropbox = payload.dropbox;
+      if (payload.backup) item.backup = payload.backup;
       if (!response.ok) throw new Error(payload.error || `Erreur HTTP ${response.status}`);
       render();
       toast("Archive sauvegardée en ligne.", "ok");
     } catch (err) {
-      if (!item.dropbox || item.dropbox.status !== "error") {
-        item.dropbox = { ...(item.dropbox || {}), status: "error", error: err.message };
+      if (!item.backup || item.backup.status !== "error") {
+        item.backup = { ...(item.backup || {}), status: "error", error: err.message };
       }
       render();
       toast("Impossible d'enregistrer la sauvegarde pour le moment, réessaie plus tard.", "error");
@@ -2031,16 +2031,16 @@
     }
     if (item.archivable) {
       entries.push({ separator: true });
-      const dropboxSending = item.dropbox?.status === "sending";
+      const backupSending = item.backup?.status === "sending";
       entries.push({
-        label: dropboxSending
+        label: backupSending
           ? "Sauvegarde…"
-          : item.dropbox?.status === "sent"
+          : item.backup?.status === "sent"
             ? "Mettre à jour la sauvegarde"
             : "Sauvegarder en ligne",
-        icon: ICON.dropbox,
-        disabled: !state.dropboxConfigured || dropboxSending,
-        hint: state.dropboxConfigured
+        icon: ICON.backup,
+        disabled: !state.backupConfigured || backupSending,
+        hint: state.backupConfigured
           ? "Enregistrer l'archive de sauvegarde en ligne"
           : "Sauvegarde en ligne non configurée sur le serveur.",
         onClick: () => sendBackup(item),
@@ -2415,7 +2415,7 @@
     button.classList.add("is-loading");
     try {
       const response = await fetch(
-        `/api/media/${encodeURIComponent(item.id)}/cover/from-tiktok`,
+        `/api/media/${encodeURIComponent(item.id)}/cover/from-video`,
         {
           method: "POST",
           headers: { "Content-Type": "application/json" },
@@ -2751,7 +2751,7 @@
       if (item) exportArchive(item);
       return;
     }
-    if (action === "dropbox") {
+    if (action === "backup") {
       if (item) sendBackup(item);
       return;
     }
@@ -2772,7 +2772,7 @@
       $("mediaCoverInput")?.click();
       return;
     }
-    if (action === "cover-tiktok") {
+    if (action === "cover-video") {
       if (item) openCoverDialog(item);
       return;
     }

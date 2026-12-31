@@ -846,8 +846,8 @@ function mediaSnapshot(payload) {
         segmentsTotal: item.segmentsTotal || 0,
         coverUrl: item.coverUrl ? item.coverUrl.replace(/\?v=\d+/, "?v=*") : null,
         coverMissing: Boolean(item.coverMissing),
-        dropboxStatus: item.dropbox?.status || null,
-        dropboxOutdated: item.dropbox?.outdated ?? null,
+        backupStatus: item.backup?.status || null,
+        backupOutdated: item.backup?.outdated ?? null,
       }))
       .sort((a, b) => a.id.localeCompare(b.id)),
   };
@@ -867,15 +867,15 @@ function contentsSnapshot(payload) {
       playerUrl: content.playerUrl || null,
       publicPlayerUrl: content.publicPlayerUrl || null,
       archivable: Boolean(content.archivable),
-      dropbox: content.dropbox
+      backup: content.backup
         ? {
-            status: content.dropbox.status,
-            outdated: Boolean(content.dropbox.outdated),
-            path: content.dropbox.path || null,
-            filename: content.dropbox.filename || null,
-            size: content.dropbox.size ?? null,
-            uploadedAt: content.dropbox.uploadedAt ?? null,
-            automatic: Boolean(content.dropbox.automatic),
+            status: content.backup.status,
+            outdated: Boolean(content.backup.outdated),
+            path: content.backup.path || null,
+            filename: content.backup.filename || null,
+            size: content.backup.size ?? null,
+            uploadedAt: content.backup.uploadedAt ?? null,
+            automatic: Boolean(content.backup.automatic),
           }
         : null,
     }))
@@ -968,8 +968,8 @@ try {
   const anon = makeClient(server1.base, IP_A);
   eq((await anon.request("GET", "/api/media")).status, 401, "GET /api/media sans session refusé (401)");
   eq((await anon.request("GET", "/api/media/00000000-0000-4000-8000-000000000000/cover")).status, 401, "GET couverture sans session refusé (401)");
-  eq((await anon.request("POST", "/api/contents/dropbox/restore")).status, 401, "POST restauration sans session refusé (401)");
-  eq((await anon.request("POST", "/api/dropbox/backup")).status, 401, "POST sauvegarde état sans session refusé (401)");
+  eq((await anon.request("POST", "/api/contents/backup/restore")).status, 401, "POST restauration sans session refusé (401)");
+  eq((await anon.request("POST", "/api/backup/save")).status, 401, "POST sauvegarde état sans session refusé (401)");
 
   console.log("1b. Sécurité : en-têtes, révocation de session, frein de connexion");
   const loginPageRes = await fetch(`${server1.base}/login`);
@@ -2244,7 +2244,7 @@ try {
   const coverABytesAfterChange = coverRes.data;
   check(coverRes.status === 200 && coverABytesAfterChange.length > 100, "Nouvelle couverture A servie depuis TikTok");
 
-  res = await admin1.request("POST", `/api/media/${idA}/cover/from-tiktok`, { json: { segmentIndex: 0 } });
+  res = await admin1.request("POST", `/api/media/${idA}/cover/from-video`, { json: { segmentIndex: 0 } });
   if (!(res.status === 200 && res.data.ok)) {
     console.log("  from-tiktok:", res.status, JSON.stringify(res.data));
   }
@@ -2336,11 +2336,11 @@ try {
   const coverBBytes = coverB.data;
 
   console.log("5. Sauvegarde Dropbox (archive par contenu + état complet)");
-  res = await admin1.request("POST", `/api/contents/${idA}/dropbox`);
-  check(res.status === 200 && res.data.dropbox?.status === "sent", "Envoi de l'archive A sur Dropbox");
-  res = await admin1.request("POST", `/api/contents/${idB}/dropbox`);
-  check(res.status === 200 && res.data.dropbox?.status === "sent", "Envoi de l'archive B sur Dropbox");
-  res = await admin1.request("POST", "/api/dropbox/backup");
+  res = await admin1.request("POST", `/api/contents/${idA}/backup`);
+  check(res.status === 200 && res.data.backup?.status === "sent", "Envoi de l'archive A sur Dropbox");
+  res = await admin1.request("POST", `/api/contents/${idB}/backup`);
+  check(res.status === 200 && res.data.backup?.status === "sent", "Envoi de l'archive B sur Dropbox");
+  res = await admin1.request("POST", "/api/backup/save");
   check(res.status === 200 && res.data.state?.status === "sent", "Sauvegarde manuelle de l'état complet sur Dropbox");
   state = await mockState();
   const remotePaths = state.files.map((file) => file.path);
@@ -2390,10 +2390,10 @@ try {
   check(Boolean(stateUsers.users.find((u) => u.username === BOB_USER)?.passwordHash), "Hash de bob présent dans la sauvegarde");
 
   await mockConfig({ dropboxFail: true });
-  res = await admin1.request("POST", "/api/dropbox/backup");
+  res = await admin1.request("POST", "/api/backup/save");
   check(res.status >= 500 && /sauvegarde/i.test(res.data?.error || "") && !/Dropbox|TikTok/i.test(res.data?.error || ""), "Échec de la sauvegarde en ligne : erreur générique sans nom de service");
   await mockConfig({ dropboxFail: false });
-  res = await admin1.request("POST", "/api/dropbox/backup");
+  res = await admin1.request("POST", "/api/backup/save");
   eq(res.status, 200, "Sauvegarde d'état relancée après panne Dropbox simulée");
 
   // Empreinte de l'état serveur 1 avant la panne simulée.
@@ -2404,7 +2404,7 @@ try {
   const bobSnap1 = mediaSnapshot((await bob1.request("GET", "/api/media")).data);
   const coverAValidated = coverABytesFinal;
   const restoreBeforeStop = await admin1.request("GET", "/api/contents");
-  check(restoreBeforeStop.data.contents.filter((c) => c.id === idA || c.id === idB).every((c) => c.dropbox?.status === "sent" && c.dropbox?.outdated === false), "Contenus A et B marqués « envoyé » et à jour avant restauration");
+  check(restoreBeforeStop.data.contents.filter((c) => c.id === idA || c.id === idB).every((c) => c.backup?.status === "sent" && c.backup?.outdated === false), "Contenus A et B marqués « envoyé » et à jour avant restauration");
 
   console.log("6. Serveur vierge 2 : restauration complète depuis Dropbox");
   await stopServer(server1);
@@ -2457,12 +2457,12 @@ try {
     !fs.existsSync(path.join(DIR2, "outputs", idA)) && !fs.existsSync(path.join(DIR2, "outputs", idB)),
     "Aucun contenu importé sur le disque par l'import refusé"
   );
-  res = await bob2.request("POST", "/api/contents/dropbox/restore");
+  res = await bob2.request("POST", "/api/contents/backup/restore");
   eq(res.status, 403, "Restauration Dropbox refusée pour un non-admin (403)");
-  res = await bob2.request("POST", "/api/dropbox/backup");
+  res = await bob2.request("POST", "/api/backup/save");
   eq(res.status, 403, "Sauvegarde d'état refusée pour un non-admin (403)");
 
-  res = await admin2.request("POST", "/api/contents/dropbox/restore");
+  res = await admin2.request("POST", "/api/contents/backup/restore");
   check(res.status === 200 && res.data.ok, "Restauration admin depuis Dropbox réussie");
   const restored = res.data;
   eq((restored.recovered || []).length, 2, "Deux contenus récupérés depuis Dropbox");
@@ -2739,7 +2739,7 @@ try {
   const admin3 = makeClient(server3.base);
   eq((await admin3.login(ADMIN_USER, ADMIN_PASS)).status, 200, "Connexion admin sur le serveur vierge 3");
   await mockConfig({ tiktokUploadFail: true });
-  res = await admin3.request("POST", "/api/contents/dropbox/restore");
+  res = await admin3.request("POST", "/api/contents/backup/restore");
   check(res.status === 200 && res.data.ok, "Restauration réussie malgré la couverture A disparue et l'échec de réenvoi");
   eq((res.data.recovered || []).length, 2, "Les deux contenus sont restaurés malgré la couverture disparue");
   eq((res.data.failed || []).length, 0, "Aucun contenu en échec à cause de la couverture");
@@ -2756,7 +2756,7 @@ try {
   const playlist3 = await admin3.request("GET", `/hls/${idA}/master.m3u8`);
   check(playlist3.status === 200, "Lecture de A toujours fonctionnelle sans sa couverture");
   await mockConfig({ tiktokUploadFail: false });
-  res = await admin3.request("POST", "/api/contents/dropbox/restore");
+  res = await admin3.request("POST", "/api/contents/backup/restore");
   if (!(res.status === 200 && res.data.ok)) {
     console.log("  restore2:", res.status, JSON.stringify(res.data));
   } else if ((res.data.stateRestored?.coversMissing || []).length > 0) {
@@ -2777,7 +2777,7 @@ try {
   });
   const admin4 = makeClient(server4.base);
   eq((await admin4.login(ADMIN_USER, ADMIN_PASS)).status, 200, "Connexion admin sur le serveur 4 (TTL court)");
-  res = await admin4.request("POST", "/api/contents/dropbox/restore");
+  res = await admin4.request("POST", "/api/contents/backup/restore");
   check(res.status === 200 && res.data.ok, "Restauration du serveur 4 depuis Dropbox");
   const anon4 = makeClient(server4.base, IP_A);
   const visit4 = await openPublicPlayer(anon4, idA, tokenA);
@@ -4655,7 +4655,7 @@ try {
   );
 
   // Restauration manuelle admin : la configuration des workers fait partie de l'état restauré.
-  res = await admin8.request("POST", "/api/contents/dropbox/restore");
+  res = await admin8.request("POST", "/api/contents/backup/restore");
   check(
     res.status === 200 && res.data?.ok &&
       res.data?.stateRestored?.workers === remoteAfterFresh.parsed.workers.length,
@@ -4754,19 +4754,19 @@ try {
   console.log("7i. Boutons Tout envoyer et Tout récupérer de l'onglet Workers");
   res = await admin7.request("GET", "/api/workers");
   check(
-    res.status === 200 && res.data?.dropboxConfigured === true && res.data?.tiktokConfigured === true,
+    res.status === 200 && res.data?.backupConfigured === true && res.data?.publisherConfigured === true,
     "GET /api/workers expose l'état Dropbox et TikTok pour les actions de sauvegarde"
   );
   const dir7WorkersCount = JSON.parse(
     fs.readFileSync(path.join(DIR7, "data", "workers.json"), "utf8")
   ).workers.length;
-  res = await bob7.request("POST", "/api/dropbox/backup");
+  res = await bob7.request("POST", "/api/backup/save");
   eq(res.status, 403, "Tout envoyer refusé à un compte non-admin (403)");
-  res = await bob7.request("POST", "/api/contents/dropbox/restore");
+  res = await bob7.request("POST", "/api/contents/backup/restore");
   eq(res.status, 403, "Tout récupérer refusé à un compte non-admin (403)");
 
   const beforeSendAll = Date.now();
-  res = await admin7.request("POST", "/api/dropbox/backup");
+  res = await admin7.request("POST", "/api/backup/save");
   const sendAllState = res.data?.state || {};
   check(
     res.status === 200 && res.data?.ok && sendAllState.status === "sent" &&
@@ -4786,19 +4786,19 @@ try {
   );
 
   await mockConfig({ dropboxFail: true });
-  res = await admin7.request("POST", "/api/dropbox/backup");
+  res = await admin7.request("POST", "/api/backup/save");
   check(
     res.status >= 500 && /sauvegarde/i.test(res.data?.error || "") && !/Dropbox|TikTok/i.test(res.data?.error || ""),
     "Tout envoyer : erreur générique si la sauvegarde en ligne échoue"
   );
-  res = await admin7.request("POST", "/api/contents/dropbox/restore");
+  res = await admin7.request("POST", "/api/contents/backup/restore");
   check(
     res.status >= 500 && /sauvegarde/i.test(res.data?.error || "") && !/Dropbox|TikTok/i.test(res.data?.error || ""),
     "Tout récupérer : erreur générique si la sauvegarde en ligne échoue"
   );
   await mockConfig({ dropboxFail: false });
 
-  res = await admin7.request("POST", "/api/contents/dropbox/restore");
+  res = await admin7.request("POST", "/api/contents/backup/restore");
   check(
     res.status === 200 && res.data?.ok &&
       res.data?.stateRestored?.workers === dir7WorkersCount &&
@@ -4821,15 +4821,15 @@ try {
   eq((await admin10.login(ADMIN_USER, ADMIN_PASS)).status, 200, "Connexion admin sur le serveur 10 (sans Dropbox)");
   res = await admin10.request("GET", "/api/workers");
   check(
-    res.status === 200 && res.data?.dropboxConfigured === false,
+    res.status === 200 && res.data?.backupConfigured === false,
     "Sans Dropbox : GET /api/workers signale Dropbox non configuré"
   );
-  res = await admin10.request("POST", "/api/dropbox/backup");
+  res = await admin10.request("POST", "/api/backup/save");
   check(
     res.status === 503 && /sauvegarde/i.test(res.data?.error || "") && !/Dropbox/i.test(res.data?.error || ""),
     "Tout envoyer sans sauvegarde en ligne : erreur générique (503)"
   );
-  res = await admin10.request("POST", "/api/contents/dropbox/restore");
+  res = await admin10.request("POST", "/api/contents/backup/restore");
   check(
     res.status === 503 && /sauvegarde/i.test(res.data?.error || "") && !/Dropbox/i.test(res.data?.error || ""),
     "Tout récupérer sans sauvegarde en ligne : erreur générique (503)"
@@ -4849,11 +4849,11 @@ try {
     "Onglet Workers : boutons Tout envoyer et Tout récupérer, zone de résultat et dialogue de confirmation"
   );
   check(
-    /fetch\("\/api\/dropbox\/backup", \{ method: "POST" \}\)/.test(workersUiJs8) &&
-      /fetch\("\/api\/contents\/dropbox\/restore", \{ method: "POST" \}\)/.test(workersUiJs8) &&
-      /dropboxRestoreBtn\?\.addEventListener\("click", \(\) => openBackupRestoreDialog\(\)\)/.test(workersUiJs8) &&
-      /dropboxRestoreDialog\?\.showModal\(\)/.test(workersUiJs8) &&
-      /dropboxRestoreOk\?\.addEventListener\("click", \(\) => restoreAllFromBackup\(\)\)/.test(workersUiJs8),
+    /fetch\("\/api\/backup\/save", \{ method: "POST" \}\)/.test(workersUiJs8) &&
+      /fetch\("\/api\/contents\/backup\/restore", \{ method: "POST" \}\)/.test(workersUiJs8) &&
+      /backupRestoreBtn\?\.addEventListener\("click", \(\) => openBackupRestoreDialog\(\)\)/.test(workersUiJs8) &&
+      /backupRestoreDialog\?\.showModal\(\)/.test(workersUiJs8) &&
+      /backupRestoreOk\?\.addEventListener\("click", \(\) => restoreAllFromBackup\(\)\)/.test(workersUiJs8),
     "Onglet Workers : confirmation obligatoire avant Tout récupérer, appels aux API existantes"
   );
   const restoreBtnBlock = (workersUiJs8.match(/function openBackupRestoreDialog\(\)[\s\S]*?\n  \}/) || [""])[0];
@@ -4865,7 +4865,7 @@ try {
     /Tout envoyé dans la sauvegarde en ligne le/.test(workersUiJs8) &&
       /Tout récupéré depuis la sauvegarde en ligne le/.test(workersUiJs8) &&
       /dateTimeFmt/.test(workersUiJs8) &&
-      /DROPBOX_NOT_CONFIGURED/.test(workersUiJs8) &&
+      /BACKUP_NOT_CONFIGURED/.test(workersUiJs8) &&
       /sauvegarde en ligne n'est pas configurée sur ce serveur/.test(workersUiJs8) &&
       /workers : \$\{Number\(restored\.workers\) \|\| 0\}/.test(workersUiJs8) &&
       /Number\(summary\.workers\)/.test(workersUiJs8),
@@ -9914,7 +9914,7 @@ console.log(JSON.stringify({
             },
           ],
           user: { username: "Rafael", role: "admin" },
-          dropboxConfigured: true,
+          backupConfigured: true,
           libraryUpdatedAt: 1,
         };
         const contentsCtx = makeDashboardContext({ "/api/contents?light=1": contentsPayload });
@@ -9968,7 +9968,7 @@ console.log(JSON.stringify({
             },
           ],
           user: { username: "Rafael", role: "admin" },
-          dropboxConfigured: false,
+          backupConfigured: false,
           libraryUpdatedAt: 1,
         };
         const mediaCtx = makeDashboardContext({ "/api/media?light=1": mediaPayload });
@@ -10068,7 +10068,7 @@ console.log(JSON.stringify({
             },
           ],
           user: { username: "Rafael", role: "admin" },
-          dropboxConfigured: false,
+          backupConfigured: false,
           libraryUpdatedAt: 1,
         };
         const explorerCtx = makeDashboardContext({ "/api/media?light=1": explorerPayload });
@@ -10325,7 +10325,7 @@ console.log(JSON.stringify({
     try {
       const admin14 = makeClient(server14.base);
       eq((await admin14.login(ADMIN_USER, ADMIN_PASS)).status, 200, "Connexion admin sur le serveur 14 (archives sans images)");
-      const restore14 = await admin14.request("POST", "/api/contents/dropbox/restore");
+      const restore14 = await admin14.request("POST", "/api/contents/backup/restore");
       check(restore14.status === 200 && restore14.data.ok, "Restauration Dropbox réussie malgré les images absentes de la bibliothèque");
       const rec14 = restore14.data.recovered || [];
       const fail14 = restore14.data.failed || [];
@@ -10437,7 +10437,7 @@ console.log(JSON.stringify({
     try {
       const admin15 = makeClient(server15.base);
       eq((await admin15.login(ADMIN_USER, ADMIN_PASS)).status, 200, "Connexion admin sur le serveur 15 (bibliothèque indisponible)");
-      const restore15 = await admin15.request("POST", "/api/contents/dropbox/restore");
+      const restore15 = await admin15.request("POST", "/api/contents/backup/restore");
       check(restore15.status === 200 && restore15.data.ok, "Bibliothèque TikTok indisponible : la restauration Dropbox continue et réussit");
       eq((restore15.data.failed || []).length, 0, "Bibliothèque TikTok indisponible : aucune archive en échec");
       eq((restore15.data.recovered || []).length, 2, "Bibliothèque TikTok indisponible : les deux archives sont restaurées");
@@ -10616,7 +10616,7 @@ console.log(JSON.stringify({
     try {
       const admin16 = makeClient(server16.base);
       eq((await admin16.login(ADMIN_USER, ADMIN_PASS)).status, 200, "Connexion admin sur le serveur 16 (web_uri, segments locaux)");
-      const restore16 = await admin16.request("POST", "/api/contents/dropbox/restore");
+      const restore16 = await admin16.request("POST", "/api/contents/backup/restore");
       check(restore16.status === 200 && restore16.data.ok, "Restauration Dropbox 7s réussie");
       const rec16 = restore16.data.recovered || [];
       const warn16 = restore16.data.warnings || [];
@@ -13683,7 +13683,7 @@ process.exit(0);`,
       eq((await admin28.login(ADMIN_USER, ADMIN_PASS)).status, 200, "Connexion admin sur le serveur 28 (scan catalogue)");
       eq((await bob28.login(BOB_USER, BOB_PASS)).status, 200, "Connexion utilisateur non-admin sur le serveur 28");
       await sleep(250);
-      const idle28 = await admin28.request("GET", "/api/tiktok/sweep");
+      const idle28 = await admin28.request("GET", "/api/catalog/sweep");
       const idleLogs28 = server28a.logs.join("");
       check(
         idle28.status === 200 && idle28.data?.ok === true &&
@@ -13691,23 +13691,23 @@ process.exit(0);`,
           !/scan (automatique|manuel) du catalogue démarré|scan catalogue \((auto|manual)\)/.test(idleLogs28),
         "Serveur : aucun scan catalogue au démarrage (état inactif, aucun log de scan, curseur en attente)"
       );
-      const sweepNoAuth28 = await anon28.request("GET", "/api/tiktok/sweep");
-      const sweepBobGet28 = await bob28.request("GET", "/api/tiktok/sweep");
-      const sweepBobPost28 = await bob28.request("POST", "/api/tiktok/sweep", { json: {} });
+      const sweepNoAuth28 = await anon28.request("GET", "/api/catalog/sweep");
+      const sweepBobGet28 = await bob28.request("GET", "/api/catalog/sweep");
+      const sweepBobPost28 = await bob28.request("POST", "/api/catalog/sweep", { json: {} });
       check(
         sweepNoAuth28.status === 401 && sweepBobGet28.status === 403 && sweepBobPost28.status === 403,
         "Scan catalogue : API réservée à l'administrateur (401 sans session, 403 pour un compte non-admin)"
       );
-      const manual28 = await admin28.request("POST", "/api/tiktok/sweep", { json: {} });
+      const manual28 = await admin28.request("POST", "/api/catalog/sweep", { json: {} });
       check(
         manual28.status === 200 && manual28.data?.ok === true && manual28.data?.running === true &&
           manual28.data?.reason === "manual" && manual28.data?.passes === 0 &&
           /scan manuel du catalogue démarré/.test(server28a.logs.join("")),
-        "Bouton Scan manuel : POST /api/tiktok/sweep démarre le scan (reprise au curseur enregistré)"
+        "Bouton Scan manuel : POST /api/catalog/sweep démarre le scan (reprise au curseur enregistré)"
       );
       const sweepFinal28 = await waitFor(
         async () => {
-          const res = await admin28.request("GET", "/api/tiktok/sweep");
+          const res = await admin28.request("GET", "/api/catalog/sweep");
           return res.status === 200 && res.data?.done && !res.data?.running ? res.data : null;
         },
         15000,
@@ -13735,7 +13735,7 @@ process.exit(0);`,
       );
       const manualDone28 = await waitFor(
         async () => {
-          const res = await admin28.request("GET", "/api/tiktok/sweep");
+          const res = await admin28.request("GET", "/api/catalog/sweep");
           return res.status === 200 && res.data?.done && !res.data?.running && res.data?.reason === "manual"
             ? res.data
             : null;
@@ -13760,10 +13760,10 @@ process.exit(0);`,
           !/TikTok|Hugging Face|Dropbox|ad-site|PNG|bibliothèque|web_uri/i.test(textS28),
         "Après couverture complète : 422 JSON générique sans nom de service ni détail interne, jamais de 503"
       );
-      const restart28 = await admin28.request("POST", "/api/tiktok/sweep", { json: { restart: true } });
+      const restart28 = await admin28.request("POST", "/api/catalog/sweep", { json: { restart: true } });
       const restartDone28 = await waitFor(
         async () => {
-          const res = await admin28.request("GET", "/api/tiktok/sweep");
+          const res = await admin28.request("GET", "/api/catalog/sweep");
           return res.status === 200 && res.data?.done && !res.data?.running ? res.data : null;
         },
         15000,
@@ -13775,7 +13775,7 @@ process.exit(0);`,
           /scan manuel du catalogue démarré \(depuis la page 1/.test(server28a.logs.join("")) &&
           (server28a.logs.join("").match(/scan catalogue \(manual\) passage 1 : pages 1\.\.3/g) || []).length >= 2 &&
           restartDone28.libraryComplete === true && restartDone28.remainingSegments === 1,
-        "Bouton Repartir de zéro : POST /api/tiktok/sweep { restart: true } efface les curseurs et relit depuis la page 1"
+        "Bouton Repartir de zéro : POST /api/catalog/sweep { restart: true } efface les curseurs et relit depuis la page 1"
       );
       await stopServer(server28a);
       server28a = null;
@@ -13835,7 +13835,7 @@ process.exit(0);`,
           elapsedP >= 5500 && elapsedP < 8500,
         `Pendant la couverture : 422 JSON URLS_PENDING avec progression (${progressP.pagesRead} page(s) lue(s), curseur ${progressP.cursor}, ${progressP.remainingSegments} restant(s), ${elapsedP} ms) au lieu d'un 503 muet`
       );
-      const sweepNeed28 = await admin28p.request("GET", "/api/tiktok/sweep");
+      const sweepNeed28 = await admin28p.request("GET", "/api/catalog/sweep");
       const needLogs28 = server28b.logs.join("");
       check(
         sweepNeed28.status === 200 && sweepNeed28.data?.running === true &&
@@ -13860,7 +13860,7 @@ process.exit(0);`,
           /Scan manuel/.test(html28) &&
           /Repartir de zéro/.test(html28) &&
           /src="\/js\/sweep\.js"/.test(html28) &&
-          /\/api\/tiktok\/sweep/.test(sweepUi28) &&
+          /\/api\/catalog\/sweep/.test(sweepUi28) &&
           /restart: Boolean\(restart\)/.test(sweepUi28) &&
           /TkSweep/.test(sweepUi28) &&
           /TkSweep\?\.activate\(\)/.test(appUi28) &&
@@ -13869,8 +13869,8 @@ process.exit(0);`,
         "Dashboard admin : boutons « Scan manuel » et « Repartir de zéro », état du scan dans l'onglet Journaux (styles, sondage et arrêt quand l'onglet est quitté)"
       );
       check(
-        /app\.get\("\/api\/tiktok\/sweep"/.test(serverSrc28) &&
-          /app\.post\("\/api\/tiktok\/sweep"/.test(serverSrc28) &&
+        /app\.get\(\["\/api\/catalog\/sweep", "\/api\/tiktok\/sweep"\]/.test(serverSrc28) &&
+          /app\.post\(\["\/api\/catalog\/sweep", "\/api\/tiktok\/sweep"\]/.test(serverSrc28) &&
           /req\.body\?\.restart === true/.test(serverSrc28) &&
           /function startCatalogSweepOnNeed/.test(serverSrc28) &&
           /startCatalogSweep\(\{\s*reason: "need"/.test(serverSrc28) &&
@@ -16200,9 +16200,9 @@ process.exit(0);`,
           local30.counts?.segments === 4 &&
           local30.counts?.images === 5 &&
           local30.counts?.activeMedia === 1 &&
-          local30.counts?.adsiteMedia === 1 &&
-          local30.creativeLibrary?.pending === true &&
-          local30.config?.adsConfigured === true,
+          local30.counts?.protectedMedia === 1 &&
+          local30.remoteStore?.pending === true &&
+          local30.config?.remoteConfigured === true,
         "Inventaire local : 2 anciens médias, 4 segments, 5 images (dont couverture), 1 contenu ad-site et 1 conversion en cours protégés"
       );
 
@@ -16210,8 +16210,8 @@ process.exit(0);`,
       const invFail30 = await admin30.request("GET", "/api/legacy-cleanup/inventory");
       check(
         invFail30.status === 200 &&
-          invFail30.data?.creativeLibrary?.available === false &&
-          /indisponible/i.test(invFail30.data?.creativeLibrary?.error || "") &&
+          invFail30.data?.remoteStore?.available === false &&
+          /indisponible/i.test(invFail30.data?.remoteStore?.error || "") &&
           invFail30.data?.counts?.media === 2,
         "Creative Library indisponible : l'inventaire local reste servi avec une erreur claire"
       );
@@ -16222,12 +16222,12 @@ process.exit(0);`,
       const data30 = inv30.data || {};
       check(
         inv30.status === 200 &&
-          data30.creativeLibrary?.available === true &&
-          data30.creativeLibrary.total === 9 &&
-          data30.creativeLibrary.protected === 3 &&
-          data30.creativeLibrary.legacyMatches === 5 &&
-          data30.creativeLibrary.wipeTargets === 6 &&
-          data30.creativeLibrary.pagesRead === 5,
+          data30.remoteStore?.available === true &&
+          data30.remoteStore.total === 9 &&
+          data30.remoteStore.protected === 3 &&
+          data30.remoteStore.legacyMatches === 5 &&
+          data30.remoteStore.wipeTargets === 6 &&
+          data30.remoteStore.pagesRead === 5,
         "Inventaire Creative Library : 9 images, 3 protégées ad-site/en cours, 5 images anciennes correspondantes, 6 à vider"
       );
       const stateInv30 = await mockState();
@@ -16286,9 +16286,9 @@ process.exit(0);`,
         final30.phase === "done" &&
           result30.mediaDeleted === 2 &&
           result30.mediaFailed === 0 &&
-          result30.creativeDeleted === 4 &&
-          result30.creativeFailed === 1 &&
-          result30.creativeSkippedProtected === 3 &&
+          result30.remoteDeleted === 4 &&
+          result30.remoteFailed === 1 &&
+          result30.remoteSkippedProtected === 3 &&
           result30.classicDeleted === 5 &&
           result30.classicFailed === 0 &&
           result30.classicUnresolved === 0 &&
@@ -16297,19 +16297,19 @@ process.exit(0);`,
         "Nettoyage complet : 2 médias tk-cdn, 5 images classiques, 4/5 images Creative Library supprimées (1 échec signalé), 3 protégées ignorées"
       );
       check(
-        final30.progress?.creativeDone === 4 &&
-          final30.progress?.creativeTotal === 5 &&
+        final30.progress?.remoteDone === 4 &&
+          final30.progress?.remoteTotal === 5 &&
           final30.progress?.classicDone === 5 &&
           final30.progress?.classicTotal === 5 &&
           final30.progress?.mediaDone === 2 &&
           final30.progress?.mediaTotal === 2 &&
-          final30.progress?.creativeFailed === 1,
+          final30.progress?.remoteFailed === 1,
         "Progression enregistrée : X images supprimées sur Y pour la Creative Library, la bibliothèque classique et les médias"
       );
       check(
         Array.isArray(final30.log) &&
           final30.log.length >= 6 &&
-          final30.log.some((line) => /Creative Library/.test(line.text || "")) &&
+          final30.log.some((line) => /stockage distant/.test(line.text || "")) &&
           final30.log.some((line) => /Média/.test(line.text || "")) &&
           final30.log.some((line) => /Nettoyage terminé/.test(line.text || "")),
         "Journal clair du nettoyage : lots Creative Library, médias supprimés et résultat final"
@@ -16382,7 +16382,7 @@ process.exit(0);`,
         invAfterFull30.status === 200 &&
           invAfterFull30.data?.counts?.media === 0 &&
           invAfterFull30.data?.counts?.activeMedia === 1 &&
-          invAfterFull30.data?.counts?.adsiteMedia === 1,
+          invAfterFull30.data?.counts?.protectedMedia === 1,
         "Inventaire après nettoyage : plus d'ancien média à supprimer, protections ad-site/en cours toujours comptées"
       );
 
@@ -16413,8 +16413,8 @@ process.exit(0);`,
       const resultLib30 = finalLib30.result || {};
       check(
         finalLib30.phase === "done" &&
-          resultLib30.creativeDeleted === 3 &&
-          resultLib30.creativeFailed === 0 &&
+          resultLib30.remoteDeleted === 3 &&
+          resultLib30.remoteFailed === 0 &&
           resultLib30.mediaDeleted === 0 &&
           resultLib30.classicDeleted === 0,
         "Mode bibliothèque seule : 3 images Creative Library supprimées (dont l'image en échec), aucun média ni image classique touchés"
@@ -16733,34 +16733,34 @@ process.exit(0);`,
       const localInv34 = await admin34.request("GET", "/api/archive-cleanup/inventory?remote=0");
       check(
         localInv34.status === 200 &&
-          localInv34.data?.library &&
-          localInv34.data.library.full === false &&
-          typeof localInv34.data.library.source === "string" &&
-          localInv34.data.dropbox?.pending === true,
+          localInv34.data?.catalog &&
+          localInv34.data.catalog.full === false &&
+          typeof localInv34.data.catalog.source === "string" &&
+          localInv34.data.backup?.pending === true,
         "Inventaire local rapide (?remote=0) : réponse depuis l'instantané mémoire sans attendre TikTok, Dropbox en attente"
       );
 
       const freshStart34 = await admin34.request("GET", "/api/archive-cleanup/inventory?fresh=1");
       check(
         freshStart34.status === 200 &&
-          freshStart34.data?.library?.pending === true &&
-          freshStart34.data?.dropbox?.pending === true,
+          freshStart34.data?.catalog?.pending === true &&
+          freshStart34.data?.backup?.pending === true,
         "Inventaire de confirmation (?fresh=1) : la lecture complète TikTok démarre en arrière-plan sans bloquer la réponse"
       );
       const freshDone34 = await waitFor(
         async () => {
           const res = await admin34.request("GET", "/api/archive-cleanup/inventory?fresh=1");
           const data = res.data;
-          if (!data?.library || data.library.pending) return null;
+          if (!data?.catalog || data.catalog.pending) return null;
           return data;
         },
         30_000,
         "lecture complète de la bibliothèque TikTok"
       );
       check(
-        freshDone34.library.full === true &&
-          freshDone34.library.source === "full" &&
-          freshDone34.library.pages >= 21 &&
+        freshDone34.catalog.full === true &&
+          freshDone34.catalog.source === "full" &&
+          freshDone34.catalog.pages >= 21 &&
           freshDone34.counts?.media === 7 &&
           freshDone34.counts?.images === 8 &&
           freshDone34.media?.some((item) => item.id === oldDeep && item.imageCount === 2),
@@ -16776,13 +16776,13 @@ process.exit(0);`,
       );
       const inv34 = await admin34.request("GET", "/api/archive-cleanup/inventory");
       const invData34 = inv34.data || {};
-      const invDropbox34 = invData34.dropbox || {};
+      const invDropbox34 = invData34.backup || {};
       check(
         inv34.status === 200 &&
           invData34.counts?.media === 7 &&
           invData34.counts?.images === 8 &&
-          invData34.counts?.dropboxEntries === 3 &&
-          invData34.counts?.dropboxFiles === 5 &&
+          invData34.counts?.backupEntries === 3 &&
+          invData34.counts?.backupFiles === 5 &&
           invData34.counts?.protectedJobs === 1 &&
           invDropbox34.protected?.some((entry) => entry.path === `/tk-cdn/${keepId}.zip`) &&
           invDropbox34.protected?.some((entry) => entry.path === "/tk-cdn/tkcdn-state.zip") &&
@@ -16826,15 +16826,15 @@ process.exit(0);`,
           result34.mediaFailed === 0 &&
           result34.imagesDeleted === 8 &&
           result34.imagesFailed === 0 &&
-          result34.dropboxEntriesDeleted === 3 &&
-          result34.dropboxEntriesFailed === 0 &&
-          result34.dropboxFilesDeleted === 5 &&
-          result34.dropboxBytesDeleted > 0 &&
+          result34.backupEntriesDeleted === 3 &&
+          result34.backupEntriesFailed === 0 &&
+          result34.backupFilesDeleted === 5 &&
+          result34.backupBytesDeleted > 0 &&
           result34.stateBackup?.updated === true &&
           result34.inventoryAfter?.counts?.media === 0 &&
           result34.inventoryAfter?.counts?.images === 0 &&
-          result34.inventoryAfter?.counts?.dropboxEntries === 0 &&
-          result34.inventoryAfter?.dropbox?.stateBackup?.present === true,
+          result34.inventoryAfter?.counts?.backupEntries === 0 &&
+          result34.inventoryAfter?.backup?.stateBackup?.present === true,
         "Nettoyage terminé : 7 médias/archives supprimés (dont l'archive au-delà de la page 20), 8 images TikTok, 3 entrées Dropbox (5 fichiers), inventaire après vide et tkcdn-state.zip présent"
       );
 
@@ -16951,24 +16951,24 @@ process.exit(0);`,
       check(
         quick34b.status === 200 &&
           elapsed34b < 2000 &&
-          Boolean(quick34b.data?.library) &&
-          quick34b.data.library.pending === true,
+          Boolean(quick34b.data?.catalog) &&
+          quick34b.data.catalog.pending === true,
         "TikTok lent ou indisponible : l'inventaire local répond immédiatement (moins de 2 s) sans attendre TikTok"
       );
       const failedFresh34b = await waitFor(
         async () => {
           const res = await admin34b.request("GET", "/api/archive-cleanup/inventory?fresh=1");
           const data = res.data;
-          if (!data?.library || data.library.pending) return null;
-          return data.library.error ? data : null;
+          if (!data?.catalog || data.catalog.pending) return null;
+          return data.catalog.error ? data : null;
         },
         30_000,
         "erreur de lecture complète TikTok"
       );
       check(
-        Boolean(failedFresh34b.library.error) &&
-          /TikTok|indisponible|refus/i.test(failedFresh34b.library.error) &&
-          failedFresh34b.library.pending === false,
+        Boolean(failedFresh34b.catalog.error) &&
+          /TikTok|indisponible|refus/i.test(failedFresh34b.catalog.error) &&
+          failedFresh34b.catalog.pending === false,
         "TikTok indisponible : message clair dans l'inventaire (library.error), sans blocage de l'interface"
       );
       const startFail34b = await admin34b.request("POST", "/api/archive-cleanup/start", {
@@ -17082,7 +17082,7 @@ process.exit(0);`,
       const snapshot34c = await waitFor(
         async () => {
           const res = await admin34c.request("GET", "/api/archive-cleanup/inventory?remote=0");
-          const lib = res.data?.library;
+          const lib = res.data?.catalog;
           return lib?.loaded && lib?.source === "snapshot" ? res.data : null;
         },
         15_000,
@@ -17097,23 +17097,23 @@ process.exit(0);`,
       await mockConfig({ tiktokListDelayMs: 2500 });
       const slowStart34c = await admin34c.request("GET", "/api/archive-cleanup/inventory?fresh=1");
       check(
-        slowStart34c.status === 200 && slowStart34c.data?.library?.pending === true,
+        slowStart34c.status === 200 && slowStart34c.data?.catalog?.pending === true,
         "Lecture complète TikTok lente : l'inventaire répond tout de suite en attente (pending)"
       );
       const timedOut34c = await waitFor(
         async () => {
           const res = await admin34c.request("GET", "/api/archive-cleanup/inventory?fresh=1");
-          const lib = res.data?.library;
+          const lib = res.data?.catalog;
           return lib && !lib.pending && lib.error ? res.data : null;
         },
         10_000,
         "délai maximal de la lecture complète TikTok"
       );
       check(
-        timedOut34c.library.timedOut === true &&
-          /interrompue|délai maximal|indisponible/i.test(timedOut34c.library.error || "") &&
-          !/TikTok|bibliothèque/i.test(timedOut34c.library.error || "") &&
-          timedOut34c.library.pending === false,
+        timedOut34c.catalog.timedOut === true &&
+          /interrompue|délai maximal|indisponible/i.test(timedOut34c.catalog.error || "") &&
+          !/TikTok|bibliothèque/i.test(timedOut34c.catalog.error || "") &&
+          timedOut34c.catalog.pending === false,
         "Lecture complète TikTok trop lente : arrêt au délai maximal (900 ms en test), erreur claire et pending libéré"
       );
       const hits34cBefore = (await mockState()).hits.materialList;
@@ -17122,10 +17122,10 @@ process.exit(0);`,
       const replay34cB = await admin34c.request("GET", "/api/archive-cleanup/inventory?fresh=1");
       const hits34cAfter = (await mockState()).hits.materialList;
       check(
-        replay34cA.data?.library?.pending === false &&
-          Boolean(replay34cA.data?.library?.error) &&
-          replay34cB.data?.library?.pending === false &&
-          Boolean(replay34cB.data?.library?.error) &&
+        replay34cA.data?.catalog?.pending === false &&
+          Boolean(replay34cA.data?.catalog?.error) &&
+          replay34cB.data?.catalog?.pending === false &&
+          Boolean(replay34cB.data?.catalog?.error) &&
           hits34cAfter === hits34cBefore,
         "Après un échec, le sondage automatique (?fresh=1) ne relance plus la lecture en boucle (aucun nouvel appel TikTok, erreur conservée)"
       );
@@ -17176,7 +17176,7 @@ process.exit(0);`,
       );
       const retry34c = await admin34c.request("GET", "/api/archive-cleanup/inventory?fresh=1&retry=1");
       check(
-        retry34c.status === 200 && retry34c.data?.library?.pending === true,
+        retry34c.status === 200 && retry34c.data?.catalog?.pending === true,
         "Bouton Réessayer (?fresh=1&retry=1) : la lecture complète redémarre après un échec"
       );
     } finally {
@@ -17269,22 +17269,22 @@ process.exit(0);`,
       eq((await admin34d.login(ADMIN_USER, ADMIN_PASS)).status, 200, "Connexion admin sur le serveur 34d (sondage sans relance de la lecture complète)");
       const freshStart34d = await admin34d.request("GET", "/api/archive-cleanup/inventory?fresh=1");
       check(
-        freshStart34d.status === 200 && freshStart34d.data?.library?.pending === true,
+        freshStart34d.status === 200 && freshStart34d.data?.catalog?.pending === true,
         "Sondage 34d : le premier inventaire ?fresh=1 démarre la lecture complète (pending=true)"
       );
       const freshDone34d = await waitFor(
         async () => {
           const res = await admin34d.request("GET", "/api/archive-cleanup/inventory?fresh=1");
           const data = res.data;
-          return data?.library && !data.library.pending && data.library.full ? data : null;
+          return data?.catalog && !data.catalog.pending && data.catalog.full ? data : null;
         },
         20_000,
         "lecture complète réussie sur 34d"
       );
       check(
-        freshDone34d.library.full === true &&
-          freshDone34d.library.pending === false &&
-          !freshDone34d.library.error &&
+        freshDone34d.catalog.full === true &&
+          freshDone34d.catalog.pending === false &&
+          !freshDone34d.catalog.error &&
           freshDone34d.counts?.media === 1 &&
           freshDone34d.counts?.images === 2,
         "Sondage 34d : lecture complète réussie (1 archive, 2 images), pending=false, aucune erreur"
@@ -17305,9 +17305,9 @@ process.exit(0);`,
       check(
         polled34d.every(
           (data) =>
-            data?.library?.pending === false &&
-            data?.library?.full === true &&
-            !data?.library?.error &&
+            data?.catalog?.pending === false &&
+            data?.catalog?.full === true &&
+            !data?.catalog?.error &&
             data?.counts?.media === 1 &&
             data?.counts?.images === 2
         ) &&
@@ -17331,7 +17331,7 @@ process.exit(0);`,
     }
   }
 
-  console.log("7z7. Textes neutres : pages publiques, dashboard et erreurs sans nom de service");
+  console.log("7z7. Textes neutres : pages publiques, dashboard, fichiers servis et réponses d'état");
   {
     const DIR_NEUTRAL = path.join(FULL_DIR, "run-neutral");
     fs.rmSync(DIR_NEUTRAL, { recursive: true, force: true });
@@ -17342,35 +17342,93 @@ process.exit(0);`,
       const anonNeutral = makeClient(serverNeutral.base);
       const adminNeutral = makeClient(serverNeutral.base);
       eq((await adminNeutral.login(ADMIN_USER, ADMIN_PASS)).status, 200, "Connexion admin sur le serveur de contrôle des textes neutres");
+      const forbiddenServed =
+        /tiktok|hugging|dropbox|ad[-_\s]?site|adsite|creative[ _-]?library|biblioth|\bpng\b|\bbmp\b/i;
       const landingNeutral = await fetch(`${serverNeutral.base}/`, { headers: { Accept: "text/html" } });
+      const loginNeutral = await anonNeutral.request("GET", "/login");
+      const statusPageNeutral = await anonNeutral.request("GET", "/status.html");
+      const playerPageNeutral = await anonNeutral.request("GET", "/player.html");
+      const dashboardNeutral = await adminNeutral.request("GET", "/");
       const pagesNeutral = [
         ["landing", landingNeutral.status, await landingNeutral.text()],
-        ["login", (await anonNeutral.request("GET", "/login")).status, String((await anonNeutral.request("GET", "/login")).data || "")],
-        ["status.html", (await anonNeutral.request("GET", "/status.html")).status, String((await anonNeutral.request("GET", "/status.html")).data || "")],
-        ["player.html", (await anonNeutral.request("GET", "/player.html")).status, String((await anonNeutral.request("GET", "/player.html")).data || "")],
-        ["dashboard", (await adminNeutral.request("GET", "/")).status, String((await adminNeutral.request("GET", "/")).data || "")],
+        ["login", loginNeutral.status, String(loginNeutral.data || "")],
+        ["status.html", statusPageNeutral.status, String(statusPageNeutral.data || "")],
+        ["player.html", playerPageNeutral.status, String(playerPageNeutral.data || "")],
+        ["dashboard", dashboardNeutral.status, String(dashboardNeutral.data || "")],
       ];
-      const forbiddenBrands = /\bTikTok\b|\bHugging\s*Face\b|\bDropbox\b|\bad-site\b|\bPNG\b|\bBMP\b/;
-      const forbiddenWords = /biblioth[eè]que|cach[ée]e? dans/i;
-      const leaksPages = pagesNeutral.filter(([, , body]) => forbiddenBrands.test(body) || forbiddenWords.test(body)).map(([name]) => name);
+      const leaksPages = pagesNeutral.filter(([, , body]) => forbiddenServed.test(body)).map(([name]) => name);
       check(
         pagesNeutral.every(([, status]) => [200, 400, 401, 403, 404].includes(status)) &&
           pagesNeutral.every(([, , body]) => body.length > 0) &&
           leaksPages.length === 0,
-        `Pages publiques et Dashboard sans TikTok, Hugging Face, Dropbox, ad-site, PNG, BMP ni « bibliothèque » (fuites : ${leaksPages.join(", ") || "aucune"})`
+        `Pages publiques et Dashboard sans aucun motif interdit (fuites : ${leaksPages.join(", ") || "aucune"})`
       );
-      const publicSourceFiles = [
-        ...fs.readdirSync(path.join(ROOT, "public")).filter((name) => /\.(html|css)$/.test(name)).map((name) => path.join("public", name)),
-        ...fs.readdirSync(path.join(ROOT, "public", "js")).filter((name) => name.endsWith(".js")).map((name) => path.join("public", "js", name)),
-      ];
-      const leaksSource = publicSourceFiles.filter((rel) => {
-        const body = fs.readFileSync(path.join(ROOT, rel), "utf8");
-        return forbiddenBrands.test(body) || forbiddenWords.test(body);
-      });
+
+      const walkPublic = (dir) => {
+        const files = [];
+        for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+          const abs = path.join(dir, entry.name);
+          if (entry.isDirectory()) files.push(...walkPublic(abs));
+          else if (/\.(html|css|js)$/i.test(entry.name)) files.push(abs);
+        }
+        return files;
+      };
+      const publicFilesNeutral = walkPublic(path.join(ROOT, "public"));
+      const leaksSource = publicFilesNeutral
+        .filter((abs) => forbiddenServed.test(fs.readFileSync(abs, "utf8")))
+        .map((abs) => path.relative(ROOT, abs));
       check(
-        leaksSource.length === 0,
-        `Code envoyé au navigateur (HTML, CSS, JS, commentaires et noms) sans nom de service ni format interne (fuites : ${leaksSource.join(", ") || "aucune"})`
+        publicFilesNeutral.length >= 15 && leaksSource.length === 0,
+        `Tous les fichiers servis sous public/** (HTML, CSS, JS, commentaires et identifiants) sans motif interdit (fuites : ${leaksSource.join(", ") || "aucune"})`
       );
+
+      const stateRoutesNeutral = [
+        ["GET /api/auth/me", await adminNeutral.request("GET", "/api/auth/me")],
+        ["GET /api/config", await adminNeutral.request("GET", "/api/config")],
+        ["GET /api/status", await adminNeutral.request("GET", "/api/status")],
+        ["GET /api/contents", await adminNeutral.request("GET", "/api/contents")],
+        ["GET /api/media", await adminNeutral.request("GET", "/api/media")],
+        ["GET /api/workers", await adminNeutral.request("GET", "/api/workers")],
+        ["GET /api/storage", await adminNeutral.request("GET", "/api/storage")],
+        ["GET /api/catalog/sweep", await adminNeutral.request("GET", "/api/catalog/sweep")],
+        ["GET /api/archive-cleanup/inventory?remote=0", await adminNeutral.request("GET", "/api/archive-cleanup/inventory?remote=0")],
+        ["GET /api/archive-cleanup/state", await adminNeutral.request("GET", "/api/archive-cleanup/state")],
+        ["GET /api/legacy-cleanup/inventory?remote=0", await adminNeutral.request("GET", "/api/legacy-cleanup/inventory?remote=0")],
+        ["GET /api/legacy-cleanup/state", await adminNeutral.request("GET", "/api/legacy-cleanup/state")],
+      ];
+      const collectBadKeys = (value, prefix, out) => {
+        if (Array.isArray(value)) {
+          value.forEach((entry, index) => collectBadKeys(entry, `${prefix}[${index}]`, out));
+          return;
+        }
+        if (!value || typeof value !== "object") return;
+        for (const [key, entry] of Object.entries(value)) {
+          if (forbiddenServed.test(key)) out.push(`${prefix}.${key}`);
+          collectBadKeys(entry, `${prefix}.${key}`, out);
+        }
+      };
+      const badStatusNeutral = stateRoutesNeutral
+        .filter(([, res]) => res.status !== 200 || !res.data || typeof res.data !== "object")
+        .map(([label, res]) => `${label} (${res.status})`);
+      const jsonKeyLeaksNeutral = [];
+      const jsonValueLeaksNeutral = [];
+      for (const [label, res] of stateRoutesNeutral) {
+        const badKeys = [];
+        collectBadKeys(res.data, label, badKeys);
+        if (badKeys.length > 0) jsonKeyLeaksNeutral.push(...badKeys);
+        const serialized = JSON.stringify(res.data ?? "");
+        if (forbiddenServed.test(serialized)) {
+          const match = serialized.match(forbiddenServed);
+          jsonValueLeaksNeutral.push(`${label} (${match ? match[0] : "motif"})`);
+        }
+      }
+      check(
+        badStatusNeutral.length === 0 &&
+          jsonKeyLeaksNeutral.length === 0 &&
+          jsonValueLeaksNeutral.length === 0,
+        `Réponses JSON des routes de config et d'état (config, status, contents, media, workers, storage, sweep, nettoyages) sans clé ni valeur interdite (HTTP : ${badStatusNeutral.join(", ") || "ok"} ; clés : ${jsonKeyLeaksNeutral.slice(0, 6).join(", ") || "aucune"} ; valeurs : ${jsonValueLeaksNeutral.slice(0, 6).join(", ") || "aucune"})`
+      );
+
       const badTokenUuid = "00000000-0000-4000-8000-000000000000";
       const errorResponsesNeutral = [
         await anonNeutral.request("GET", `/api/public/status/${badTokenUuid}`),

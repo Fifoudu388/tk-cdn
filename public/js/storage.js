@@ -22,7 +22,7 @@
   const legacyMessageEl = $("legacyCleanupMessage");
   const legacyRefreshBtn = $("legacyCleanupRefresh");
   const legacyFullBtn = $("legacyCleanupFullBtn");
-  const legacyLibraryBtn = $("legacyCleanupLibraryBtn");
+  const legacyRemoteBtn = $("legacyCleanupLibraryBtn");
   const legacyProgressEl = $("legacyCleanupProgress");
   const legacyBarEl = $("legacyCleanupBar");
   const legacyProgressTextEl = $("legacyCleanupProgressText");
@@ -388,8 +388,8 @@
       {
         preparing: "Préparation",
         inventory: "Inventaire",
-        "listing-creative": "Lecture du stockage distant",
-        "creative-delete": "Suppression dans le stockage distant",
+        "listing-remote": "Lecture du stockage distant",
+        "remote-delete": "Suppression dans le stockage distant",
         "resolving-classic": "Recherche dans l'ancien stockage",
         "classic-delete": "Suppression dans l'ancien stockage",
         "local-delete": "Suppression des médias tk-cdn",
@@ -406,34 +406,34 @@
       legacySummaryEl.innerHTML = `<p class="muted">Inventaire local en cours…</p>`;
     } else {
       const counts = inv.counts || {};
-      const creative = inv.creativeLibrary || {};
-      let creativeText = "à lister";
-      if (!creative.pending) {
-        if (creative.available) creativeText = `${Number(creative.total) || 0} fichier${Number(creative.total) > 1 ? "s" : ""}`;
-        else creativeText = creative.configured ? "indisponible" : "non configurée";
+      const remote = inv.remoteStore || {};
+      let remoteText = "à lister";
+      if (!remote.pending) {
+        if (remote.available) remoteText = `${Number(remote.total) || 0} fichier${Number(remote.total) > 1 ? "s" : ""}`;
+        else remoteText = remote.configured ? "indisponible" : "non configurée";
       }
       let html = `
         <div class="legacy-cleanup-stats">
           <div class="stat"><span class="stat-label">Anciens médias</span><span class="stat-value">${Number(counts.media) || 0}</span></div>
           <div class="stat"><span class="stat-label">Anciennes parties</span><span class="stat-value">${Number(counts.segments) || 0}</span></div>
           <div class="stat"><span class="stat-label">Anciens fichiers</span><span class="stat-value">${Number(counts.images) || 0}</span></div>
-          <div class="stat"><span class="stat-label">Stockage distant</span><span class="stat-value">${escapeHtml(creativeText)}</span></div>
-          <div class="stat"><span class="stat-label">Protégés / en cours</span><span class="stat-value">${Number(counts.adsiteMedia) || 0} / ${Number(counts.activeMedia) || 0}</span></div>
+          <div class="stat"><span class="stat-label">Stockage distant</span><span class="stat-value">${escapeHtml(remoteText)}</span></div>
+          <div class="stat"><span class="stat-label">Protégés / en cours</span><span class="stat-value">${Number(counts.protectedMedia) || 0} / ${Number(counts.activeMedia) || 0}</span></div>
         </div>`;
-      if (creative.pending) {
+      if (remote.pending) {
         html += `<p class="muted" style="margin:0.55rem 0 0;font-size:0.78rem;">Le stockage distant sera lu lentement à l'ouverture de la confirmation.</p>`;
-      } else if (creative.available) {
-        html += `<p class="muted" style="margin:0.55rem 0 0;font-size:0.78rem;">Anciens fichiers dans le stockage distant : <strong>${Number(creative.legacyMatches) || 0}</strong> · Fichiers protégés ignorés : <strong>${Number(creative.protected) || 0}</strong> · Vidage du stockage distant : <strong>${Number(creative.wipeTargets) || 0}</strong> fichier(s).</p>`;
+      } else if (remote.available) {
+        html += `<p class="muted" style="margin:0.55rem 0 0;font-size:0.78rem;">Anciens fichiers dans le stockage distant : <strong>${Number(remote.legacyMatches) || 0}</strong> · Fichiers protégés ignorés : <strong>${Number(remote.protected) || 0}</strong> · Vidage du stockage distant : <strong>${Number(remote.wipeTargets) || 0}</strong> fichier(s).</p>`;
       }
       legacySummaryEl.innerHTML = html;
     }
     if (legacyMessageEl) {
       const config = inv?.config || {};
-      const creative = inv?.creativeLibrary || {};
+      const remote = inv?.remoteStore || {};
       let message = "";
-      if (inv && config.adsConfigured === false) {
+      if (inv && config.remoteConfigured === false) {
         message = "Le stockage distant n'est pas configuré : le nettoyage complet supprimera les anciens médias tk-cdn et l'ancien stockage local, mais pas les fichiers distants. Le vidage du stockage distant est indisponible.";
-      } else if (inv && creative.error) {
+      } else if (inv && remote.error) {
         message = "Le stockage distant est indisponible pour le moment.";
       }
       if (message) {
@@ -454,16 +454,16 @@
     const busy = legacy.inventoryLoading || running;
     if (legacyRefreshBtn) legacyRefreshBtn.disabled = busy;
     const media = Number(inv?.counts?.media) || 0;
-    const creativeMatches = inv?.creativeLibrary?.available
-      ? Number(inv.creativeLibrary.legacyMatches) || 0
+    const remoteMatches = inv?.remoteStore?.available
+      ? Number(inv.remoteStore.legacyMatches) || 0
       : 0;
     if (legacyFullBtn) {
-      legacyFullBtn.disabled = !inv || busy || (media === 0 && creativeMatches === 0);
+      legacyFullBtn.disabled = !inv || busy || (media === 0 && remoteMatches === 0);
     }
-    if (legacyLibraryBtn) {
-      const adsConfigured = Boolean(inv?.config?.adsConfigured);
-      legacyLibraryBtn.disabled = !inv || busy || !adsConfigured;
-      legacyLibraryBtn.title = adsConfigured
+    if (legacyRemoteBtn) {
+      const remoteConfigured = Boolean(inv?.config?.remoteConfigured);
+      legacyRemoteBtn.disabled = !inv || busy || !remoteConfigured;
+      legacyRemoteBtn.title = remoteConfigured
         ? "Supprimer tous les fichiers du stockage distant (sauf fichiers protégés)"
         : "Stockage distant non configuré";
     }
@@ -484,44 +484,44 @@
     if (hasReport) {
       let total = 0;
       let done = 0;
-      if (st.mode === "library") {
-        total = Number(progress.creativeTotal) || 0;
-        done = (Number(progress.creativeDone) || 0) + (Number(progress.creativeFailed) || 0);
+      if (st.mode === "remote" || st.mode === "remote") {
+        total = Number(progress.remoteTotal) || 0;
+        done = (Number(progress.remoteDone) || 0) + (Number(progress.remoteFailed) || 0);
       } else {
         total =
           (Number(progress.mediaTotal) || 0) +
-          (Number(progress.creativeTotal) || 0) +
+          (Number(progress.remoteTotal) || 0) +
           (Number(progress.classicTotal) || 0);
         done =
           (Number(progress.mediaDone) || 0) +
           (Number(progress.mediaFailed) || 0) +
-          (Number(progress.creativeDone) || 0) +
-          (Number(progress.creativeFailed) || 0) +
+          (Number(progress.remoteDone) || 0) +
+          (Number(progress.remoteFailed) || 0) +
           (Number(progress.classicDone) || 0) +
           (Number(progress.classicFailed) || 0);
       }
       let percent = total > 0 ? Math.round(Math.min(1, done / total) * 100) : st.running ? 5 : 100;
-      if (st.phase === "listing-creative") {
-        const listed = Number(progress.creativeListed) || 0;
-        const listTotal = progress.creativeListTotal;
+      if (st.phase === "listing-remote") {
+        const listed = Number(progress.remoteListed) || 0;
+        const listTotal = progress.remoteListTotal;
         percent = listTotal > 0 ? Math.min(90, Math.round((listed / listTotal) * 90)) : 10;
       }
       if (legacyBarEl) legacyBarEl.style.width = `${percent}%`;
       const parts = [];
       if (st.running) parts.push(`En cours : ${legacyPhaseLabel(st.phase)}`);
-      if (st.phase === "listing-creative" && st.running) {
+      if (st.phase === "listing-remote" && st.running) {
         parts.push(
-          `Lecture du stockage distant : ${Number(progress.creativeListed) || 0} fichier(s) lu(s)${
-            progress.creativeListTotal !== null && progress.creativeListTotal !== undefined
-              ? ` sur ${Number(progress.creativeListTotal) || 0}`
+          `Lecture du stockage distant : ${Number(progress.remoteListed) || 0} fichier(s) lu(s)${
+            progress.remoteListTotal !== null && progress.remoteListTotal !== undefined
+              ? ` sur ${Number(progress.remoteListTotal) || 0}`
               : ""
           }`
         );
       }
-      if ((Number(progress.creativeTotal) || 0) > 0 || (Number(progress.creativeDone) || 0) > 0 || (Number(progress.creativeFailed) || 0) > 0) {
+      if ((Number(progress.remoteTotal) || 0) > 0 || (Number(progress.remoteDone) || 0) > 0 || (Number(progress.remoteFailed) || 0) > 0) {
         parts.push(
-          `Stockage distant : ${Number(progress.creativeDone) || 0} fichier(s) supprimé(s) sur ${Number(progress.creativeTotal) || 0}${
-            Number(progress.creativeFailed) ? ` · ${Number(progress.creativeFailed)} échec(s)` : ""
+          `Stockage distant : ${Number(progress.remoteDone) || 0} fichier(s) supprimé(s) sur ${Number(progress.remoteTotal) || 0}${
+            Number(progress.remoteFailed) ? ` · ${Number(progress.remoteFailed)} échec(s)` : ""
           }`
         );
       }
@@ -661,7 +661,7 @@
     if (legacyDialogLoading) {
       legacyDialogLoading.hidden = false;
       legacyDialogLoading.textContent =
-        mode === "library"
+        mode === "remote"
           ? "Lecture lente du stockage distant…"
           : "Inventaire des médias et lecture lente du stockage distant…";
     }
@@ -678,37 +678,37 @@
       legacy.inventory = payload;
       renderLegacySummary();
       const counts = payload.counts || {};
-      const creative = payload.creativeLibrary || {};
+      const remote = payload.remoteStore || {};
       const items = [];
       if (mode === "full") {
         items.push(`<li><span>Anciens médias tk-cdn à supprimer</span><strong>${Number(counts.media) || 0}</strong></li>`);
         items.push(`<li><span>Anciennes parties (ancien stockage)</span><strong>${Number(counts.segments) || 0}</strong></li>`);
         items.push(`<li><span>Anciens fichiers (parties + couvertures)</span><strong>${Number(counts.images) || 0}</strong></li>`);
-        if (creative.available) {
-          items.push(`<li><span>Fichiers correspondants dans le stockage distant</span><strong>${Number(creative.legacyMatches) || 0}</strong></li>`);
-          items.push(`<li><span>Fichiers protégés dans le stockage distant (ignorés)</span><strong>${Number(creative.protected) || 0}</strong></li>`);
-        } else if (creative.error) {
+        if (remote.available) {
+          items.push(`<li><span>Fichiers correspondants dans le stockage distant</span><strong>${Number(remote.legacyMatches) || 0}</strong></li>`);
+          items.push(`<li><span>Fichiers protégés dans le stockage distant (ignorés)</span><strong>${Number(remote.protected) || 0}</strong></li>`);
+        } else if (remote.error) {
           items.push(`<li><span>Stockage distant</span><strong>non lu</strong></li>`);
         }
-        if (Number(counts.adsiteMedia) > 0) {
-          items.push(`<li><span>Contenus récents et leurs fichiers (jamais touchés)</span><strong>${Number(counts.adsiteMedia)}</strong></li>`);
+        if (Number(counts.protectedMedia) > 0) {
+          items.push(`<li><span>Contenus récents et leurs fichiers (jamais touchés)</span><strong>${Number(counts.protectedMedia)}</strong></li>`);
         }
         if (Number(counts.activeMedia) > 0) {
           items.push(`<li><span>Conversions en cours protégées</span><strong>${Number(counts.activeMedia)}</strong></li>`);
         }
       } else {
-        items.push(`<li><span>Fichiers dans le stockage distant</span><strong>${creative.available ? Number(creative.total) || 0 : "—"}</strong></li>`);
-        items.push(`<li><span>Fichiers protégés / en cours (ignorés)</span><strong>${creative.available ? Number(creative.protected) || 0 : "—"}</strong></li>`);
-        items.push(`<li><span>Fichiers à supprimer</span><strong>${creative.available ? Number(creative.wipeTargets) || 0 : "—"}</strong></li>`);
+        items.push(`<li><span>Fichiers dans le stockage distant</span><strong>${remote.available ? Number(remote.total) || 0 : "—"}</strong></li>`);
+        items.push(`<li><span>Fichiers protégés / en cours (ignorés)</span><strong>${remote.available ? Number(remote.protected) || 0 : "—"}</strong></li>`);
+        items.push(`<li><span>Fichiers à supprimer</span><strong>${remote.available ? Number(remote.wipeTargets) || 0 : "—"}</strong></li>`);
         items.push(`<li><span>Anciens médias tk-cdn (non modifiés)</span><strong>${Number(counts.media) || 0}</strong></li>`);
       }
       if (legacyDialogList) legacyDialogList.innerHTML = items.join("");
 
       if (mode === "full") {
-        const hasWork = (Number(counts.media) || 0) > 0 || (creative.available && Number(creative.legacyMatches) > 0);
+        const hasWork = (Number(counts.media) || 0) > 0 || (remote.available && Number(remote.legacyMatches) > 0);
         if (!hasWork) {
           legacy.dialogBlocker = "Rien à nettoyer : aucun ancien média dans tk-cdn et aucun fichier correspondant dans le stockage distant.";
-        } else if (!creative.available && creative.error && (Number(counts.media) || 0) > 0) {
+        } else if (!remote.available && remote.error && (Number(counts.media) || 0) > 0) {
           legacy.dialogBlocker = null;
           if (legacyDialogList) {
             legacyDialogList.insertAdjacentHTML(
@@ -717,9 +717,9 @@
             );
           }
         }
-      } else if (!creative.available) {
+      } else if (!remote.available) {
         legacy.dialogBlocker = "Le stockage distant est indisponible pour le moment.";
-      } else if ((Number(creative.wipeTargets) || 0) === 0) {
+      } else if ((Number(remote.wipeTargets) || 0) === 0) {
         legacy.dialogBlocker = "Aucun fichier à supprimer dans le stockage distant (tous protégés ou stockage vide).";
       }
     } catch (err) {
@@ -834,7 +834,7 @@
     loadLegacyInventory({ remote: false });
   });
   legacyFullBtn?.addEventListener("click", () => openLegacyDialog("full"));
-  legacyLibraryBtn?.addEventListener("click", () => openLegacyDialog("library"));
+  legacyRemoteBtn?.addEventListener("click", () => openLegacyDialog("remote"));
   legacyDialogCancel?.addEventListener("click", () => {
     if (!legacy.submitting) legacyDialog?.close();
   });
@@ -890,7 +890,7 @@
         preparing: "Préparation",
         inventory: "Inventaire avant",
         "media-delete": "Suppression des archives, fiches et fichiers locaux",
-        "dropbox-delete": "Purge des anciens médias dans la sauvegarde en ligne",
+        "backup-delete": "Purge des anciens médias dans la sauvegarde en ligne",
         "state-backup": "Reconstruction de la sauvegarde d'état",
         "after-inventory": "Inventaire après",
         done: "Terminé",
@@ -906,13 +906,13 @@
       archiveSummaryEl.innerHTML = `<p class="muted">Inventaire local en cours…</p>`;
     } else {
       const counts = inv.counts || {};
-      const dbx = inv.dropbox || {};
+      const dbx = inv.backup || {};
       const dbxText = dbx.pending
         ? "—"
         : !dbx.configured
           ? "non configuré"
           : dbx.available
-            ? `${Number(counts.dropboxEntries) || 0} · ${formatBytes(counts.dropboxBytes || 0)}`
+            ? `${Number(counts.backupEntries) || 0} · ${formatBytes(counts.backupBytes || 0)}`
             : "indisponible";
       const stateText = dbx.pending
         ? "vérifiée à la confirmation"
@@ -941,12 +941,12 @@
           `<p class="muted" style="margin:0.55rem 0 0;font-size:0.78rem;">Ciblés : ${names}${more}${suffix}.</p>`
         );
       }
-      if (!dbx.pending && dbx.available && Number(counts.dropboxEntries) > 0) {
+      if (!dbx.pending && dbx.available && Number(counts.backupEntries) > 0) {
         const paths = (dbx.targets || [])
           .slice(0, 6)
           .map((item) => `<code>${escapeHtml(item.path)}</code>`)
           .join(", ");
-        const more = counts.dropboxEntries > 6 ? ` … et ${counts.dropboxEntries - 6} autre(s)` : "";
+        const more = counts.backupEntries > 6 ? ` … et ${counts.backupEntries - 6} autre(s)` : "";
         archiveSummaryEl.insertAdjacentHTML(
           "beforeend",
           `<p class="muted" style="margin:0.35rem 0 0;font-size:0.78rem;">Sauvegarde en ligne à purger : ${paths}${more}.</p>`
@@ -965,7 +965,7 @@
           `<p class="muted" style="margin:0.35rem 0 0;font-size:0.78rem;">Non ciblés (protégés) : ${names}${more}.</p>`
         );
       }
-      if (inv.library && inv.library.source !== "full") {
+      if (inv.catalog && inv.catalog.source !== "full") {
         archiveSummaryEl.insertAdjacentHTML(
           "beforeend",
           `<p class="muted" style="margin:0.35rem 0 0;font-size:0.78rem;">Inventaire partiel (dernière lecture courte) : la lecture complète est faite à l'ouverture de la confirmation.</p>`
@@ -974,17 +974,17 @@
     }
     if (archiveMessageEl) {
       const inv = archive.inventory;
-      const lib = inv?.library || {};
+      const lib = inv?.catalog || {};
       let message = "";
       let kind = "warning";
       if (archive.inventoryError) {
         message = `Inventaire des archives impossible : ${archive.inventoryError}${inv ? " Les compteurs affichés datent de la dernière lecture réussie." : ""} Clique sur « Actualiser l'inventaire » pour réessayer.`;
         kind = "error";
       } else if (inv) {
-        const dbx = inv.dropbox || {};
-        if (inv.config?.tiktokConfigured && (inv.libraryError || lib.error)) {
+        const dbx = inv.backup || {};
+        if (inv.config?.publisherConfigured && (inv.catalogError || lib.error)) {
           message = "Le stockage distant est indisponible pour le moment. La confirmation sera bloquée tant que la lecture n'est pas rétablie.";
-        } else if (inv.config?.tiktokConfigured && lib.pending) {
+        } else if (inv.config?.publisherConfigured && lib.pending) {
           message = lib.source === "full"
             ? "Lecture complète des médias en cours : les compteurs peuvent encore évoluer."
             : "Lecture des médias en cours : le reste de l'inventaire sera compté à l'ouverture de la confirmation.";
@@ -992,7 +992,7 @@
         } else if (dbx.pending) {
           message = "La sauvegarde en ligne sera vérifiée à l'ouverture de la confirmation (lecture seule).";
           kind = "info";
-        } else if (!inv.config?.dropboxConfigured) {
+        } else if (!inv.config?.backupConfigured) {
           message = "Sauvegarde en ligne non configurée : seule la suppression locale peut être lancée ; la sauvegarde d'état ne sera pas mise à jour.";
         } else if (!dbx.available && dbx.error) {
           message = "La sauvegarde en ligne est indisponible pour le moment. La confirmation sera bloquée tant que la lecture n'est pas rétablie.";
@@ -1016,9 +1016,9 @@
     const busy = archive.inventoryLoading || Boolean(archive.state?.running) || archive.submitting;
     if (archiveRefreshBtn) archiveRefreshBtn.disabled = busy;
     const media = Number(inv?.counts?.media) || 0;
-    const dropboxPending = Boolean(inv?.dropbox?.pending);
-    const dropboxTargets = Number(inv?.counts?.dropboxEntries) || 0;
-    if (archiveBtn) archiveBtn.disabled = !inv || busy || (media === 0 && dropboxTargets === 0 && !dropboxPending);
+    const backupPending = Boolean(inv?.backup?.pending);
+    const backupTargets = Number(inv?.counts?.backupEntries) || 0;
+    if (archiveBtn) archiveBtn.disabled = !inv || busy || (media === 0 && backupTargets === 0 && !backupPending);
   }
 
   function renderArchiveState() {
@@ -1034,12 +1034,12 @@
     const hasReport = Boolean(st.running || st.result || st.error);
     if (archiveProgressEl) archiveProgressEl.hidden = !hasReport;
     if (hasReport) {
-      const total = (Number(progress.mediaTotal) || 0) + (Number(progress.dropboxEntriesTotal) || 0);
+      const total = (Number(progress.mediaTotal) || 0) + (Number(progress.backupEntriesTotal) || 0);
       const done =
         (Number(progress.mediaDone) || 0) +
         (Number(progress.mediaFailed) || 0) +
-        (Number(progress.dropboxEntriesDone) || 0) +
-        (Number(progress.dropboxEntriesFailed) || 0);
+        (Number(progress.backupEntriesDone) || 0) +
+        (Number(progress.backupEntriesFailed) || 0);
       const percent = total > 0 ? Math.round(Math.min(1, done / total) * 100) : st.running ? 5 : 100;
       if (archiveBarEl) archiveBarEl.style.width = `${percent}%`;
       const parts = [];
@@ -1058,10 +1058,10 @@
           }`
         );
       }
-      if ((Number(progress.dropboxEntriesTotal) || 0) > 0) {
+      if ((Number(progress.backupEntriesTotal) || 0) > 0) {
         parts.push(
-          `Sauvegarde en ligne : ${Number(progress.dropboxEntriesDone) || 0} entrée(s) supprimée(s) sur ${Number(progress.dropboxEntriesTotal) || 0} (${Number(progress.dropboxFilesDeleted) || 0} fichier(s), ${formatBytes(progress.dropboxBytesDeleted || 0)})${
-            Number(progress.dropboxEntriesFailed) ? ` · ${Number(progress.dropboxEntriesFailed)} échec(s)` : ""
+          `Sauvegarde en ligne : ${Number(progress.backupEntriesDone) || 0} entrée(s) supprimée(s) sur ${Number(progress.backupEntriesTotal) || 0} (${Number(progress.backupFilesDeleted) || 0} fichier(s), ${formatBytes(progress.backupBytesDeleted || 0)})${
+            Number(progress.backupEntriesFailed) ? ` · ${Number(progress.backupEntriesFailed)} échec(s)` : ""
           }`
         );
       }
@@ -1210,10 +1210,10 @@
   }
 
   function archivePlanBAllowed(payload) {
-    if (!payload?.config?.tiktokConfigured) return false;
-    const lib = payload.library || {};
-    const dbx = payload.dropbox || {};
-    if (payload.config?.dropboxConfigured && !dbx.available && !dbx.pending) return false;
+    if (!payload?.config?.publisherConfigured) return false;
+    const lib = payload.catalog || {};
+    const dbx = payload.backup || {};
+    if (payload.config?.backupConfigured && !dbx.available && !dbx.pending) return false;
     return (
       Boolean(lib.loaded) &&
       lib.source !== "none" &&
@@ -1334,12 +1334,12 @@
       archive.inventory = payload;
       renderArchiveSummary();
       const counts = payload.counts || {};
-      const dbx = payload.dropbox || {};
-      const lib = payload.library || {};
-      const pending = Boolean(payload.config?.tiktokConfigured && lib.pending);
+      const dbx = payload.backup || {};
+      const lib = payload.catalog || {};
+      const pending = Boolean(payload.config?.publisherConfigured && lib.pending);
       archive.dialogPlanBTargets = archivePlanBAllowed(payload) ? Number(counts.media) || 0 : 0;
       const items = [];
-      if (payload.config?.tiktokConfigured && (lib.source !== "full" || lib.pending || lib.error)) {
+      if (payload.config?.publisherConfigured && (lib.source !== "full" || lib.pending || lib.error)) {
         const progressBits = [];
         if (Number(lib.pages) > 0) progressBits.push(`${Number(lib.pages)} page(s) lue(s)`);
         if (Number(lib.images) > 0) progressBits.push(`${Number(lib.images)} fichier(s) repéré(s)`);
@@ -1367,7 +1367,7 @@
         }
       }
       if (dbx.available) {
-        items.push(`<li><span>Entrées de la sauvegarde en ligne à purger</span><strong>${Number(counts.dropboxEntries) || 0} · ${escapeHtml(formatBytes(counts.dropboxBytes || 0))}</strong></li>`);
+        items.push(`<li><span>Entrées de la sauvegarde en ligne à purger</span><strong>${Number(counts.backupEntries) || 0} · ${escapeHtml(formatBytes(counts.backupBytes || 0))}</strong></li>`);
         items.push(`<li><span>Entrées de la sauvegarde en ligne protégées (médias du tableau de bord + sauvegarde d'état)</span><strong>${Number(dbx.protectedCount) || 0}</strong></li>`);
         if (Number(dbx.ignoredCount) > 0) {
           items.push(`<li><span>Entrées de la sauvegarde en ligne non reconnues (jamais touchées)</span><strong>${Number(dbx.ignoredCount) || 0}</strong></li>`);
@@ -1381,7 +1381,7 @@
         }
       } else if (pending) {
         items.push(`<li><span>Sauvegarde en ligne</span><strong>vérifiée à la fin de la lecture ou au plan B</strong></li>`);
-      } else if (payload.config?.dropboxConfigured) {
+      } else if (payload.config?.backupConfigured) {
         items.push(`<li><span>Sauvegarde en ligne</span><strong>non lue</strong></li>`);
       } else {
         items.push(`<li><span>Sauvegarde en ligne</span><strong>non configurée (ignorée)</strong></li>`);
@@ -1443,11 +1443,11 @@
       archive.dialogFullError = null;
       archive.dialogPlanB = false;
       const fullReady =
-        !payload.config?.tiktokConfigured ||
+        !payload.config?.publisherConfigured ||
         (Boolean(lib.full) && !lib.pending && !lib.error);
-      if (!fullReady && payload.config?.tiktokConfigured) {
-        if (payload.libraryError || lib.error) {
-          const reason = payload.libraryError || lib.error;
+      if (!fullReady && payload.config?.publisherConfigured) {
+        if (payload.catalogError || lib.error) {
+          const reason = payload.catalogError || lib.error;
           archive.dialogFullError = lib.timedOut
             ? `La lecture complète des médias a dépassé le délai maximal (${Number(lib.pages) || 0} page(s) lue(s), ${Number(lib.images) || 0} fichier(s)).`
             : "La lecture complète des médias est impossible pour le moment.";
@@ -1456,10 +1456,10 @@
             "La lecture complète des médias n'a pas abouti. Tu peux réessayer, ou utiliser le plan B sur les cibles confirmées par la lecture courte.";
         }
         archive.dialogRetryAvailable = true;
-      } else if (payload.config?.dropboxConfigured && !dbx.available) {
+      } else if (payload.config?.backupConfigured && !dbx.available) {
         archive.dialogBlocker = "La lecture de la sauvegarde en ligne est impossible pour le moment. Aucune suppression n'a été lancée.";
         archive.dialogRetryAvailable = true;
-      } else if ((Number(counts.media) || 0) === 0 && (Number(counts.dropboxEntries) || 0) === 0) {
+      } else if ((Number(counts.media) || 0) === 0 && (Number(counts.backupEntries) || 0) === 0) {
         archive.dialogBlocker = "Rien à nettoyer : aucun média archivé restant et aucune entrée de sauvegarde en ligne à purger.";
       } else if (fullReady) {
         // Lecture complète prête (ou réutilisée) : la confirmation s'active

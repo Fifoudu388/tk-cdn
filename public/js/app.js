@@ -179,7 +179,7 @@ fetch("/api/config")
     if (logsTab && cfg.user?.role === "admin") {
       logsTab.hidden = false;
     }
-    configured = Boolean(cfg.tiktokConfigured);
+    configured = Boolean(cfg.publisherConfigured);
     if (!configured) {
       configWarning.hidden = false;
       submitBtn.disabled = true;

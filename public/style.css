@@ -1250,7 +1250,7 @@ input[type="checkbox"] {
   flex: 0 0 auto;
 }
 
-.archive-backup-status {
+.backup-status {
   flex: 1 1 100%;
   margin: 0;
   padding: 0.65rem 0.85rem;
@@ -1262,21 +1262,21 @@ input[type="checkbox"] {
   line-height: 1.5;
 }
 
-.archive-backup-status strong {
+.backup-status strong {
   color: var(--text);
 }
 
-.archive-backup-status code {
+.backup-status code {
   font-family: var(--mono);
   font-size: 0.85em;
 }
 
-.archive-backup-status.is-ok {
+.backup-status.is-ok {
   border-color: rgba(61, 219, 180, 0.3);
   background: rgba(61, 219, 180, 0.06);
 }
 
-.archive-backup-status.is-warning {
+.backup-status.is-warning {
   border-color: rgba(255, 196, 107, 0.28);
   background: rgba(255, 196, 107, 0.05);
 }

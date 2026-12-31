@@ -10,14 +10,14 @@
   const badgeEl = $("workersBadge");
   const refreshBtn = $("workersRefresh");
   const updateAllBtn = $("workersUpdateAll");
-  const dropboxBackupBtn = $("workersOnlineBackup");
-  const dropboxRestoreBtn = $("workersOnlineRestore");
-  const dropboxMessageEl = $("workersOnlineMessage");
+  const backupSendBtn = $("workersOnlineBackup");
+  const backupRestoreBtn = $("workersOnlineRestore");
+  const backupMessageEl = $("workersOnlineMessage");
   const telegramTestBtn = $("workersTelegramTest");
   const telegramMessageEl = $("workersTelegramMessage");
-  const dropboxRestoreDialog = $("workerOnlineRestoreDialog");
-  const dropboxRestoreCancel = $("workerOnlineRestoreCancel");
-  const dropboxRestoreOk = $("workerOnlineRestoreOk");
+  const backupRestoreDialog = $("workerOnlineRestoreDialog");
+  const backupRestoreCancel = $("workerOnlineRestoreCancel");
+  const backupRestoreOk = $("workerOnlineRestoreOk");
   const messageEl = $("workerMessage");
   const form = $("workerForm");
   const nameInput = $("workerNameInput");
@@ -44,7 +44,7 @@
     lastUpdated: null,
     pendingDelete: null,
     deleting: false,
-    dropboxBusy: false,
+    backupBusy: false,
     priorityBusy: false,
   };
 
@@ -94,15 +94,15 @@
     messageEl.hidden = !text;
   }
 
-  const DROPBOX_NOT_CONFIGURED =
+  const BACKUP_NOT_CONFIGURED =
     "La sauvegarde en ligne n'est pas configurée sur ce serveur.";
 
   function showBackupMessage(text, kind = "ok") {
-    if (!dropboxMessageEl) return;
-    dropboxMessageEl.textContent = text || "";
-    dropboxMessageEl.className = `callout ${kind}`;
-    dropboxMessageEl.dataset.kind = kind;
-    dropboxMessageEl.hidden = !text;
+    if (!backupMessageEl) return;
+    backupMessageEl.textContent = text || "";
+    backupMessageEl.className = `callout ${kind}`;
+    backupMessageEl.dataset.kind = kind;
+    backupMessageEl.hidden = !text;
   }
 
   function showTelegramMessage(text, kind = "ok") {
@@ -139,32 +139,32 @@
   }
 
   function setBackupBusy(busy, active = "") {
-    state.dropboxBusy = busy;
-    if (dropboxBackupBtn) {
-      dropboxBackupBtn.disabled = busy;
-      dropboxBackupBtn.textContent = busy && active === "backup" ? "Envoi…" : "Tout envoyer";
+    state.backupBusy = busy;
+    if (backupSendBtn) {
+      backupSendBtn.disabled = busy;
+      backupSendBtn.textContent = busy && active === "backup" ? "Envoi…" : "Tout envoyer";
     }
-    if (dropboxRestoreBtn) {
-      dropboxRestoreBtn.disabled = busy;
-      dropboxRestoreBtn.textContent = busy && active === "restore" ? "Récupération…" : "Tout récupérer";
+    if (backupRestoreBtn) {
+      backupRestoreBtn.disabled = busy;
+      backupRestoreBtn.textContent = busy && active === "restore" ? "Récupération…" : "Tout récupérer";
     }
-    if (dropboxRestoreOk) {
-      dropboxRestoreOk.disabled = busy;
-      dropboxRestoreOk.textContent = busy && active === "restore" ? "Récupération…" : "Récupérer tout";
+    if (backupRestoreOk) {
+      backupRestoreOk.disabled = busy;
+      backupRestoreOk.textContent = busy && active === "restore" ? "Récupération…" : "Récupérer tout";
     }
   }
 
   async function sendAllToBackup() {
-    if (state.dropboxBusy) return;
-    if (state.data && state.data.dropboxConfigured === false) {
-      showBackupMessage(DROPBOX_NOT_CONFIGURED, "error");
+    if (state.backupBusy) return;
+    if (state.data && state.data.backupConfigured === false) {
+      showBackupMessage(BACKUP_NOT_CONFIGURED, "error");
       toast("Tout envoyer impossible : la sauvegarde en ligne n'est pas configurée.", "error");
       return;
     }
     setBackupBusy(true, "backup");
     showBackupMessage("Envoi de tout l'état vers la sauvegarde en ligne en cours…", "info");
     try {
-      const response = await fetch("/api/dropbox/backup", { method: "POST" });
+      const response = await fetch("/api/backup/save", { method: "POST" });
       const payload = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(payload.error || `Erreur HTTP ${response.status}`);
       const info = payload.state && typeof payload.state === "object" ? payload.state : {};
@@ -188,28 +188,28 @@
   }
 
   function openBackupRestoreDialog() {
-    if (state.dropboxBusy) return;
-    if (state.data && state.data.dropboxConfigured === false) {
-      showBackupMessage(DROPBOX_NOT_CONFIGURED, "error");
+    if (state.backupBusy) return;
+    if (state.data && state.data.backupConfigured === false) {
+      showBackupMessage(BACKUP_NOT_CONFIGURED, "error");
       toast("Tout récupérer impossible : la sauvegarde en ligne n'est pas configurée.", "error");
       return;
     }
-    dropboxRestoreDialog?.showModal();
+    backupRestoreDialog?.showModal();
   }
 
   async function restoreAllFromBackup() {
-    if (state.dropboxBusy) return;
-    if (state.data && state.data.dropboxConfigured === false) {
-      dropboxRestoreDialog?.close();
-      showBackupMessage(DROPBOX_NOT_CONFIGURED, "error");
+    if (state.backupBusy) return;
+    if (state.data && state.data.backupConfigured === false) {
+      backupRestoreDialog?.close();
+      showBackupMessage(BACKUP_NOT_CONFIGURED, "error");
       toast("Tout récupérer impossible : la sauvegarde en ligne n'est pas configurée.", "error");
       return;
     }
-    dropboxRestoreDialog?.close();
+    backupRestoreDialog?.close();
     setBackupBusy(true, "restore");
     showBackupMessage("Récupération de tout l'état depuis la sauvegarde en ligne en cours…", "info");
     try {
-      const response = await fetch("/api/contents/dropbox/restore", { method: "POST" });
+      const response = await fetch("/api/contents/backup/restore", { method: "POST" });
       const payload = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(payload.error || `Erreur HTTP ${response.status}`);
       const recovered = Array.isArray(payload.recovered) ? payload.recovered : [];
@@ -637,14 +637,14 @@
   });
   refreshBtn?.addEventListener("click", () => load().finally(schedule));
   updateAllBtn?.addEventListener("click", () => requestUpdate({ all: true }));
-  dropboxBackupBtn?.addEventListener("click", () => sendAllToBackup());
+  backupSendBtn?.addEventListener("click", () => sendAllToBackup());
   telegramTestBtn?.addEventListener("click", () => sendTelegramTestMessage());
-  dropboxRestoreBtn?.addEventListener("click", () => openBackupRestoreDialog());
-  dropboxRestoreCancel?.addEventListener("click", () => dropboxRestoreDialog?.close());
-  dropboxRestoreDialog?.addEventListener("click", (event) => {
-    if (event.target === dropboxRestoreDialog) dropboxRestoreDialog.close();
+  backupRestoreBtn?.addEventListener("click", () => openBackupRestoreDialog());
+  backupRestoreCancel?.addEventListener("click", () => backupRestoreDialog?.close());
+  backupRestoreDialog?.addEventListener("click", (event) => {
+    if (event.target === backupRestoreDialog) backupRestoreDialog.close();
   });
-  dropboxRestoreOk?.addEventListener("click", () => restoreAllFromBackup());
+  backupRestoreOk?.addEventListener("click", () => restoreAllFromBackup());
   listEl?.addEventListener("click", (event) => {
     const priorityButton = event.target.closest(
       "[data-action='priority-up'], [data-action='priority-down'], [data-action='priority-preferred']"

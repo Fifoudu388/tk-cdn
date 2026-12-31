@@ -180,7 +180,7 @@
   // ---------- Rendu des cartes ----------
 
   function statusTag(item) {
-    if (item.origin === "library") return '<span class="status-tag warn">Archive</span>';
+    if (item.origin === "online") return '<span class="status-tag warn">Archive</span>';
     if (item.status === "done") return '<span class="status-tag ok">Terminé</span>';
     if (item.status === "error") return '<span class="status-tag err">Échec</span>';
     if (item.status === "queued" || item.stage === "queued") {

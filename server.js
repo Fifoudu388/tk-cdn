@@ -889,6 +889,8 @@ function neutralVisitorLogText(text) {
     .replace(/Hugging\s*Face/gi, "le service de stockage")
     .replace(/Dropbox/gi, "la sauvegarde en ligne")
     .replace(/TikTok/gi, "le service de stockage")
+    .replace(/\bcreative\s+library\b/gi, "stockage distant")
+    .replace(/\bads\s+manager\b/gi, "stockage distant")
     .replace(/ad[-_\s]?site/gi, "stockage")
     .replace(/\bPNG\b|\bBMP\b/g, "image")
     .replace(/biblioth[eè]ques?/gi, "stockage")
@@ -898,19 +900,20 @@ function neutralVisitorLogText(text) {
     .replace(/\b(?:TIKTOK|DROPBOX|HF)_[A-Z0-9_]+\b/g, "configuration");
 }
 
+function sanitizeVisitorValue(value) {
+  if (typeof value === "string") return neutralVisitorLogText(value);
+  if (Array.isArray(value)) return value.map(sanitizeVisitorValue);
+  if (value && typeof value === "object") {
+    const copy = {};
+    for (const [key, entry] of Object.entries(value)) copy[key] = sanitizeVisitorValue(entry);
+    return copy;
+  }
+  return value;
+}
+
 function neutralCleanupState(state) {
   if (!state || typeof state !== "object") return state;
-  const copy = { ...state };
-  if (Array.isArray(copy.logs)) {
-    copy.logs = copy.logs.map((entry) =>
-      entry && typeof entry === "object"
-        ? { ...entry, text: neutralVisitorLogText(entry.text) }
-        : entry
-    );
-  }
-  for (const key of ["error", "message", "reason", "abortReason"]) {
-    if (typeof copy[key] === "string") copy[key] = neutralVisitorLogText(copy[key]);
-  }
+  const copy = sanitizeVisitorValue(state);
   if (copy.result && typeof copy.result === "object") {
     copy.result = { ...copy.result, warnings: visitorWarnings(copy.result.warnings) };
   }
@@ -1308,10 +1311,10 @@ app.get("/api/events", (req, res) => {
 app.get("/api/config", (req, res) => {
   res.setHeader("Cache-Control", "no-store");
   res.json({
-    tiktokConfigured: config.tiktokConfigured,
+    publisherConfigured: config.tiktokConfigured,
     telegramConfigured: config.telegramConfigured,
-    dropboxConfigured: config.dropboxConfigured,
-    dropboxBackupIntervalMinutes: config.dropboxBackupIntervalMinutes,
+    backupConfigured: config.dropboxConfigured,
+    backupIntervalMinutes: config.dropboxBackupIntervalMinutes,
     registrationEnabled: config.registrationEnabled,
     user: publicUser(req.user),
   });
@@ -2447,12 +2450,12 @@ function contentFromJob(job, libraryByJob = new Map(), { includeSegments = true,
     resumable: resume.resumable,
     resumeIssue: resume.resumable ? null : resume.issue,
     diagnostic: job.status === "error" ? jobFailureDiagnostic(job, resume) : null,
-    dropbox: publicDropboxState(job),
+    backup: publicBackupState(job),
     publicPlayerUrl: null,
   };
 }
 
-function publicDropboxState(job) {
+function publicBackupState(job) {
   const dropbox = job?.dropbox;
   if (!dropbox || typeof dropbox !== "object") return null;
   const status = ["sending", "sent", "error"].includes(dropbox.status) ? dropbox.status : "error";
@@ -2483,7 +2486,7 @@ function contentFromLibrary(id, images, { includeSegments = true } = {}) {
   const first = sorted[0];
   return {
     id,
-    origin: "library",
+    origin: "online",
     name: `Vidéo ${id.slice(0, 8)}`,
     createdAt: first?.createdAt ? Date.parse(`${first.createdAt}T00:00:00`) || null : null,
     duration: null,
@@ -2502,7 +2505,7 @@ function contentFromLibrary(id, images, { includeSegments = true } = {}) {
     archivable: false,
     resumable: false,
     resumeIssue: null,
-    dropbox: null,
+    backup: null,
     publicPlayerUrl: null,
   };
 }
@@ -2584,8 +2587,8 @@ async function collectContents(user, { includeSegments = true } = {}) {
     warning: libraryError ? "Le service de stockage est temporairement indisponible." : null,
     libraryPending,
     libraryUpdatedAt,
-    dropboxConfigured: config.dropboxConfigured,
-    dropboxBackupIntervalMinutes: config.dropboxBackupIntervalMinutes,
+    backupConfigured: config.dropboxConfigured,
+    backupIntervalMinutes: config.dropboxBackupIntervalMinutes,
   };
 }
 
@@ -2636,7 +2639,7 @@ function mediaAccess(req, contentId) {
   }
   // Archive TikTok sans job.json : seul l'admin gère ses archives orphelines.
   if (!isAdminUser(req.user)) return { error: [404, "Contenu introuvable."] };
-  return { job: null, origin: "library" };
+  return { job: null, origin: "online" };
 }
 
 function folderPathFor(folders, folderId) {
@@ -2752,7 +2755,7 @@ function enrichMediaItem(content, entry, folders, isAdmin) {
   const item = {
     ...content,
     name:
-      content.origin === "library" && typeof entry?.title === "string" && entry.title.trim()
+      content.origin === "online" && typeof entry?.title === "string" && entry.title.trim()
         ? entry.title.trim()
         : content.name,
     description: typeof entry?.description === "string" ? entry.description : "",
@@ -2791,8 +2794,8 @@ app.get("/api/media", async (req, res) => {
       warning: collected.warning,
       libraryPending: collected.libraryPending,
       libraryUpdatedAt: collected.libraryUpdatedAt,
-      dropboxConfigured: collected.dropboxConfigured,
-      dropboxBackupIntervalMinutes: collected.dropboxBackupIntervalMinutes,
+      backupConfigured: collected.backupConfigured,
+      backupIntervalMinutes: collected.backupIntervalMinutes,
       user: publicUser(req.user),
     });
   } catch (err) {
@@ -3118,7 +3121,7 @@ app.post("/api/media/:id/cover", (req, res) => {
   });
 });
 
-app.post("/api/media/:id/cover/from-tiktok", express.json(), async (req, res) => {
+app.post(["/api/media/:id/cover/from-video", "/api/media/:id/cover/from-tiktok"], express.json(), async (req, res) => {
   const access = mediaAccess(req, req.params.id);
   if (access.error) return res.status(access.error[0]).json({ error: access.error[1] });
   if (!access.job) {
@@ -3258,8 +3261,8 @@ app.get("/api/contents", async (req, res) => {
       warning,
       libraryPending,
       libraryUpdatedAt,
-      dropboxConfigured,
-      dropboxBackupIntervalMinutes,
+      backupConfigured,
+      backupIntervalMinutes,
     } = await collectContents(req.user, { includeSegments: !light });
     const durationMs = Math.round(performance.now() - startedAt);
     res.setHeader("Cache-Control", "no-store");
@@ -3270,8 +3273,8 @@ app.get("/api/contents", async (req, res) => {
       warning,
       libraryPending,
       libraryUpdatedAt,
-      dropboxConfigured,
-      dropboxBackupIntervalMinutes,
+      backupConfigured,
+      backupIntervalMinutes,
       user: publicUser(req.user),
     });
   } catch (err) {
@@ -3577,7 +3580,7 @@ app.get("/api/logs", (req, res) => {
 // segments restants, pause éventuelle (10009), dernière erreur et détail par
 // média (images nommées vues). Le scan continue même si le Dashboard est
 // rechargé ou fermé.
-app.get("/api/tiktok/sweep", (req, res) => {
+app.get(["/api/catalog/sweep", "/api/tiktok/sweep"], (req, res) => {
   res.setHeader("Cache-Control", "no-store, max-age=0");
   res.setHeader("Pragma", "no-cache");
   if (!isAdminUser(req.user)) {
@@ -3594,7 +3597,7 @@ app.get("/api/tiktok/sweep", (req, res) => {
 
 // Bouton « Scan manuel » : relance un balayage complet de la bibliothèque
 // depuis la page 1, sans attendre qu'une requête arrive sur un média.
-app.post("/api/tiktok/sweep", express.json(), (req, res) => {
+app.post(["/api/catalog/sweep", "/api/tiktok/sweep"], express.json(), (req, res) => {
   res.setHeader("Cache-Control", "no-store, max-age=0");
   res.setHeader("Pragma", "no-cache");
   if (!isAdminUser(req.user)) {
@@ -3663,10 +3666,7 @@ app.get("/api/legacy-cleanup/inventory", async (req, res) => {
   try {
     const includeCreative = String(req.query.remote || "") !== "0";
     const inventory = await buildLegacyCleanupInventory({ includeCreative });
-    if (inventory && typeof inventory === "object" && Array.isArray(inventory.warnings)) {
-      inventory.warnings = inventory.warnings.map(neutralVisitorLogText);
-    }
-    res.json(inventory);
+    res.json(neutralCleanupState(inventory));
   } catch (err) {
     console.error("[legacy-cleanup]", err.message);
     res.status(500).json({ error: "Impossible de préparer l'inventaire du nettoyage." });
@@ -3742,26 +3742,26 @@ app.get("/api/archive-cleanup/inventory", async (req, res) => {
     });
     if (inventory && typeof inventory === "object") {
       inventory.warnings = visitorWarnings(inventory.warnings);
-      if (inventory.libraryInfo) {
-        inventory.libraryInfo = {
-          ...inventory.libraryInfo,
-          error: inventory.libraryInfo.error
-            ? visitorErrorMessage(inventory.libraryInfo.error, "Le service de stockage est temporairement indisponible.")
-            : null,
+      if (inventory.catalog) {
+        inventory.catalog = {
+          ...inventory.catalog,
+          error: inventory.catalog.error
+            ? visitorErrorMessage(inventory.catalog.error, "Le service de stockage est temporairement indisponible.")
+            : inventory.catalog.error,
         };
       }
-      if (typeof inventory.libraryError === "string") {
-        inventory.libraryError = visitorErrorMessage(
-          inventory.libraryError,
+      if (typeof inventory.catalogError === "string") {
+        inventory.catalogError = visitorErrorMessage(
+          inventory.catalogError,
           "Le service de stockage est temporairement indisponible."
         );
       }
-      if (inventory.dropboxInfo) {
-        inventory.dropboxInfo = {
-          ...inventory.dropboxInfo,
-          error: inventory.dropboxInfo.error
-            ? visitorErrorMessage(inventory.dropboxInfo.error, "Le service de sauvegarde est temporairement indisponible.")
-            : inventory.dropboxInfo.error,
+      if (inventory.backup) {
+        inventory.backup = {
+          ...inventory.backup,
+          error: inventory.backup.error
+            ? visitorErrorMessage(inventory.backup.error, "Le service de sauvegarde est temporairement indisponible.")
+            : inventory.backup.error,
         };
       }
     }
@@ -4287,7 +4287,7 @@ async function recoverFromDropbox(owner) {
 
 // Liste les archives Dropbox (/tk-cdn), restaure d'abord l'état complet
 // (comptes, dossiers, fiches, corbeille, couvertures) puis les contenus.
-app.post("/api/contents/dropbox/restore", async (req, res) => {
+app.post(["/api/contents/backup/restore", "/api/contents/dropbox/restore"], async (req, res) => {
   if (!isAdminUser(req.user)) {
     return res.status(403).json({
       error: "La récupération est réservée à l'administrateur.",
@@ -4342,7 +4342,7 @@ app.post("/api/contents/dropbox/restore", async (req, res) => {
 });
 
 // Sauvegarde manuelle de l'état complet sur Dropbox (admin uniquement).
-app.post("/api/dropbox/backup", async (req, res) => {
+app.post(["/api/backup/save", "/api/dropbox/backup"], async (req, res) => {
   if (!isAdminUser(req.user)) {
     return res.status(403).json({
       error: "La sauvegarde complète est réservée à l'administrateur.",
@@ -4370,7 +4370,7 @@ app.post("/api/dropbox/backup", async (req, res) => {
 
 // Envoie l'archive d'un contenu prêt sur Dropbox (bouton « Envoyer sur Dropbox »).
 // Met aussi à jour la sauvegarde d'état complète (comptes, dossiers, médias).
-app.post("/api/contents/:id/dropbox", async (req, res) => {
+app.post(["/api/contents/:id/backup", "/api/contents/:id/dropbox"], async (req, res) => {
   const { id } = req.params;
   if (!UUID_RE.test(id)) {
     return res.status(400).json({ error: "Identifiant de contenu invalide." });
@@ -4387,7 +4387,7 @@ app.post("/api/contents/:id/dropbox", async (req, res) => {
     // renvoyé (signature). Aucun avertissement global n'est exposé au client.
     scheduleStateBackup("archive de contenu envoyée", { delayMs: 0 });
     res.setHeader("Cache-Control", "no-store");
-    res.json({ ok: true, dropbox, state: null, stateWarning: null, stateScheduled: true });
+    res.json({ ok: true, backup: dropbox, state: null, stateWarning: null, stateScheduled: true });
   } catch (err) {
     console.error(`[dropbox ${id}]`, err.userMessage || err.message);
     const safeDropbox =
@@ -4407,7 +4407,7 @@ app.post("/api/contents/:id/dropbox", async (req, res) => {
           err.userMessage || err.message,
           "Impossible d'enregistrer la sauvegarde pour le moment. Réessaie plus tard."
         ),
-        dropbox: safeDropbox,
+        backup: safeDropbox,
       });
   }
 });
@@ -4936,7 +4936,7 @@ app.get("/api/status", async (req, res) => {
       jobs.push({
         id,
         name: `Vidéo ${id.slice(0, 8)}`,
-        origin: "library",
+        origin: "online",
         status: "recovered",
         stage: "recovered",
         stageLabel: "Archive",
@@ -4974,7 +4974,7 @@ app.get("/api/status", async (req, res) => {
     res.setHeader("Cache-Control", "no-store");
     res.json({
       now,
-      tiktokConfigured: config.tiktokConfigured,
+      publisherConfigured: config.tiktokConfigured,
       activeCount,
       jobs: [...activeJobs, ...recentJobs],
       warnings,

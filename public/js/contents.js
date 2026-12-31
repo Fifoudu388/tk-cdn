@@ -15,7 +15,7 @@
   const importBtn = $("contentImport");
   const importInput = $("contentImportInput");
   const recoverBtn = $("contentOnlineRecover");
-  const dropboxStatusEl = $("dropboxStatus");
+  const backupStatusEl = $("backupStatus");
   const messageEl = $("contentMessage");
   const badge = $("contentsBadge");
 
@@ -40,8 +40,8 @@
     loaded: false,
     deleting: false,
     renamingId: null,
-    dropboxConfigured: false,
-    dropboxBackupIntervalMinutes: 30,
+    backupConfigured: false,
+    backupIntervalMinutes: 30,
     user: null,
     isAdmin: false,
     recovering: false,
@@ -136,29 +136,29 @@
       '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2.3 5.7M20 5v6h-6" /></svg>',
     archive:
       '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v11m0 0 4-4m-4 4-4-4M5 19h14" /></svg>',
-    dropbox:
+    backup:
       '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 18a4.5 4.5 0 0 1-.9-8.9 6 6 0 0 1 11.6 1.4A3.8 3.8 0 0 1 17 18H7Zm5-3v-6m0 0-2.5 2.5M12 9l2.5 2.5" /></svg>',
   };
 
   function updateBackupNotice() {
-    if (!dropboxStatusEl) return;
-    dropboxStatusEl.hidden = false;
+    if (!backupStatusEl) return;
+    backupStatusEl.hidden = false;
     if (recoverBtn) {
-      recoverBtn.disabled = !state.dropboxConfigured || state.recovering || !state.isAdmin;
-      recoverBtn.title = !state.dropboxConfigured
+      recoverBtn.disabled = !state.backupConfigured || state.recovering || !state.isAdmin;
+      recoverBtn.title = !state.backupConfigured
         ? "Sauvegarde en ligne non configurée sur le serveur."
         : !state.isAdmin
           ? "Récupération complète réservée à l'administrateur (comptes, dossiers et contenus de tous les comptes)"
           : "Restaurer l'état complet (comptes, dossiers, médias, couvertures) et les archives manquantes depuis la sauvegarde en ligne";
     }
-    if (state.dropboxConfigured) {
-      const minutes = Number(state.dropboxBackupIntervalMinutes) || 30;
-      dropboxStatusEl.className = "archive-backup-status is-ok";
-      dropboxStatusEl.innerHTML =
+    if (state.backupConfigured) {
+      const minutes = Number(state.backupIntervalMinutes) || 30;
+      backupStatusEl.className = "archive-backup-status is-ok";
+      backupStatusEl.innerHTML =
         `<strong>Sauvegarde en ligne active.</strong> Chaque contenu prêt est sauvegardé automatiquement, ainsi que l'état complet (comptes, dossiers, médias, corbeille, couvertures) après sa conversion puis toutes les ${escapeHtml(String(minutes))} min (rattrapage au démarrage). Un échec de sauvegarde ne change pas le statut du contenu.`;
     } else {
-      dropboxStatusEl.className = "archive-backup-status is-warning";
-      dropboxStatusEl.innerHTML =
+      backupStatusEl.className = "archive-backup-status is-warning";
+      backupStatusEl.innerHTML =
         "<strong>Sauvegarde en ligne non configurée.</strong> Demande à l'administrateur de l'activer pour la sauvegarde automatique et la récupération. La conversion et la lecture fonctionnent sans sauvegarde en ligne.";
     }
   }
@@ -172,11 +172,11 @@
     const segCount = item.segmentsTotal || segments?.length || item.segmentsUploaded || 0;
     const missingImage = Number(item.segmentsWithoutImage) || 0;
     const canPlay = Boolean(item.playerUrl);
-    const dropbox = item.dropbox && typeof item.dropbox === "object" ? item.dropbox : null;
-    const dropboxSending = dropbox?.status === "sending";
-    const dropboxSent = dropbox?.status === "sent";
-    const dropboxOutdated = dropboxSent && Boolean(dropbox?.outdated);
-    const dropboxFailed = dropbox?.status === "error";
+    const backup = item.backup && typeof item.backup === "object" ? item.backup : null;
+    const backupSending = backup?.status === "sending";
+    const backupSent = backup?.status === "sent";
+    const backupOutdated = backupSent && Boolean(backup?.outdated);
+    const backupFailed = backup?.status === "error";
 
     const actions = [];
     const resumeBlocked = item.origin === "local" && item.status === "error" && item.resumable === false;
@@ -203,18 +203,18 @@
       actions.push(
         `<button type="button" class="btn ghost btn-sm" data-action="archive" title="Télécharger l'archive de sauvegarde (seul moyen de récupérer la vidéo si le disque ou le serveur est perdu)">${ICON.archive}<span>Archive</span></button>`
       );
-      const dropboxLabel = dropboxSending
+      const backupLabel = backupSending
         ? "Sauvegarde…"
-        : dropboxSent
+        : backupSent
           ? "Mettre à jour la sauvegarde"
           : "Sauvegarder en ligne";
-      const dropboxTitle = !state.dropboxConfigured
+      const backupTitle = !state.backupConfigured
         ? "Sauvegarde en ligne non configurée sur le serveur."
-        : dropboxSent && dropbox?.path
+        : backupSent && backup?.path
           ? "Archive déjà sauvegardée en ligne"
           : "Enregistrer l'archive de sauvegarde en ligne";
       actions.push(
-        `<button type="button" class="btn ghost btn-sm" data-action="dropbox" ${!state.dropboxConfigured || dropboxSending ? "disabled" : ""} title="${escapeHtml(dropboxTitle)}">${ICON.dropbox}<span>${dropboxLabel}</span></button>`
+        `<button type="button" class="btn ghost btn-sm" data-action="backup" ${!state.backupConfigured || backupSending ? "disabled" : ""} title="${escapeHtml(backupTitle)}">${ICON.backup}<span>${backupLabel}</span></button>`
       );
     }
     if (item.origin === "local") {
@@ -239,7 +239,7 @@
       : "";
 
     const recoveredNote =
-      item.origin === "library"
+      item.origin === "online"
         ? '<p class="content-note">Fichiers de travail absents : parties récupérées depuis le stockage en ligne.</p>'
         : "";
     const missingImageNote =
@@ -277,14 +277,14 @@
           }. Elle part automatiquement dès que la précédente est prise en charge.</p>`
         : "";
 
-    const dropboxNote = dropboxSent
-      ? dropboxOutdated
+    const backupNote = backupSent
+      ? backupOutdated
         ? `<p class="content-note">Le contenu a changé depuis la dernière sauvegarde : l'archive sera renvoyée automatiquement (ou clique sur « Mettre à jour la sauvegarde »).</p>`
-        : `<p class="content-note">Archive sauvegardée en ligne${dropbox.uploadedAt ? ` (${formatDate(dropbox.uploadedAt)})` : ""}.</p>`
-      : dropboxSending
+        : `<p class="content-note">Archive sauvegardée en ligne${backup.uploadedAt ? ` (${formatDate(backup.uploadedAt)})` : ""}.</p>`
+      : backupSending
         ? '<p class="content-note">Enregistrement de la sauvegarde en ligne en cours…</p>'
-        : dropboxFailed
-          ? `<p class="content-error">Sauvegarde en ligne impossible : ${escapeHtml(dropbox.error || "réessaie plus tard.")}</p>`
+        : backupFailed
+          ? `<p class="content-error">Sauvegarde en ligne impossible : ${escapeHtml(backup.error || "réessaie plus tard.")}</p>`
           : "";
 
     return `
@@ -301,9 +301,9 @@
               ${item.queuePosition ? `<span class="status-tag live" title="Position dans la file d'envoi">File n° ${escapeHtml(String(item.queuePosition))}${item.queueTotal ? ` / ${escapeHtml(String(item.queueTotal))}` : ""}</span>` : ""}
               ${item.encodeMode ? `<span class="status-tag ${item.encodeMode === "copy" ? "ok" : "warn"}" title="${escapeHtml(item.encodeLabel || (item.encodeMode === "copy" ? "Copié sans perte" : "Converti"))}">${escapeHtml(item.encodeMode === "copy" ? (item.audioAction === "convert" ? "Vidéo copiée, son converti" : "Copié sans perte") : "Converti")}</span>` : ""}
               ${missingImage > 0 ? `<span class="status-tag warn" title="Parties introuvables sur le stockage">${missingImage} introuvable${missingImage > 1 ? "s" : ""}</span>` : ""}
-              ${dropboxSent ? `<span class="status-tag ${dropboxOutdated ? "warn" : "ok"}" title="${dropboxOutdated ? "Sauvegarde en ligne à mettre à jour" : "Archive sauvegardée en ligne"}">Sauvegarde</span>` : ""}
-              ${dropboxSending ? '<span class="status-tag live">Sauvegarde…</span>' : ""}
-              ${dropboxFailed ? '<span class="status-tag err" title="Échec de la sauvegarde en ligne">Sauvegarde</span>' : ""}
+              ${backupSent ? `<span class="status-tag ${backupOutdated ? "warn" : "ok"}" title="${backupOutdated ? "Sauvegarde en ligne à mettre à jour" : "Archive sauvegardée en ligne"}">Sauvegarde</span>` : ""}
+              ${backupSending ? '<span class="status-tag live">Sauvegarde…</span>' : ""}
+              ${backupFailed ? '<span class="status-tag err" title="Échec de la sauvegarde en ligne">Sauvegarde</span>' : ""}
               <span>${formatDate(item.createdAt)}</span>
               ${duration ? `<span>${duration}</span>` : ""}
               ${size ? `<span>${escapeHtml(size)}</span>` : ""}
@@ -316,7 +316,7 @@
           ${item.error ? `<p class="content-error">${escapeHtml(item.error)}</p>` : ""}
           ${diagnosticNote}
           ${resumeBlockedNote}
-          ${dropboxNote}
+          ${backupNote}
           <div class="content-actions">${actions.join("")}</div>
           ${segmentsHtml}
         </div>
@@ -447,8 +447,8 @@
         state.items = contents;
         state.fingerprint = fingerprint;
       }
-      state.dropboxConfigured = Boolean(payload.dropboxConfigured);
-      state.dropboxBackupIntervalMinutes = Number(payload.dropboxBackupIntervalMinutes) || 30;
+      state.backupConfigured = Boolean(payload.backupConfigured);
+      state.backupIntervalMinutes = Number(payload.backupIntervalMinutes) || 30;
       state.user = payload.user || null;
       state.isAdmin = payload.user?.role === "admin";
       state.loaded = true;
@@ -731,19 +731,19 @@
   }
 
   async function sendToBackup(item) {
-    if (!state.dropboxConfigured) {
+    if (!state.backupConfigured) {
       showMessage("La sauvegarde en ligne n'est pas configurée sur le serveur.");
       return;
     }
-    item.dropbox = { ...(item.dropbox || {}), status: "sending", error: null };
+    item.backup = { ...(item.backup || {}), status: "sending", error: null };
     render();
     showMessage("");
     try {
-      const response = await fetch(`/api/contents/${encodeURIComponent(item.id)}/dropbox`, {
+      const response = await fetch(`/api/contents/${encodeURIComponent(item.id)}/backup`, {
         method: "POST",
       });
       const payload = await response.json().catch(() => ({}));
-      if (payload.dropbox) item.dropbox = payload.dropbox;
+      if (payload.backup) item.backup = payload.backup;
       if (!response.ok) throw new Error(payload.error || `Erreur HTTP ${response.status}`);
       render();
       if (payload.stateWarning) {
@@ -756,8 +756,8 @@
         "ok"
       );
     } catch (err) {
-      if (!item.dropbox || item.dropbox.status !== "error") {
-        item.dropbox = { ...(item.dropbox || {}), status: "error", error: err.message };
+      if (!item.backup || item.backup.status !== "error") {
+        item.backup = { ...(item.backup || {}), status: "error", error: err.message };
       }
       render();
       showMessage("Impossible d'enregistrer la sauvegarde pour le moment, réessaie plus tard.");
@@ -772,7 +772,7 @@
       showMessage("La récupération depuis la sauvegarde en ligne est réservée à l'administrateur.");
       return;
     }
-    if (!state.dropboxConfigured) {
+    if (!state.backupConfigured) {
       showMessage("La sauvegarde en ligne n'est pas configurée sur le serveur.");
       return;
     }
@@ -784,7 +784,7 @@
     updateBackupNotice();
     showMessage("");
     try {
-      const response = await fetch("/api/contents/dropbox/restore", { method: "POST" });
+      const response = await fetch("/api/contents/backup/restore", { method: "POST" });
       const payload = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(payload.error || `Erreur HTTP ${response.status}`);
       const recovered = Array.isArray(payload.recovered) ? payload.recovered : [];
@@ -884,7 +884,7 @@
       resumeContent(item, button);
     } else if (action === "archive") {
       exportContents([item.id], button);
-    } else if (action === "dropbox") {
+    } else if (action === "backup") {
       sendToBackup(item);
     } else if (action === "rename") {
       openRename(item);
