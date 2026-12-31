@@ -152,6 +152,7 @@ import {
   addWorkerSegment,
   canAcceptDistributedUpload,
   claimWorkerJob,
+  confirmWorkerSourceSpooled,
   createManagedWorker,
   deleteManagedWorker,
   failWorkerJob,
@@ -623,6 +624,19 @@ app.get("/api/workers/jobs/:id/source", async (req, res) => {
   } catch (err) {
     console.error(`[workers source ${req.params.id}]`, err.message);
     if (!res.headersSent) res.status(500).json({ error: "Erreur interne du serveur." });
+  }
+});
+
+app.post("/api/workers/jobs/:id/source-spooled", express.json(), async (req, res) => {
+  const auth = requireWorkerAuth(req, res);
+  if (!auth) return;
+  try {
+    const body = req.body && typeof req.body === "object" ? req.body : {};
+    const result = await confirmWorkerSourceSpooled(auth.workerId, req.params.id, body.leaseId, body);
+    sendWorkerResult(res, result);
+  } catch (err) {
+    console.error(`[workers source-spooled ${req.params.id}]`, err.message);
+    res.status(500).json({ error: "Erreur interne du serveur." });
   }
 });
 

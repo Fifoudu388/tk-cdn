@@ -670,7 +670,22 @@ async function downloadRelaySource(base, token, jobId, leaseId) {
     headers: { Authorization: `Bearer ${token}`, "X-Worker-Lease": leaseId },
   });
   const bytes = Buffer.from(await response.arrayBuffer());
-  return { status: response.status, bytes: bytes.length };
+  const confirmed = await fetch(`${base}/api/workers/jobs/${jobId}/source-spooled`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+    body: JSON.stringify({ leaseId, bytes: bytes.length }),
+  });
+  return { status: response.status, bytes: bytes.length, confirmed: confirmed.status };
+}
+
+async function confirmRelaySource(base, token, jobId, leaseId, bytes) {
+  const response = await fetch(`${base}/api/workers/jobs/${jobId}/source-spooled`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+    body: JSON.stringify({ leaseId, bytes }),
+  });
+  const data = await response.json().catch(() => ({}));
+  return { status: response.status, data };
 }
 
 function makeWorkerEnv(dir, extra = {}) {
@@ -3091,6 +3106,17 @@ try {
     sourceOkRes.status === 200 && sourceBytes.length === fs.statSync(samplePath).size,
     "Worker autorisé à récupérer le flux source avec son bail"
   );
+  const sourceConfirm = await confirmRelaySource(
+    server5.base,
+    workerToken,
+    id5relay,
+    leaseId,
+    sourceBytes.length
+  );
+  check(
+    sourceConfirm.status === 200 && sourceConfirm.data?.bytes === sourceBytes.length,
+    "Worker : confirmation de la source spoolée acceptée (taille exacte), réponse 202 libérée"
+  );
   check(
     !fs.existsSync(path.join(DIR5, "outputs", id5relay, "source")),
     "Relais en flux : aucun fichier source créé sur le disque du serveur"
@@ -3745,6 +3771,17 @@ try {
     check(
       sourceRes.status === 200 && retainedBytes.length === fs.statSync(samplePath).size,
       "Source conservée : vidéo relayée entièrement reçue par le worker"
+    );
+    const retainedConfirm = await confirmRelaySource(
+      server5.base,
+      workerToken,
+      retainedId,
+      firstLease,
+      retainedBytes.length
+    );
+    check(
+      retainedConfirm.status === 200,
+      "Source conservée : spool confirmé par le worker, 202 libéré"
     );
     const retainedUpload = await retainedUp.promise;
     check(
@@ -15851,7 +15888,7 @@ process.exit(0);`,
 
       // ----- C) Groupe Hugging Face : plusieurs commits pour plusieurs groupes, progression segmentsUploaded -----
       await mockCall("/__mock/reset", { method: "POST", json: {} });
-      await mockConfig({ hfToken: HF_MOCK_TOKEN, hfCommitDelayMs: 350 });
+      await mockConfig({ hfToken: HF_MOCK_TOKEN, hfCommitDelayMs: 500 });
       const groupUp = startUploadRequest(
         adminHf,
         serverHf.base,
@@ -15859,6 +15896,18 @@ process.exit(0);`,
         "Film groupe Hugging Face.mp4",
         2
       );
+      let groupResponseAt = 0;
+      let groupDoneAt = 0;
+      let groupSourceAt202 = null;
+      const groupResponsePromise = groupUp.promise.then((result) => {
+        groupResponseAt = Date.now();
+        try {
+          groupSourceAt202 = fs.statSync(path.join(DIR_HF_WORKER, "outputs", groupUp.id, "source")).size;
+        } catch {
+          groupSourceAt202 = null;
+        }
+        return result;
+      });
       const observedUploaded = [];
       const groupDeadline = Date.now() + 90_000;
       let groupSeenDone = false;
@@ -15870,11 +15919,12 @@ process.exit(0);`,
         }
         if (res.data?.status === "done" || res.data?.status === "error") {
           groupSeenDone = true;
+          groupDoneAt = Date.now();
           break;
         }
         await new Promise((resolve) => setTimeout(resolve, 15));
       }
-      const groupUpRes = await groupUp.promise;
+      const groupUpRes = await groupResponsePromise;
       const groupFinal = groupSeenDone
         ? (await adminHf.request("GET", `/api/jobs/${groupUp.id}`)).data
         : await waitJob(adminHf, groupUp.id);
@@ -15905,12 +15955,22 @@ process.exit(0);`,
           observedUploaded[observedUploaded.length - 1] === groupSegCount,
         "Envoi HF groupé par le worker (plus de 8 segments) : un lot LFS et un commit NDJSON par groupe (2 commits pour 2 groupes, jamais un par segment), segmentsUploaded progresse par paliers jusqu'au total"
       );
+      check(
+        groupResponseAt > 0 &&
+          groupDoneAt > 0 &&
+          groupResponseAt < groupDoneAt &&
+          groupSourceAt202 === fs.statSync(hfGroupSample).size &&
+          !fs.existsSync(path.join(DIR_HF, "outputs", groupUp.id, "source")),
+        "Réponse 202 rendue dès la source spoolée : avant la fin de la conversion et des commits HF ralentis (500 ms), fichier source complet (taille exacte) sur le disque du worker, job poursuivi jusqu'à done, aucune source sur Wispbyte"
+      );
       const groupCommitLog = workerHf.logs.join("");
       check(
         /groupe Hugging Face envoyé \(8 segment\(s\), .*1 commit\)/.test(groupCommitLog) &&
           diskGroup.segments.every((segment) => HF_PATH_RE.test(segment.hfPath)),
         "Journal worker du groupe HF : groupe de 8 segments envoyé en 1 commit, chemins neutres conservés"
       );
+      // Reprise après redémarrage logique : la source spoolée est nettoyée à la
+      // fin réussie (déjà vérifié ci-dessus : plus de fichier source worker).
       await mockConfig({ hfCommitDelayMs: 0 });
 
       // Refus Wispbyte : une vidéo MP4 à index final (moov en fin de fichier)
