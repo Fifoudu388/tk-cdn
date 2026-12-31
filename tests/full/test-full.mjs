@@ -46,6 +46,7 @@ import {
   isHfSegment,
   newHfSegmentPath,
   uploadHfSegment,
+  uploadHfSegments,
 } from "../../lib/huggingface.js";
 import { config as appConfig } from "../../lib/config.js";
 import { collectMediaUrlRefreshCandidates } from "../../lib/url-refresh.js";
@@ -15500,6 +15501,37 @@ process.exit(0);`,
           /invalide/i.test(badPathErr?.message || ""),
         "Erreurs HF claires : jeton refusé (401, message HF_TOKEN), segment absent (404), segment vide ou chemin non neutre refusé"
       );
+
+      // Envoi groupé : plusieurs segments en un seul lot LFS et un seul commit
+      // NDJSON (plusieurs lignes lfsFile).
+      await mockCall("/__mock/reset", { method: "POST", json: {} });
+      const batchParts = Array.from({ length: 5 }, (_, i) => ({
+        buffer: crypto.randomBytes(8000 + i * 321),
+        hfPath: newHfSegmentPath(),
+      }));
+      const upBatch = await uploadHfSegments(batchParts);
+      const stateBatch = await mockState();
+      check(
+        upBatch.length === batchParts.length &&
+          upBatch.every(
+            (up, i) =>
+              up.mode === "lfs" &&
+              up.path === batchParts[i].hfPath &&
+              up.bytes === batchParts[i].buffer.length
+          ) &&
+          stateBatch.hits.hfUpload === 0 &&
+          stateBatch.hits.hfLfsBatch === 1 &&
+          stateBatch.hits.hfLfsPut === batchParts.length &&
+          stateBatch.hits.hfCommit === 1 &&
+          stateBatch.hits.hfCommitFiles === batchParts.length &&
+          stateBatch.hfFiles.length === batchParts.length &&
+          batchParts.every((part) => {
+            const file = stateBatch.hfFiles.find((entry) => entry.path === part.hfPath);
+            const sha = crypto.createHash("sha256").update(part.buffer).digest("hex");
+            return file?.size === part.buffer.length && file?.sha256 === sha;
+          }),
+        "Envoi groupé HF : 5 segments en un seul lot LFS (5 PUT), un seul commit NDJSON (5 lignes lfsFile), aucun appel direct, octets identiques (sha256)"
+      );
       globalThis.fetch = savedFetch2;
 
       // ----- B) Intégration : worker réel -> HF simulé -> lecture publique par proxy tk-cdn -----
@@ -15531,9 +15563,28 @@ process.exit(0);`,
         ],
         { encoding: "utf8" }
       );
+      const hfGroupSample = path.join(FULL_DIR, "sample-hf-group.mp4");
+      const genHfGroup = spawnSync(
+        FFMPEG,
+        [
+          "-y", "-v", "error",
+          "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=25",
+          "-f", "lavfi", "-i", "sine=frequency=440",
+          "-t", "24", "-c:v", "libx264", "-preset", "ultrafast", "-g", "25", "-keyint_min", "25",
+          "-sc_threshold", "0", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "64k",
+          "-movflags", "+faststart",
+          hfGroupSample,
+        ],
+        { encoding: "utf8" }
+      );
       check(
-        genHf.status === 0 && fs.existsSync(hfSample) && genHfNoFast.status === 0 && fs.existsSync(hfNoFast),
-        "Échantillons HF générés : vidéo Fast Start (6 s) et vidéo à index final (2 s)"
+        genHf.status === 0 &&
+          fs.existsSync(hfSample) &&
+          genHfNoFast.status === 0 &&
+          fs.existsSync(hfNoFast) &&
+          genHfGroup.status === 0 &&
+          fs.existsSync(hfGroupSample),
+        "Échantillons HF générés : vidéo Fast Start (6 s), vidéo à index final (2 s) et vidéo groupée (24 s)"
       );
       const DIR_HF = path.join(FULL_DIR, "run-hf");
       const DIR_HF_WORKER = path.join(FULL_DIR, "worker-hf");
@@ -15633,11 +15684,16 @@ process.exit(0);`,
           ) &&
           stateHf.hfFiles.reduce((sum, file) => sum + file.size, 0) === totalBytesHf &&
           stateHf.hits.hfUpload === 0 &&
-          stateHf.hits.hfCommit === diskHf.segments.length &&
+          stateHf.hits.hfLfsBatch === 1 &&
+          stateHf.hits.hfLfsPut === diskHf.segments.length &&
+          stateHf.hits.hfCommit === 1 &&
+          stateHf.hits.hfCommitFiles === diskHf.segments.length &&
+          diskHf.segments.length > 1 &&
+          stateHf.hits.hfCommit < diskHf.segments.length &&
           stateHf.hits.adSiteUpload === 0 &&
           stateHf.adSiteFiles.length === 0 &&
           stateHf.images.length === 0,
-        "Stockage Hugging Face prioritaire sur ad-site : un commit LFS par segment sur HF (aucun envoi direct), aucun envoi ad-site ni image Creative"
+        "Stockage Hugging Face prioritaire sur ad-site : segments regroupés (1 lot LFS, 1 commit NDJSON pour tous les segments, jamais un commit par segment, aucun envoi direct), aucun envoi ad-site ni image Creative"
       );
       const localFilesHf = fs.readdirSync(dirHfOut);
       check(
@@ -15792,6 +15848,70 @@ process.exit(0);`,
           !/Unhandled|ERR_UNHANDLED/i.test(logsHf),
         "Jeton HF jamais exposé : absent des réponses (contenus, job, player, playlist, en-têtes proxy) et des journaux serveur/worker, aucune erreur non gérée"
       );
+
+      // ----- C) Groupe Hugging Face : plusieurs commits pour plusieurs groupes, progression segmentsUploaded -----
+      await mockCall("/__mock/reset", { method: "POST", json: {} });
+      await mockConfig({ hfToken: HF_MOCK_TOKEN, hfCommitDelayMs: 350 });
+      const groupUp = startUploadRequest(
+        adminHf,
+        serverHf.base,
+        hfGroupSample,
+        "Film groupe Hugging Face.mp4",
+        2
+      );
+      const observedUploaded = [];
+      const groupDeadline = Date.now() + 90_000;
+      let groupSeenDone = false;
+      while (Date.now() < groupDeadline) {
+        const res = await adminHf.request("GET", `/api/jobs/${groupUp.id}`);
+        const value = Number(res.data?.segmentsUploaded) || 0;
+        if (observedUploaded.length === 0 || observedUploaded[observedUploaded.length - 1] !== value) {
+          observedUploaded.push(value);
+        }
+        if (res.data?.status === "done" || res.data?.status === "error") {
+          groupSeenDone = true;
+          break;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 15));
+      }
+      const groupUpRes = await groupUp.promise;
+      const groupFinal = groupSeenDone
+        ? (await adminHf.request("GET", `/api/jobs/${groupUp.id}`)).data
+        : await waitJob(adminHf, groupUp.id);
+      const diskGroup = JSON.parse(
+        fs.readFileSync(path.join(DIR_HF, "outputs", groupUp.id, "job.json"), "utf8")
+      );
+      const stateGroup = await mockState();
+      const groupSegCount = diskGroup.segments.length;
+      const expectedGroupCommits = Math.ceil(groupSegCount / 8);
+      const observedIntermediate = observedUploaded.some((value) => value > 0 && value < groupSegCount);
+      const observedMonotonic = observedUploaded.every(
+        (value, index) => index === 0 || value >= observedUploaded[index - 1]
+      );
+      check(
+        groupUpRes.status === 202 &&
+          groupFinal?.status === "done" &&
+          groupSegCount > 8 &&
+          expectedGroupCommits === 2 &&
+          Number(groupFinal?.segmentsUploaded) === groupSegCount &&
+          stateGroup.hits.hfUpload === 0 &&
+          stateGroup.hits.hfLfsBatch === expectedGroupCommits &&
+          stateGroup.hits.hfLfsPut === groupSegCount &&
+          stateGroup.hits.hfCommit === expectedGroupCommits &&
+          stateGroup.hits.hfCommitFiles === groupSegCount &&
+          stateGroup.hits.hfCommit < groupSegCount &&
+          observedIntermediate &&
+          observedMonotonic &&
+          observedUploaded[observedUploaded.length - 1] === groupSegCount,
+        "Envoi HF groupé par le worker (plus de 8 segments) : un lot LFS et un commit NDJSON par groupe (2 commits pour 2 groupes, jamais un par segment), segmentsUploaded progresse par paliers jusqu'au total"
+      );
+      const groupCommitLog = workerHf.logs.join("");
+      check(
+        /groupe Hugging Face envoyé \(8 segment\(s\), .*1 commit\)/.test(groupCommitLog) &&
+          diskGroup.segments.every((segment) => HF_PATH_RE.test(segment.hfPath)),
+        "Journal worker du groupe HF : groupe de 8 segments envoyé en 1 commit, chemins neutres conservés"
+      );
+      await mockConfig({ hfCommitDelayMs: 0 });
 
       // Refus Wispbyte : une vidéo MP4 à index final (moov en fin de fichier)
       // ne doit jamais être spoolée sur le disque du serveur en mode HF.

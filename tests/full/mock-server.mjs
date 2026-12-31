@@ -42,6 +42,7 @@ const hits = {
   hfLfsBatch: 0,
   hfLfsPut: 0,
   hfCommit: 0,
+  hfCommitFiles: 0,
   hfResolve: 0,
   hfRange: 0,
   hfAuthFail: 0,
@@ -100,6 +101,8 @@ const config = {
   hfUploadFail: false,
   hfDirectFail: false,
   hfResolveFail: false,
+  // Délai simulé avant la réponse du commit (mesure du regroupement).
+  hfCommitDelayMs: 0,
   // Creative Library TikTok Ads (simulation Ads Manager).
   adsListFail: false,
   adsListRateLimitOnce: false,
@@ -488,6 +491,7 @@ const server = http.createServer(async (req, res) => {
       hits.hfLfsBatch = 0;
       hits.hfLfsPut = 0;
       hits.hfCommit = 0;
+      hits.hfCommitFiles = 0;
       hits.hfResolve = 0;
       hits.hfRange = 0;
       hits.hfAuthFail = 0;
@@ -532,6 +536,7 @@ const server = http.createServer(async (req, res) => {
         hfUploadFail: false,
         hfDirectFail: false,
         hfResolveFail: false,
+        hfCommitDelayMs: 0,
         adsListFail: false,
         adsListRateLimitOnce: false,
         adsSessionExpired: false,
@@ -1098,6 +1103,10 @@ const server = http.createServer(async (req, res) => {
           added.push(hfPath);
         }
         hits.hfCommit++;
+        hits.hfCommitFiles += added.length;
+        if (config.hfCommitDelayMs > 0) {
+          await new Promise((resolve) => setTimeout(resolve, config.hfCommitDelayMs));
+        }
         return json(res, 200, { ok: true, added });
       }
       // Lot LFS : POST /datasets/<repo>.git/info/lfs/objects/batch
