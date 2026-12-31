@@ -17906,6 +17906,249 @@ process.exit(0);`,
         cancelUiLeaks.length === 0,
         `Interface d'annulation neutre : aucune mention de service, stockage ou format (fuites : ${cancelUiLeaks.join(", ") || "aucune"})`
       );
+
+      // ----- D) Disque du worker : dossiers orphelins nettoyés, source conservée gardée, suppression et hors ligne -----
+      const workerOutputsC = path.join(DIR_CANCEL_WORKER, "outputs");
+      const workerTmpC = path.join(DIR_CANCEL_WORKER, "tmp");
+      fs.mkdirSync(workerTmpC, { recursive: true });
+      const orphanWorkerId = crypto.randomUUID();
+      const orphanWorkerDir = path.join(workerOutputsC, orphanWorkerId);
+      fs.mkdirSync(orphanWorkerDir, { recursive: true });
+      fs.writeFileSync(path.join(orphanWorkerDir, "source"), Buffer.alloc(64 * 1024, 1));
+      fs.writeFileSync(path.join(orphanWorkerDir, "seg_00000.ts"), Buffer.alloc(4096, 2));
+      fs.writeFileSync(path.join(orphanWorkerDir, "enc.key"), Buffer.alloc(16, 3));
+      const orphanTmpFile = path.join(workerTmpC, `${orphanWorkerId}-probe.tmp`);
+      const staleTmpFile = path.join(workerTmpC, "reste-ancien.tmp");
+      fs.writeFileSync(orphanTmpFile, Buffer.alloc(1024, 4));
+      fs.writeFileSync(staleTmpFile, Buffer.alloc(2048, 5));
+      const staleDate = new Date(Date.now() - 48 * 3600 * 1000);
+      fs.utimesSync(staleTmpFile, staleDate, staleDate);
+      await waitFor(
+        () =>
+          !fs.existsSync(orphanWorkerDir) &&
+          !fs.existsSync(orphanTmpFile) &&
+          !fs.existsSync(staleTmpFile),
+        10_000,
+        "nettoyage des dossiers orphelins du worker"
+      ).catch(() => {});
+      check(
+        !fs.existsSync(orphanWorkerDir) &&
+          !fs.existsSync(orphanTmpFile) &&
+          !fs.existsSync(staleTmpFile),
+        "Worker : dossier d'un job disparu du serveur et fichiers tmp du job supprimés automatiquement"
+      );
+
+      const retainedIdC = crypto.randomUUID();
+      const retainedJobDir = path.join(DIR_CANCEL, "outputs", retainedIdC);
+      fs.mkdirSync(retainedJobDir, { recursive: true });
+      const retainedNow = Date.now();
+      fs.writeFileSync(
+        path.join(retainedJobDir, "job.json"),
+        JSON.stringify(
+          {
+            id: retainedIdC,
+            owner: ADMIN_USER,
+            name: "Film source conservée.mp4",
+            status: "error",
+            stage: "error",
+            queue: "distributed",
+            sourceMode: "relay",
+            storage: "hf",
+            createdAt: retainedNow,
+            finishedAt: retainedNow,
+            error: "Échec temporaire",
+            sourceRetained: {
+              workerId: workerIdC,
+              workerName: "Worker annulation",
+              size: 65536,
+              at: retainedNow,
+            },
+            segments: [],
+            bundles: [],
+            attempts: 1,
+          },
+          null,
+          2
+        )
+      );
+      const keptWorkerDir = path.join(workerOutputsC, retainedIdC);
+      fs.mkdirSync(keptWorkerDir, { recursive: true });
+      fs.writeFileSync(path.join(keptWorkerDir, "source"), Buffer.alloc(65536, 6));
+      fs.writeFileSync(path.join(keptWorkerDir, "seg_00000.ts"), Buffer.alloc(2048, 7));
+      fs.writeFileSync(path.join(keptWorkerDir, "source.chunk.0"), Buffer.alloc(2048, 8));
+      fs.writeFileSync(path.join(keptWorkerDir, "enc.key"), Buffer.alloc(16, 9));
+      fs.writeFileSync(path.join(keptWorkerDir, "master.m3u8"), "#EXTM3U\n");
+      const keptTmpFile = path.join(workerTmpC, `${retainedIdC}-probe.tmp`);
+      fs.writeFileSync(keptTmpFile, Buffer.alloc(128, 1));
+      const hbKeep = await callWorkerC("/api/workers/heartbeat", {
+        body: { name: "Worker annulation", concurrency: 1, running: [] },
+      });
+      check(
+        hbKeep.status === 200 &&
+          Array.isArray(hbKeep.data?.keepJobs) &&
+          hbKeep.data.keepJobs.includes(retainedIdC) &&
+          !hbKeep.data.keepJobs.includes(up.id),
+        "Heartbeat : liste keepJobs du worker (source conservée incluse, job annulé exclu)"
+      );
+      await waitFor(
+        () => {
+          const names = fs.existsSync(keptWorkerDir) ? fs.readdirSync(keptWorkerDir) : [];
+          return names.length === 1 && names[0] === "source" && !fs.existsSync(keptTmpFile);
+        },
+        10_000,
+        "nettoyage du dossier conservé (source seule)"
+      ).catch(() => {});
+      const keptNames = fs.existsSync(keptWorkerDir) ? fs.readdirSync(keptWorkerDir) : [];
+      check(
+        keptNames.length === 1 &&
+          keptNames[0] === "source" &&
+          !fs.existsSync(keptTmpFile) &&
+          !fs.existsSync(path.join(keptWorkerDir, "seg_00000.ts")) &&
+          !fs.existsSync(path.join(keptWorkerDir, "source.chunk.0")),
+        "Source conservée gardée sur le worker, segments .ts, morceaux et fichiers tmp du job retirés"
+      );
+
+      const delRetained = await adminC.request("DELETE", `/api/contents/${retainedIdC}`);
+      await waitFor(
+        () => !fs.existsSync(keptWorkerDir),
+        10_000,
+        "suppression de la source conservée après DELETE du média"
+      ).catch(() => {});
+      check(
+        delRetained.status === 200 && !fs.existsSync(keptWorkerDir),
+        "Suppression du média : la source conservée est effacée du worker au heartbeat suivant"
+      );
+
+      const cancelRetainedId = crypto.randomUUID();
+      const cancelRetainedServerDir = path.join(DIR_CANCEL, "outputs", cancelRetainedId);
+      fs.mkdirSync(cancelRetainedServerDir, { recursive: true });
+      const cancelRetainedNow = Date.now();
+      fs.writeFileSync(
+        path.join(cancelRetainedServerDir, "job.json"),
+        JSON.stringify(
+          {
+            id: cancelRetainedId,
+            owner: ADMIN_USER,
+            name: "Film actif source conservée.mp4",
+            status: "converting",
+            stage: "converting",
+            queue: "distributed",
+            sourceMode: "relay",
+            storage: "hf",
+            createdAt: cancelRetainedNow,
+            leaseId: `bail-${cancelRetainedId.slice(0, 8)}`,
+            leasedAt: cancelRetainedNow,
+            leaseExpiresAt: cancelRetainedNow + 3600_000,
+            workerId: workerIdC,
+            workerName: "Worker annulation",
+            attempts: 1,
+            sourceRetained: {
+              workerId: workerIdC,
+              workerName: "Worker annulation",
+              size: 65536,
+              at: cancelRetainedNow,
+            },
+            segments: [],
+            bundles: [],
+          },
+          null,
+          2
+        )
+      );
+      const cancelRetainedWorkerDir = path.join(workerOutputsC, cancelRetainedId);
+      fs.mkdirSync(cancelRetainedWorkerDir, { recursive: true });
+      fs.writeFileSync(path.join(cancelRetainedWorkerDir, "source"), Buffer.alloc(65536, 2));
+      const cancelRetainedRes = await adminC.request(
+        "POST",
+        `/api/contents/${cancelRetainedId}/cancel`
+      );
+      await waitFor(
+        () => !fs.existsSync(cancelRetainedWorkerDir),
+        10_000,
+        "suppression de la source conservée après annulation"
+      ).catch(() => {});
+      check(
+        cancelRetainedRes.status === 200 &&
+          cancelRetainedRes.data?.status === "cancelled" &&
+          !fs.existsSync(cancelRetainedWorkerDir),
+        "Annulation d'un job actif : la source conservée est effacée du worker au heartbeat suivant"
+      );
+
+      // Worker hors ligne au moment de la suppression : au redémarrage, le
+      // dossier du job supprimé disparaît et la source d'un job conservé reste.
+      await stopProcess(workerCancel.child);
+      workerCancel = null;
+      const offlineDeletedId = crypto.randomUUID();
+      const offlineKeptId = crypto.randomUUID();
+      const offlineJob = (id, retained, name) => {
+        const dir = path.join(DIR_CANCEL, "outputs", id);
+        fs.mkdirSync(dir, { recursive: true });
+        const now = Date.now();
+        fs.writeFileSync(
+          path.join(dir, "job.json"),
+          JSON.stringify(
+            {
+              id,
+              owner: ADMIN_USER,
+              name,
+              status: "error",
+              stage: "error",
+              queue: "distributed",
+              sourceMode: "relay",
+              storage: "hf",
+              createdAt: now,
+              finishedAt: now,
+              error: "Échec temporaire",
+              sourceRetained: retained
+                ? { workerId: workerIdC, workerName: "Worker annulation", size: 65536, at: now }
+                : undefined,
+              segments: [],
+              bundles: [],
+              attempts: 1,
+            },
+            null,
+            2
+          )
+        );
+      };
+      offlineJob(offlineDeletedId, true, "Film supprimé hors ligne.mp4");
+      offlineJob(offlineKeptId, true, "Film conservé hors ligne.mp4");
+      const offlineDeletedWorkerDir = path.join(workerOutputsC, offlineDeletedId);
+      const offlineKeptWorkerDir = path.join(workerOutputsC, offlineKeptId);
+      for (const dir of [offlineDeletedWorkerDir, offlineKeptWorkerDir]) {
+        fs.mkdirSync(dir, { recursive: true });
+        fs.writeFileSync(path.join(dir, "source"), Buffer.alloc(65536, 3));
+        fs.writeFileSync(path.join(dir, "seg_00001.ts"), Buffer.alloc(1024, 4));
+      }
+      const offlineDelete = await adminC.request("DELETE", `/api/contents/${offlineDeletedId}`);
+      check(
+        offlineDelete.status === 200 && fs.existsSync(offlineDeletedWorkerDir),
+        "Suppression côté serveur pendant que le worker est hors ligne (dossier encore présent sur son disque)"
+      );
+      workerCancel = await startWorkerProcess(DIR_CANCEL_WORKER, {
+        WORKER_SERVER_URL: serverCancel.base,
+        WORKER_TOKEN: tokenC,
+        WORKER_NAME: "Worker annulation",
+        WORKER_CONCURRENCY: "1",
+        WORKER_POLL_MS: "100",
+        WORKER_HEARTBEAT_MS: "300",
+      });
+      await waitFor(
+        () =>
+          !fs.existsSync(offlineDeletedWorkerDir) &&
+          fs.existsSync(offlineKeptWorkerDir) &&
+          fs.existsSync(path.join(offlineKeptWorkerDir, "source")) &&
+          !fs.existsSync(path.join(offlineKeptWorkerDir, "seg_00001.ts")),
+        15_000,
+        "nettoyage au redémarrage du worker hors ligne"
+      ).catch(() => {});
+      check(
+        !fs.existsSync(offlineDeletedWorkerDir) &&
+          fs.existsSync(path.join(offlineKeptWorkerDir, "source")) &&
+          !fs.existsSync(path.join(offlineKeptWorkerDir, "seg_00001.ts")) &&
+          workerCancel.logs.join("").includes(`dossier local orphelin supprimé : ${offlineDeletedId}`),
+        "Worker redémarré après suppression hors ligne : dossier du job supprimé effacé, source conservée d'un autre job intacte"
+      );
     } finally {
       await stopProcess(workerCancel?.child);
       await stopServer(serverCancel);
