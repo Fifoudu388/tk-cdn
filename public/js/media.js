@@ -260,6 +260,9 @@
     if (item.status === "recovered") {
       return { key: "recovered", label: "Archive", hint: "Fichiers disponibles en ligne uniquement" };
     }
+    if (item.status === "cancelled") {
+      return { key: "error", label: "Annulée", hint: "Conversion annulée" };
+    }
     return { key: "live", label: "En cours", hint: "Conversion en cours" };
   }
 
@@ -1134,6 +1137,7 @@
         ${playable ? `<button type="button" class="btn secondary btn-sm" data-action="sel-play-item">${ICON.play}<span>Lire</span></button>` : ""}
         ${canRenameItem(item) ? `<button type="button" class="btn ghost btn-sm" data-action="sel-rename-item">${ICON.pencil}<span>Renommer</span></button>` : ""}
         <button type="button" class="btn ghost btn-sm" data-action="sel-move-item">${ICON.move}<span>Déplacer</span></button>
+        ${item.status === "processing" ? `<button type="button" class="btn cancel-btn btn-sm" data-action="sel-cancel-item">${ICON.close}<span>Annuler</span></button>` : ""}
         <button type="button" class="btn ghost btn-sm is-danger-text" data-action="sel-delete-item" ${item.status === "processing" ? 'disabled title="Conversion en cours : attends la fin avant de supprimer"' : ""}>${ICON.trash}<span>Supprimer</span></button>
         ${closeBtn}
       </span>`;
@@ -1362,6 +1366,11 @@
           ${
             item.m3u8Direct
               ? `<button type="button" class="btn ghost btn-sm" data-action="copy-m3u8">${ICON.link}<span>Lien direct</span></button>`
+              : ""
+          }
+          ${
+            item.status === "processing"
+              ? `<button type="button" class="btn cancel-btn btn-sm" data-action="cancel-conversion" title="Arrêter cette conversion">${ICON.close}<span>Annuler</span></button>`
               : ""
           }
           <button type="button" class="btn ghost btn-sm" data-action="item-menu" aria-label="Actions du média">${ICON.more}<span>Actions</span></button>
@@ -1780,6 +1789,25 @@
     }
   }
 
+  function requestCancelConversion(item) {
+    if (!item || item.status !== "processing") return;
+    if (!window.TkCancelConversion?.request) {
+      toast("Annulation indisponible pour le moment.", "error");
+      return;
+    }
+    window.TkCancelConversion.request({
+      id: item.id,
+      name: item.name,
+      onDone: async () => {
+        state.selection = null;
+        if (state.openItemId === item.id) state.openItemId = null;
+        if (state.playingItemId === item.id) state.playingItemId = null;
+        closeMenu();
+        await load({ silent: true });
+      },
+    });
+  }
+
   async function resumeContent(item) {
     try {
       const response = await fetch(`/api/contents/${encodeURIComponent(item.id)}/resume`, {
@@ -1965,6 +1993,15 @@
         label: "Ouvrir la fiche",
         icon: ICON.info,
         onClick: () => openDetail(item.id),
+      });
+    }
+    if (!item.trashedAt && item.status === "processing") {
+      entries.push({
+        label: "Annuler la conversion",
+        icon: ICON.close,
+        danger: true,
+        hint: "Arrête la conversion en cours et retire ce média des listes",
+        onClick: () => requestCancelConversion(item),
       });
     }
     if (item.origin === "local" && item.status === "error") {
@@ -2674,6 +2711,10 @@
       if (selection?.kind === "item") openDeleteItemDialog(selection.item);
       return;
     }
+    if (action === "sel-cancel-item") {
+      if (selection?.kind === "item") requestCancelConversion(selection.item);
+      return;
+    }
     if (action === "sel-restore-item") {
       if (selection?.kind === "item") {
         state.selection = null;
@@ -2757,6 +2798,10 @@
     }
     if (action === "resume") {
       if (item) resumeContent(item);
+      return;
+    }
+    if (action === "cancel-conversion") {
+      if (item) requestCancelConversion(item);
       return;
     }
     if (action === "move") {

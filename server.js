@@ -42,6 +42,7 @@ import {
   startDropboxScheduler,
 } from "./lib/dropbox.js";
 import {
+  ACTIVE_STATUSES,
   collectJobSegments,
   getJob,
   isLateFailure,
@@ -151,6 +152,7 @@ import {
   addWorkerBundle,
   addWorkerSegment,
   canAcceptDistributedUpload,
+  cancelWorkerJob,
   claimWorkerJob,
   confirmWorkerSourceSpooled,
   createManagedWorker,
@@ -967,7 +969,7 @@ function sendPlaylistJsonError(
 // Le jeton est créé dès la création du job ; à défaut (ancien job), il est
 // créé ici à la demande. Aucune de ces URL n'expose le reste du site.
 function publicUrlsForJob(job) {
-  if (!job?.id || !UUID_RE.test(String(job.id))) {
+  if (!job?.id || !UUID_RE.test(String(job.id)) || job.status === "cancelled") {
     return { publicPlayerUrl: null, publicStatusUrl: null };
   }
   const id = String(job.id).toLowerCase();
@@ -2517,7 +2519,11 @@ function contentFromLibrary(id, images, { includeSegments = true } = {}) {
 async function collectContents(user, { includeSegments = true } = {}) {
   const allLocalJobs = listJobs();
   const allJobsById = new Map(allLocalJobs.map((job) => [job.id, job]));
-  const localJobs = allLocalJobs.filter((job) => ownsJob(job, user));
+  // Un contenu annulé reste dans job.json comme trace terminale, mais il
+  // n'apparaît plus dans les listes Médias / Contenus.
+  const localJobs = allLocalJobs.filter(
+    (job) => ownsJob(job, user) && job.status !== "cancelled"
+  );
   const localIds = new Set(allLocalJobs.map((job) => job.id));
   const libraryByJob = new Map();
   let libraryError = null;
@@ -2600,7 +2606,9 @@ async function contentSegments(req, id) {
   }
   const job = getJob(id);
   if (job) {
-    if (!ownsJob(job, req.user)) return { error: [404, "Contenu introuvable."] };
+    if (!ownsJob(job, req.user) || job.status === "cancelled") {
+      return { error: [404, "Contenu introuvable."] };
+    }
     return { segments: contentFromJob(job, new Map(), { includeSegments: true }).segments };
   }
   if (!isAdminUser(req.user)) return { error: [404, "Contenu introuvable."] };
@@ -3844,7 +3852,7 @@ async function restoreJobSnapshots(jobsMap) {
     if (fs.existsSync(path.join(jobDir, "job.json"))) continue;
     const job = { ...snapshot, id: jobId };
     if (!job.owner) job.owner = config.admin.user || null;
-    if (!["done", "error", "recovered"].includes(job.status)) {
+    if (!["done", "error", "recovered", "cancelled"].includes(job.status)) {
       job.status = "error";
       job.stage = "error";
       job.error = job.error || "Traitement interrompu avant la sauvegarde en ligne.";
@@ -4500,6 +4508,63 @@ app.post("/api/contents/import", requireTiktok, (req, res) => {
   });
 });
 
+// Annule une conversion en cours : le job devient terminal « cancelled » (jamais
+// repris), le bail est libéré, le worker est arrêté à son prochain contact
+// (410), les fichiers partiels locaux et les segments déjà envoyés sont
+// supprimés, et le média est retiré des listes Médias / Contenus.
+app.post("/api/contents/:id/cancel", requireTiktok, async (req, res) => {
+  res.setHeader("Cache-Control", "no-store");
+  if (!req.user) {
+    return res.status(401).json({ error: "Connexion requise." });
+  }
+  const id = String(req.params.id || "").toLowerCase();
+  if (!UUID_RE.test(id)) {
+    return res.status(400).json({ error: "Identifiant de contenu invalide." });
+  }
+  const job = getJob(id);
+  if (!job || (!ownsJob(job, req.user) && !isAdminUser(req.user))) {
+    return res.status(404).json({ error: "Contenu introuvable." });
+  }
+  if (!ACTIVE_STATUSES.has(job.status)) {
+    return res.status(409).json({ error: "Cette conversion n'est pas en cours." });
+  }
+  try {
+    const result = await cancelWorkerJob(job, { reason: "Conversion annulée." });
+    // Supprime tous les fichiers partiels locaux du job, sauf le fichier de
+    // suivi job.json (trace terminale « cancelled »).
+    const jobDir = path.join(config.outputsDir, id);
+    let entries = [];
+    try {
+      entries = await fsp.readdir(jobDir);
+    } catch {
+      entries = [];
+    }
+    await Promise.all(
+      entries
+        .filter((name) => name !== "job.json")
+        .map((name) =>
+          fsp.rm(path.join(jobDir, name), { recursive: true, force: true }).catch(() => {})
+        )
+    );
+    removeMediaItemEverywhere(id);
+    rememberDeleted({ prefix: `${id}-seg_` });
+    invalidateLibraryCache();
+    if (config.tiktokConfigured) void refreshLibraryInBackground();
+    res.json({
+      ok: true,
+      id,
+      status: "cancelled",
+      message: "Conversion annulée.",
+      deletedRemote: result?.deletedRemote || 0,
+    });
+  } catch (err) {
+    console.error(`[contents cancel ${id}]`, err.message);
+    res.status(500).json({
+      error: "Annulation impossible pour le moment. Réessaie plus tard.",
+    });
+  }
+});
+
 app.delete("/api/contents/:id", requireTiktok, async (req, res) => {
   const { id } = req.params;
   if (!UUID_RE.test(id)) {
@@ -4513,7 +4578,7 @@ app.delete("/api/contents/:id", requireTiktok, async (req, res) => {
   if (!job && !isAdminUser(req.user)) {
     return res.status(404).json({ error: "Contenu introuvable." });
   }
-  if (job && !["done", "error", "recovered"].includes(job.status)) {
+  if (job && !["done", "error", "recovered", "cancelled"].includes(job.status)) {
     return res.status(409).json({
       error: "Conversion en cours : attendez la fin avant de supprimer ce contenu.",
     });

@@ -226,6 +226,10 @@
         <section id="progressCard" class="card" hidden aria-live="polite">
           <div class="card-head">
             <h2>Traitement en cours</h2>
+            <button type="button" id="cancelConversionBtn" class="btn cancel-btn btn-sm" hidden>
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18" /></svg>
+              <span>Annuler la conversion</span>
+            </button>
           </div>
           <ol id="steps" class="steps">
             <li data-step="converting">
@@ -834,6 +838,24 @@
     </main>
 
     <footer class="foot">Démo éducative · tes médias sont stockés en ligne.</footer>
+
+    <dialog id="cancelConversionDialog" class="dialog" aria-labelledby="cancelConversionTitle">
+      <div class="dialog-body">
+        <div class="dialog-icon cancel-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 6l12 12M18 6 6 18" /></svg>
+        </div>
+        <h2 id="cancelConversionTitle">Annuler la conversion ?</h2>
+        <p id="cancelConversionText" class="muted">La conversion en cours sera arrêtée.</p>
+        <p class="dialog-warn">
+          Action définitive : la conversion s'arrête et le média ne sera pas conservé dans tes listes.
+        </p>
+        <p id="cancelConversionError" class="callout error" hidden></p>
+        <div class="dialog-actions">
+          <button type="button" class="btn ghost" id="cancelConversionKeep">Continuer la conversion</button>
+          <button type="button" class="btn danger" id="cancelConversionOk">Annuler la conversion</button>
+        </div>
+      </div>
+    </dialog>
 
     <dialog id="contentDialog" class="dialog" aria-labelledby="contentConfirmTitle">
       <div class="dialog-body">

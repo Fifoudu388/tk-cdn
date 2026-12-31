@@ -764,6 +764,18 @@ code {
   box-shadow: none;
 }
 
+.btn.cancel-btn {
+  color: var(--accent-soft);
+  background: rgba(139, 124, 255, 0.1);
+  border-color: rgba(139, 124, 255, 0.35);
+}
+
+.btn.cancel-btn:hover:not(:disabled) {
+  color: #fff;
+  background: rgba(139, 124, 255, 0.2);
+  border-color: var(--accent);
+}
+
 .btn.icon-btn {
   padding: 0.62rem;
   border-radius: 10px;
@@ -1672,7 +1684,8 @@ input[type="checkbox"] {
   height: 20px;
 }
 
-.dialog-icon.rename-icon {
+.dialog-icon.rename-icon,
+.dialog-icon.cancel-icon {
   color: var(--accent-soft);
   border-color: rgba(139, 124, 255, 0.35);
   background: rgba(139, 124, 255, 0.12);

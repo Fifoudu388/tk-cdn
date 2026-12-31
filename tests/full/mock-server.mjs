@@ -43,6 +43,8 @@ const hits = {
   hfLfsPut: 0,
   hfCommit: 0,
   hfCommitFiles: 0,
+  hfDelete: 0,
+  hfDeleteFiles: 0,
   hfResolve: 0,
   hfRange: 0,
   hfAuthFail: 0,
@@ -492,6 +494,8 @@ const server = http.createServer(async (req, res) => {
       hits.hfLfsPut = 0;
       hits.hfCommit = 0;
       hits.hfCommitFiles = 0;
+      hits.hfDelete = 0;
+      hits.hfDeleteFiles = 0;
       hits.hfResolve = 0;
       hits.hfRange = 0;
       hits.hfAuthFail = 0;
@@ -1084,11 +1088,24 @@ const server = http.createServer(async (req, res) => {
         if (!hfAuthOk()) return json(res, 401, { error: "Invalid username or password." });
         const lines = body.toString("utf8").split("\n").filter(Boolean);
         const added = [];
+        const deleted = [];
+        let deleteCommit = false;
         for (const line of lines) {
           let item = null;
           try {
             item = JSON.parse(line);
           } catch {
+            continue;
+          }
+          if (item?.key === "deleted" && item.value) {
+            const hfPath = typeof item.value === "string" ? item.value : String(item.value.path || "");
+            if (!/^d\/[0-9a-f]{16}\/[0-9a-f]{32}\.bin$/.test(hfPath)) {
+              hits.hfInvalid++;
+              return json(res, 400, { error: "Invalid path" });
+            }
+            deleteCommit = true;
+            if (hfFiles.delete(hfPath)) hits.hfDeleteFiles++;
+            deleted.push(hfPath);
             continue;
           }
           if (item?.key !== "lfsFile" || !item.value) continue;
@@ -1104,10 +1121,11 @@ const server = http.createServer(async (req, res) => {
         }
         hits.hfCommit++;
         hits.hfCommitFiles += added.length;
+        if (deleteCommit) hits.hfDelete++;
         if (config.hfCommitDelayMs > 0) {
           await new Promise((resolve) => setTimeout(resolve, config.hfCommitDelayMs));
         }
-        return json(res, 200, { ok: true, added });
+        return json(res, 200, { ok: true, added, deleted });
       }
       // Lot LFS : POST /datasets/<repo>.git/info/lfs/objects/batch
       const batchMatch = /^\/hf\/datasets\/([^/]+\/[^/]+)\.git\/info\/lfs\/objects\/batch$/.exec(pathname);

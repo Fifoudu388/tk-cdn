@@ -183,6 +183,7 @@
     if (item.origin === "online") return '<span class="status-tag warn">Archive</span>';
     if (item.status === "done") return '<span class="status-tag ok">Terminé</span>';
     if (item.status === "error") return '<span class="status-tag err">Échec</span>';
+    if (item.status === "cancelled") return '<span class="status-tag err">Annulée</span>';
     if (item.status === "queued" || item.stage === "queued") {
       return '<span class="status-tag live">En attente</span>';
     }
@@ -270,7 +271,7 @@
       ];
     }
 
-    if (item.status === "error") {
+    if (item.status === "error" || item.status === "cancelled") {
       return [
         ["Durée vidéo", item.duration ? formatDuration(item.duration) : "—"],
         ["Parties envoyées", item.segmentsTotal ? `${item.segmentsUploaded ?? 0} / ${item.segmentsTotal}` : "—"],
@@ -299,7 +300,11 @@
     const percent = Number.isFinite(item.percent) ? item.percent : null;
     const indeterminate = item.active && percent == null;
     const percentText =
-      percent != null ? `${percent} %` : item.status === "error" ? "—" : "…";
+      percent != null
+        ? `${percent} %`
+        : item.status === "error" || item.status === "cancelled"
+          ? "—"
+          : "…";
     const tone = item.status === "error" ? " is-error" : item.status === "done" ? " is-done" : "";
     const metaParts = [statusTag(item), `<span>${escapeHtml(formatDate(item.createdAt))}</span>`];
     if (item.workerName) {
@@ -324,9 +329,10 @@
       )
       .join("");
 
-    const errorHtml = item.error
-      ? `<p class="status-error callout error">${escapeHtml(item.error)}</p>`
-      : "";
+    const errorHtml =
+      item.error && item.status !== "cancelled"
+        ? `<p class="status-error callout error">${escapeHtml(item.error)}</p>`
+        : "";
 
     const playHtml = item.playerUrl
       ? `<div class="status-actions"><a class="btn secondary btn-sm" href="${escapeHtml(item.playerUrl)}" target="_blank" rel="noopener">Lire la vidéo</a></div>`

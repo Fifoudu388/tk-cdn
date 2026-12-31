@@ -15,6 +15,12 @@ const publicLinkInput = document.getElementById("publicLinkInput");
 const copyPublicLinkBtn = document.getElementById("copyPublicLink");
 const openPublicLink = document.getElementById("openPublicLink");
 const statusPublicLink = document.getElementById("statusPublicLink");
+const cancelConversionBtn = document.getElementById("cancelConversionBtn");
+const cancelConversionDialog = document.getElementById("cancelConversionDialog");
+const cancelConversionText = document.getElementById("cancelConversionText");
+const cancelConversionError = document.getElementById("cancelConversionError");
+const cancelConversionKeep = document.getElementById("cancelConversionKeep");
+const cancelConversionOk = document.getElementById("cancelConversionOk");
 
 const videoInput = document.getElementById("videoInput");
 const mediaUrlInput = document.getElementById("mediaUrlInput");
@@ -98,6 +104,9 @@ let uploadQueueItems = [];
 let queueRunning = false;
 let queueHeartbeat = null;
 let queueToken = 0;
+let trackedJob = null;
+let cancelTarget = null;
+let cancelBusy = false;
 
 // ---------- Onglets ----------
 
@@ -158,6 +167,136 @@ if (toastEl) {
     }, 4500);
   };
 }
+
+// ---------- Annulation d'une conversion en cours ----------
+
+function updateCancelButton() {
+  if (!cancelConversionBtn) return;
+  const active = Boolean(
+    trackedJob &&
+      trackedJob.id === trackedJobId &&
+      trackedJob.active !== false &&
+      !["done", "error", "cancelled"].includes(trackedJob.status)
+  );
+  cancelConversionBtn.hidden = !active;
+  cancelConversionBtn.disabled = cancelBusy;
+}
+
+function closeCancelConversionDialog() {
+  cancelTarget = null;
+  if (cancelConversionDialog?.open) cancelConversionDialog.close();
+}
+
+function openCancelConversionDialog({ id, name, onDone } = {}) {
+  if (!id || !cancelConversionDialog) return;
+  cancelTarget = { id, name: name || "", onDone: typeof onDone === "function" ? onDone : null };
+  cancelBusy = false;
+  if (cancelConversionText) {
+    cancelConversionText.textContent = name
+      ? `La conversion de « ${name} » sera arrêtée et le média sera retiré des listes.`
+      : "La conversion en cours sera arrêtée et le média sera retiré des listes.";
+  }
+  if (cancelConversionError) {
+    cancelConversionError.hidden = true;
+    cancelConversionError.textContent = "";
+  }
+  if (cancelConversionOk) {
+    cancelConversionOk.disabled = false;
+    cancelConversionOk.textContent = "Annuler la conversion";
+  }
+  updateCancelButton();
+  if (!cancelConversionDialog.open) cancelConversionDialog.showModal();
+}
+
+window.TkCancelConversion = { request: openCancelConversionDialog };
+
+async function submitCancelConversion() {
+  const target = cancelTarget;
+  if (!target?.id || cancelBusy) return;
+  cancelBusy = true;
+  if (cancelConversionOk) {
+    cancelConversionOk.disabled = true;
+    cancelConversionOk.textContent = "Annulation…";
+  }
+  if (cancelConversionError) {
+    cancelConversionError.hidden = true;
+    cancelConversionError.textContent = "";
+  }
+  updateCancelButton();
+  let shouldRefresh = false;
+  try {
+    const response = await fetch(`/api/contents/${encodeURIComponent(target.id)}/cancel`, {
+      method: "POST",
+    });
+    const payload = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      const message = payload.error || `Erreur HTTP ${response.status}.`;
+      if (response.status === 404 || response.status === 409) {
+        closeCancelConversionDialog();
+        window.TkToast?.(message, "error");
+        shouldRefresh = true;
+        return;
+      }
+      throw new Error(message);
+    }
+    closeCancelConversionDialog();
+    window.TkToast?.("Conversion annulée.", "ok");
+    shouldRefresh = true;
+    if (trackedJob?.id === target.id) {
+      forgetActiveJob();
+      trackToken++;
+      trackedJob = null;
+      cancelConversionBtn.hidden = true;
+      stepsEl.querySelectorAll("li").forEach((li) => li.classList.remove("active", "done", "failed"));
+      progressDetail.textContent = "Conversion annulée.";
+      setProgress(0);
+      errorBox.hidden = true;
+      errorBox.textContent = "";
+      hidePublicLink();
+      if (submitBtn) submitBtn.disabled = false;
+    }
+  } catch (err) {
+    if (cancelConversionError) {
+      cancelConversionError.textContent = `Annulation impossible : ${err.message}`;
+      cancelConversionError.hidden = false;
+    }
+    if (cancelConversionOk) {
+      cancelConversionOk.disabled = false;
+      cancelConversionOk.textContent = "Annuler la conversion";
+    }
+  } finally {
+    cancelBusy = false;
+    updateCancelButton();
+    if (shouldRefresh) {
+      window.TkStatus?.refresh?.();
+      window.TkContents?.refreshIfLoaded?.();
+      window.TkMedia?.refreshIfLoaded?.();
+      const done = target?.onDone;
+      cancelTarget = null;
+      try {
+        if (done) await done();
+      } catch {}
+    }
+  }
+}
+
+cancelConversionBtn?.addEventListener("click", () => {
+  if (!trackedJobId || !trackedJob) return;
+  openCancelConversionDialog({
+    id: trackedJobId,
+    name: trackedJob.name || "",
+  });
+});
+cancelConversionKeep?.addEventListener("click", closeCancelConversionDialog);
+cancelConversionOk?.addEventListener("click", submitCancelConversion);
+cancelConversionDialog?.addEventListener("click", (event) => {
+  if (event.target === cancelConversionDialog) closeCancelConversionDialog();
+});
+cancelConversionDialog?.addEventListener("close", () => {
+  cancelTarget = null;
+  cancelBusy = false;
+  updateCancelButton();
+});
 
 // ---------- Configuration ----------
 
@@ -793,6 +932,8 @@ form.addEventListener("submit", async (event) => {
   const jobId = makeJobId();
   const token = ++trackToken;
   trackedJobId = jobId;
+  trackedJob = null;
+  if (cancelConversionBtn) cancelConversionBtn.hidden = true;
 
   errorBox.hidden = true;
   resultCard.hidden = true;
@@ -875,8 +1016,16 @@ function renderJob(job) {
   if (job.id !== trackedJobId) return;
   const stage = job.stage || job.status;
   const percent = Number.isFinite(job.percent) ? job.percent : null;
+  trackedJob = job;
+  updateCancelButton();
   const items = [...stepsEl.querySelectorAll("li")];
   const stepOrder = ["converting", "uploading", "done"];
+  if (job.status === "cancelled" || stage === "cancelled") {
+    items.forEach((li) => li.classList.remove("active", "done", "failed"));
+    progressDetail.textContent = "Conversion annulée.";
+    setProgress(0);
+    return;
+  }
   let activeStep = null;
   let doneBefore = 0;
   if (stage === "downloading" || stage === "queued" || stage === "converting") {
@@ -1019,6 +1168,15 @@ async function followJob(jobId, token) {
       window.TkStatus?.refresh?.();
       throw new Error(job.error || "Le traitement a échoué.");
     }
+    if (job.status === "cancelled") {
+      forgetActiveJob();
+      hidePublicLink();
+      renderJob(job);
+      window.TkStatus?.refresh?.();
+      window.TkContents?.refreshIfLoaded?.();
+      window.TkMedia?.refreshIfLoaded?.();
+      return;
+    }
     renderJob(job);
     if (job.status === "done") {
       onJobDone(job);
@@ -1054,6 +1212,12 @@ async function resumeActiveJob() {
     if (job.status === "error") {
       forgetActiveJob();
       showError(job.error || "Le traitement a échoué.");
+      return;
+    }
+    if (job.status === "cancelled") {
+      forgetActiveJob();
+      hidePublicLink();
+      progressDetail.textContent = "Conversion annulée.";
       return;
     }
     if (job.status === "done") {

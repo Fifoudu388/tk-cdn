@@ -17458,6 +17458,462 @@ process.exit(0);`,
     }
   }
 
+  console.log("7z8. Annulation d'une conversion en cours : worker arrêté, nettoyage, listes et interface");
+  {
+    const HF_MOCK_TOKEN = "hf_mock_token_test_0123456789";
+    const DIR_CANCEL = path.join(FULL_DIR, "run-cancel");
+    const DIR_CANCEL_WORKER = path.join(FULL_DIR, "worker-cancel");
+    const PORT_CANCEL = 3345;
+    const forbiddenCancel =
+      /tiktok|hugging|dropbox|ad[-_\s]?site|adsite|creative[ _-]?library|biblioth|\bpng\b|\bbmp\b/i;
+    const errorLeakCancel =
+      /tiktok|hugging\s*face|dropbox|ad[-_\s]?site|\bpng\b|\bbmp\b|biblioth|library|segment|ffmpeg|\bhls\b|aes(?:-128)?|tiktok_|dropbox_/i;
+    let serverCancel = null;
+    let workerCancel = null;
+    try {
+      fs.rmSync(DIR_CANCEL, { recursive: true, force: true });
+      fs.rmSync(DIR_CANCEL_WORKER, { recursive: true, force: true });
+      fs.mkdirSync(DIR_CANCEL, { recursive: true });
+      fs.mkdirSync(DIR_CANCEL_WORKER, { recursive: true });
+      createUserInDir(DIR_CANCEL, BOB_USER, BOB_PASS);
+      const cancelSample = path.join(FULL_DIR, "sample-cancel.mp4");
+      const genCancel = spawnSync(
+        FFMPEG,
+        [
+          "-y", "-v", "error",
+          "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=25",
+          "-f", "lavfi", "-i", "sine=frequency=440",
+          "-t", "24", "-c:v", "libx264", "-preset", "ultrafast", "-g", "25", "-keyint_min", "25",
+          "-sc_threshold", "0", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "64k",
+          "-movflags", "+faststart",
+          cancelSample,
+        ],
+        { encoding: "utf8" }
+      );
+      check(
+        genCancel.status === 0 && fs.existsSync(cancelSample),
+        "Échantillon 24 s généré pour le test d'annulation"
+      );
+      await mockCall("/__mock/reset", { method: "POST", json: {} }).catch(() => {});
+      await mockConfig({ hfToken: HF_MOCK_TOKEN, hfCommitDelayMs: 1200 });
+      serverCancel = await startServer(DIR_CANCEL, PORT_CANCEL, {
+        WORKER_LOCAL: "0",
+        WORKER_DISTRIBUTED: "on",
+        WORKER_LEASE_SECONDS: "20",
+        HF_TOKEN: HF_MOCK_TOKEN,
+        HF_REPO: HF_DEFAULT_REPO,
+      });
+      const adminC = makeClient(serverCancel.base);
+      const bobC = makeClient(serverCancel.base);
+      const anonC = makeClient(serverCancel.base);
+      eq((await adminC.login(ADMIN_USER, ADMIN_PASS)).status, 200, "Connexion admin sur le serveur d'annulation");
+      eq((await bobC.login(BOB_USER, BOB_PASS)).status, 200, "Connexion bob sur le serveur d'annulation");
+      const wC = await adminC.request("POST", "/api/workers", {
+        json: { name: "Worker annulation", concurrency: 1 },
+      });
+      const tokenC = wC.data?.token || "";
+      const workerIdC = wC.data?.worker?.id || "";
+      check(wC.status === 201 && Boolean(tokenC), "Worker créé pour le test d'annulation");
+      workerCancel = await startWorkerProcess(DIR_CANCEL_WORKER, {
+        WORKER_SERVER_URL: serverCancel.base,
+        WORKER_TOKEN: tokenC,
+        WORKER_NAME: "Worker annulation",
+        WORKER_CONCURRENCY: "1",
+        WORKER_POLL_MS: "100",
+        WORKER_HEARTBEAT_MS: "300",
+      });
+      await waitFor(
+        async () => {
+          const view = (await adminC.request("GET", "/api/workers")).data?.workers?.find(
+            (w) => w.id === workerIdC
+          );
+          return view?.online;
+        },
+        10_000,
+        "connexion du worker d'annulation"
+      );
+      const callWorkerC = async (pathname, { method = "POST", body } = {}) => {
+        const res = await fetch(`${serverCancel.base}${pathname}`, {
+          method,
+          headers: {
+            Authorization: `Bearer ${tokenC}`,
+            ...(body !== undefined ? { "Content-Type": "application/json" } : {}),
+          },
+          body: body !== undefined ? JSON.stringify(body) : undefined,
+        });
+        return { status: res.status, data: await res.json().catch(() => ({})) };
+      };
+
+      // ----- A) Job réel sur le worker : annulation en pleine conversion -----
+      const up = startUploadRequest(
+        adminC,
+        serverCancel.base,
+        cancelSample,
+        "Film à annuler.mp4",
+        2
+      );
+      const upRes = await up.promise;
+      check(
+        upRes.status === 202 && upRes.data?.jobId === up.id,
+        "Envoi relayé accepté (202) pour le job à annuler"
+      );
+      const midJob = await waitFor(
+        async () => {
+          const res = await adminC.request("GET", `/api/jobs/${up.id}`);
+          const job = res.data;
+          return ["converting", "uploading"].includes(job?.status) &&
+            job?.workerName === "Worker annulation" &&
+            Number(job?.segmentsUploaded) >= 1
+            ? job
+            : null;
+        },
+        30_000,
+        "premier groupe de segments du job à annuler"
+      );
+      check(
+        midJob.active === true && ["converting", "uploading"].includes(midJob.status),
+        "Le job tourne réellement sur le worker avant l'annulation"
+      );
+      const mainDir = path.join(DIR_CANCEL, "outputs", up.id);
+      const midDisk = JSON.parse(fs.readFileSync(path.join(mainDir, "job.json"), "utf8"));
+      const leaseMain = midDisk.leaseId;
+      const stateBeforeCancel = await mockState();
+      check(
+        Boolean(leaseMain) &&
+          midDisk.workerName === "Worker annulation" &&
+          fs.existsSync(path.join(mainDir, "enc.key")) &&
+          stateBeforeCancel.hfFiles.length >= 1 &&
+          stateBeforeCancel.hfFiles.every((file) => HF_PATH_RE.test(file.path)),
+        "Avant annulation : bail actif, clé locale présente et segments déjà envoyés sur le stockage"
+      );
+
+      const bobDeny = await bobC.request("POST", `/api/contents/${up.id}/cancel`);
+      check(
+        bobDeny.status === 404 && !fs.existsSync(path.join(DIR_CANCEL, "outputs", up.id, "master.m3u8")),
+        "Un autre utilisateur ne peut pas annuler la conversion (404)"
+      );
+      const anonDeny = await anonC.request("POST", `/api/contents/${up.id}/cancel`);
+      eq(anonDeny.status, 401, "Annulation sans session refusée (401)");
+      const badIdCancel = await adminC.request("POST", "/api/contents/pas-un-identifiant/cancel");
+      eq(badIdCancel.status, 400, "Annulation avec identifiant invalide refusée (400)");
+
+      const cancelRes = await adminC.request("POST", `/api/contents/${up.id}/cancel`);
+      check(
+        cancelRes.status === 200 &&
+          cancelRes.data?.ok === true &&
+          cancelRes.data?.id === up.id &&
+          cancelRes.data?.status === "cancelled" &&
+          /annulée/i.test(cancelRes.data?.message || "") &&
+          !errorLeakCancel.test(JSON.stringify(cancelRes.data)),
+        "Annulation réussie (200) : statut terminal cancelled et message neutre « Conversion annulée »"
+      );
+      const cancelledJobRes = await adminC.request("GET", `/api/jobs/${up.id}`);
+      const cancelledJob = cancelledJobRes.data || {};
+      check(
+        cancelledJobRes.status === 200 &&
+          cancelledJob.status === "cancelled" &&
+          cancelledJob.stage === "cancelled" &&
+          cancelledJob.active === false &&
+          cancelledJob.stageLabel === "Conversion annulée" &&
+          cancelledJob.stageHint === "La conversion a été annulée." &&
+          cancelledJob.error === "Conversion annulée." &&
+          cancelledJob.percent == null,
+        "Vue du job annulé : statut terminal distinct de error, libellé clair « Conversion annulée »"
+      );
+      const diskCancelled = JSON.parse(fs.readFileSync(path.join(mainDir, "job.json"), "utf8"));
+      check(
+        diskCancelled.status === "cancelled" &&
+          diskCancelled.stage === "cancelled" &&
+          diskCancelled.leaseId === null &&
+          diskCancelled.leasedAt === null &&
+          diskCancelled.leaseExpiresAt === null &&
+          diskCancelled.workerId === null &&
+          diskCancelled.workerName === null &&
+          diskCancelled.retry === null &&
+          Array.isArray(diskCancelled.segments) &&
+          diskCancelled.segments.length === 0 &&
+          Array.isArray(diskCancelled.bundles) &&
+          diskCancelled.bundles.length === 0 &&
+          diskCancelled.segmentsUploaded === 0 &&
+          diskCancelled.segmentsTotal === 0 &&
+          diskCancelled.error === "Conversion annulée.",
+        "Bail libéré et état nettoyé dans job.json (leaseId/workerId/retry/segments vides, statut cancelled)"
+      );
+      const localAfterCancel = fs.existsSync(mainDir) ? fs.readdirSync(mainDir) : [];
+      check(
+        localAfterCancel.length === 1 && localAfterCancel[0] === "job.json" &&
+          !fs.existsSync(path.join(mainDir, "enc.key")) &&
+          !fs.existsSync(path.join(mainDir, "master.m3u8")) &&
+          !fs.existsSync(path.join(mainDir, "source")),
+        "Sortie partielle locale supprimée (seul job.json reste, plus de clé, playlist ni source)"
+      );
+      const contentsAfter = await adminC.request("GET", "/api/contents");
+      const mediaAfter = await adminC.request("GET", "/api/media");
+      const statusAfter = await adminC.request("GET", "/api/status");
+      const statusEntry = statusAfter.data?.jobs?.find((job) => job.id === up.id);
+      check(
+        !contentsAfter.data?.contents?.some((content) => content.id === up.id) &&
+          !mediaAfter.data?.items?.some((item) => item.id === up.id) &&
+          statusEntry?.status === "cancelled" &&
+          statusEntry?.active === false &&
+          statusEntry?.stageLabel === "Conversion annulée" &&
+          statusAfter.data?.activeCount === 0,
+        "Média retiré des listes Médias et Contenus, job annulé visible dans Status hors conversions actives"
+      );
+      const segAfterCancel = await adminC.request("GET", `/api/media/${up.id}/segments`);
+      eq(segAfterCancel.status, 404, "Fichiers d'un média annulé introuvables (404)");
+      const cancelAgain = await adminC.request("POST", `/api/contents/${up.id}/cancel`);
+      check(
+        cancelAgain.status === 409 && !errorLeakCancel.test(JSON.stringify(cancelAgain.data || {})),
+        "Annuler un job déjà annulé est refusé proprement (409, message neutre)"
+      );
+
+      const progressAfter = await callWorkerC(`/api/workers/jobs/${up.id}/progress`, {
+        body: { leaseId: leaseMain, status: "converting", stage: "converting", convertOutTime: 12 },
+      });
+      const segmentAfter = await callWorkerC(`/api/workers/jobs/${up.id}/segment`, {
+        body: { leaseId: leaseMain },
+      });
+      const bundleAfter = await callWorkerC(`/api/workers/jobs/${up.id}/bundle`, {
+        body: { leaseId: leaseMain },
+      });
+      const completeAfter = await callWorkerC(`/api/workers/jobs/${up.id}/complete`, {
+        body: { leaseId: leaseMain, playlist: "#EXTM3U" },
+      });
+      const failAfter = await callWorkerC(`/api/workers/jobs/${up.id}/fail`, {
+        body: { leaseId: leaseMain, error: "test" },
+      });
+      const sourceAfter = await fetch(`${serverCancel.base}/api/workers/jobs/${up.id}/source`, {
+        headers: { Authorization: `Bearer ${tokenC}`, "X-Worker-Lease": leaseMain },
+      });
+      const heartbeatAfter = await callWorkerC("/api/workers/heartbeat", {
+        body: {
+          name: "Worker annulation",
+          concurrency: 1,
+          running: [{ jobId: up.id, leaseId: leaseMain }],
+        },
+      });
+      check(
+        progressAfter.status === 410 &&
+          segmentAfter.status === 410 &&
+          bundleAfter.status === 410 &&
+          completeAfter.status === 410 &&
+          failAfter.status === 410 &&
+          sourceAfter.status === 410 &&
+          progressAfter.data?.error === "Traitement annulé." &&
+          segmentAfter.data?.error === "Traitement annulé." &&
+          heartbeatAfter.status === 200 &&
+          Array.isArray(heartbeatAfter.data?.invalidLeases) &&
+          heartbeatAfter.data.invalidLeases.includes(up.id),
+        "Après annulation, le worker reçoit 410 « Traitement annulé. » sur progression, segment, bundle, finalisation, échec et source ; le heartbeat signale le bail invalide"
+      );
+
+      await waitFor(
+        () => workerCancel.logs.join("").includes(`job ${up.id} arrêté`),
+        15_000,
+        "arrêt du job côté worker"
+      );
+      const workerLogC = workerCancel.logs.join("");
+      check(
+        new RegExp(`job ${up.id} arrêté`).test(workerLogC) &&
+          !/Unhandled|ERR_UNHANDLED/i.test(workerLogC),
+        "Le worker réel s'arrête sur le job annulé (arrêt FFmpeg, aucune erreur non gérée)"
+      );
+      await waitFor(
+        async () => {
+          const state = await mockState();
+          return state.hfFiles.length === 0 ? state : null;
+        },
+        15_000,
+        "suppression des fichiers distants du job annulé"
+      );
+      const stateAfterCancel = await mockState();
+      check(
+        stateAfterCancel.hfFiles.length === 0 &&
+          stateAfterCancel.hits.hfDelete >= 1 &&
+          stateAfterCancel.hits.hfDeleteFiles >= 1,
+        "Segments déjà envoyés supprimés du stockage (commit de suppression, dépôt vide pour ce job)"
+      );
+      await waitFor(
+        () => !fs.existsSync(path.join(DIR_CANCEL_WORKER, "outputs", up.id)),
+        10_000,
+        "nettoyage du dossier local du worker"
+      );
+      check(
+        !fs.existsSync(path.join(DIR_CANCEL_WORKER, "outputs", up.id)),
+        "Dossier de travail local du worker nettoyé après annulation"
+      );
+      await sleep(900);
+      const finalDisk = JSON.parse(fs.readFileSync(path.join(mainDir, "job.json"), "utf8"));
+      const lateClaim = await callWorkerC("/api/workers/claim", {
+        body: { name: "Worker annulation", concurrency: 1 },
+      });
+      check(
+        finalDisk.status === "cancelled" &&
+          finalDisk.leaseId === null &&
+          Number(finalDisk.attempts) === Number(midDisk.attempts) &&
+          lateClaim.status === 200 &&
+          lateClaim.data?.job === null &&
+          !/remis en file/i.test(serverCancel.logs.join("")),
+        "Un job annulé n'est jamais repris ni remis en file (aucun nouveau bail, aucun retry, claim vide)"
+      );
+
+      // ----- B) Propriétaire non-admin et admin : droits, sortie locale, refus 409 -----
+      const writeActiveJob = (id, owner, overrides = {}) => {
+        const dir = path.join(DIR_CANCEL, "outputs", id);
+        fs.mkdirSync(dir, { recursive: true });
+        const now = Date.now();
+        const job = {
+          id,
+          owner,
+          name: "Conversion en cours.mp4",
+          status: "converting",
+          stage: "converting",
+          queue: "distributed",
+          sourceMode: "relay",
+          storage: "hf",
+          createdAt: now,
+          segments: [],
+          bundles: [],
+          segmentsTotal: 12,
+          segmentsUploaded: 3,
+          leaseId: `bail-${id.slice(0, 8)}`,
+          leasedAt: now,
+          leaseExpiresAt: now + 3600_000,
+          workerId: "worker-test",
+          workerName: "Worker test",
+          attempts: 1,
+          ...overrides,
+        };
+        fs.writeFileSync(path.join(dir, "job.json"), JSON.stringify(job, null, 2));
+        fs.writeFileSync(path.join(dir, "master.m3u8"), "#EXTM3U\n");
+        fs.writeFileSync(path.join(dir, "enc.key"), Buffer.alloc(16, 7));
+        fs.writeFileSync(path.join(dir, "source"), "source partielle");
+        fs.writeFileSync(path.join(dir, "seg_00000.ts"), "segment partiel");
+        return job;
+      };
+      const adminOwnedId = crypto.randomUUID();
+      writeActiveJob(adminOwnedId, ADMIN_USER, { name: "Film admin en cours.mp4" });
+      const bobOnAdmin = await bobC.request("POST", `/api/contents/${adminOwnedId}/cancel`);
+      check(
+        bobOnAdmin.status === 404 && fs.existsSync(path.join(DIR_CANCEL, "outputs", adminOwnedId, "source")),
+        "Un non-propriétaire non-admin ne peut pas annuler le job d'un autre (404, fichiers intacts)"
+      );
+      const adminOwnCancel = await adminC.request("POST", `/api/contents/${adminOwnedId}/cancel`);
+      const adminOwnDir = path.join(DIR_CANCEL, "outputs", adminOwnedId);
+      const contentsAfterManual = await adminC.request("GET", "/api/contents");
+      check(
+        adminOwnCancel.status === 200 &&
+          adminOwnCancel.data?.status === "cancelled" &&
+          fs.readdirSync(adminOwnDir).every((name) => name === "job.json") &&
+          !contentsAfterManual.data?.contents?.some((content) => content.id === adminOwnedId),
+        "Le propriétaire annule sa propre conversion : statut cancelled et fichiers partiels locaux supprimés"
+      );
+
+      const bobOwnedId = crypto.randomUUID();
+      writeActiveJob(bobOwnedId, BOB_USER, { name: "Film de bob en cours.mp4" });
+      const adminCancelBob = await adminC.request("POST", `/api/contents/${bobOwnedId}/cancel`);
+      const bobOwnDir = path.join(DIR_CANCEL, "outputs", bobOwnedId);
+      const bobView = await bobC.request("GET", "/api/contents");
+      check(
+        adminCancelBob.status === 200 &&
+          adminCancelBob.data?.status === "cancelled" &&
+          fs.readdirSync(bobOwnDir).every((name) => name === "job.json") &&
+          !bobView.data?.contents?.some((content) => content.id === bobOwnedId),
+        "Un admin peut annuler la conversion d'un autre utilisateur ; elle disparaît aussi de ses listes"
+      );
+      const bobOwnedId2 = crypto.randomUUID();
+      writeActiveJob(bobOwnedId2, BOB_USER, { name: "Film de bob 2.mp4" });
+      const bobCancelOwn = await bobC.request("POST", `/api/contents/${bobOwnedId2}/cancel`);
+      check(
+        bobCancelOwn.status === 200 && bobCancelOwn.data?.status === "cancelled",
+        "Un utilisateur non-admin peut annuler sa propre conversion"
+      );
+
+      const doneId = crypto.randomUUID();
+      writeActiveJob(doneId, ADMIN_USER, {
+        name: "Film terminé.mp4",
+        status: "done",
+        stage: "done",
+        leaseId: null,
+        leasedAt: null,
+        leaseExpiresAt: null,
+        workerId: null,
+        workerName: null,
+      });
+      const doneCancel = await adminC.request("POST", `/api/contents/${doneId}/cancel`);
+      const doneDisk = JSON.parse(fs.readFileSync(path.join(DIR_CANCEL, "outputs", doneId, "job.json"), "utf8"));
+      check(
+        doneCancel.status === 409 &&
+          doneDisk.status === "done" &&
+          fs.existsSync(path.join(DIR_CANCEL, "outputs", doneId, "master.m3u8")),
+        "Annuler un job terminé est refusé (409) sans toucher à ses fichiers"
+      );
+      fs.rmSync(path.join(DIR_CANCEL, "outputs", doneId), { recursive: true, force: true });
+
+      // ----- C) Interface : boutons Convertir et fiche Média, confirmation, rafraîchissement, style -----
+      const indexSrc = fs.readFileSync(path.join(ROOT, "public", "index.html"), "utf8");
+      const appSrc = fs.readFileSync(path.join(ROOT, "public", "js", "app.js"), "utf8");
+      const mediaSrc = fs.readFileSync(path.join(ROOT, "public", "js", "media.js"), "utf8");
+      const statusSrc = fs.readFileSync(path.join(ROOT, "public", "js", "status.js"), "utf8");
+      const styleSrc = fs.readFileSync(path.join(ROOT, "public", "style.css"), "utf8");
+      check(
+        indexSrc.includes('id="cancelConversionBtn"') &&
+          indexSrc.includes("Annuler la conversion") &&
+          indexSrc.includes('id="cancelConversionDialog"') &&
+          indexSrc.includes('id="cancelConversionKeep"') &&
+          indexSrc.includes('id="cancelConversionOk"') &&
+          indexSrc.includes("Action définitive"),
+        "Onglet Convertir : bouton Annuler la conversion et dialogue de confirmation avant annulation"
+      );
+      check(
+        appSrc.includes("/api/contents/${encodeURIComponent(target.id)}/cancel") &&
+          appSrc.includes("window.TkCancelConversion") &&
+          appSrc.includes('job.status === "cancelled"') &&
+          appSrc.includes("Conversion annulée.") &&
+          appSrc.includes("TkStatus?.refresh") &&
+          appSrc.includes("TkMedia?.refreshIfLoaded") &&
+          appSrc.includes("TkContents?.refreshIfLoaded") &&
+          appSrc.includes("forgetActiveJob"),
+        "Convertir : appel POST /cancel, gestion du statut cancelled, jeton de suivi arrêté et rafraîchissement Status/Médias/Contenus"
+      );
+      check(
+        mediaSrc.includes('data-action="cancel-conversion"') &&
+          mediaSrc.includes('data-action="sel-cancel-item"') &&
+          mediaSrc.includes("requestCancelConversion") &&
+          mediaSrc.includes("TkCancelConversion") &&
+          mediaSrc.includes("Annuler la conversion") &&
+          mediaSrc.includes('item.status === "cancelled"') &&
+          statusSrc.includes('item.status === "cancelled"') &&
+          statusSrc.includes("Annulée"),
+        "Médias : bouton Annuler dans la fiche, la sélection et le menu pour une conversion en cours ; statut Annulée géré"
+      );
+      check(
+        styleSrc.includes(".btn.cancel-btn") &&
+          styleSrc.includes("139, 124, 255") &&
+          styleSrc.includes(".dialog-icon.cancel-icon") &&
+          /\.card-head \.btn\s*\{[^}]*width: 100%/.test(styleSrc),
+        "Style sombre accent violet #8b7cff conservé (bouton, icône du dialogue, bouton pleine largeur sur mobile)"
+      );
+      const cancelUiLeaks = [
+        ["index.html", indexSrc],
+        ["js/app.js", appSrc],
+        ["js/media.js", mediaSrc],
+        ["js/status.js", statusSrc],
+        ["style.css", styleSrc],
+      ].filter(([, text]) => forbiddenCancel.test(text)).map(([name]) => name);
+      check(
+        cancelUiLeaks.length === 0,
+        `Interface d'annulation neutre : aucune mention de service, stockage ou format (fuites : ${cancelUiLeaks.join(", ") || "aucune"})`
+      );
+    } finally {
+      await stopProcess(workerCancel?.child);
+      await stopServer(serverCancel);
+      await mockConfig({ hfCommitDelayMs: 0 }).catch(() => {});
+      await mockCall("/__mock/reset", { method: "POST", json: {} }).catch(() => {});
+    }
+  }
+
   console.log("7z4. Sécurité : changement du mot de passe admin et invalidation des sessions");
   {
     const DIR32 = path.join(FULL_DIR, "run32");
